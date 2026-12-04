@@ -191,13 +191,13 @@ namespace Prefix {
 			return mem ? ConstructList(mem) : nullptr;
 		}
 
-		RE::ExtraDataList* CloneList(RE::TESBoundObject* a_obj, RE::ExtraDataList* a_src) {
-			RE::InventoryEntryData source(a_obj, a_src->GetCount());
-			source.AddExtraList(a_src);
-			RE::InventoryEntryData copy;
-			copy.DeepCopy(source);
-			if (!copy.extraLists || copy.extraLists->empty()) return nullptr;
-			return copy.extraLists->front();
+		// ponytail: a split-off copy keeps owner (stolen flag) and temper only
+		RE::ExtraDataList* CloneList(RE::ExtraDataList* a_src) {
+			auto* l = NewList();
+			if (!l) return nullptr;
+			if (auto* owner = a_src->GetOwner()) l->SetOwner(owner);
+			if (auto* h = a_src->GetByType<RE::ExtraHealth>()) l->Add(new RE::ExtraHealth(h->health));
+			return l;
 		}
 
 		bool IsWornList(RE::ExtraDataList* l) {
@@ -601,7 +601,8 @@ namespace Prefix {
 			auto* obj = entry->GetObject();
 			if ((a_only && obj != a_only) || KindOf(obj) == Kind::kNone) continue;
 
-			const auto total = changes->GetCount(obj, [](const RE::InventoryEntryData*) { return true; });
+			auto* cont = a_ref->GetContainer();
+			const std::int32_t total = (cont ? cont->CountObjectsInContainer(obj) : 0) + entry->countDelta;
 			std::int32_t listed = 0;
 			std::vector<RE::ExtraDataList*> lists;
 			if (entry->extraLists)
@@ -615,7 +616,7 @@ namespace Prefix {
 				std::int32_t made = 0;
 				if (n > 1 && !IsWornList(l)) {
 					for (; made < n - 1; ++made) {
-						auto* c = CloneList(obj, l);
+						auto* c = CloneList(l);
 						if (!c) break;
 						c->SetCount(1);
 						RollList(obj, c);

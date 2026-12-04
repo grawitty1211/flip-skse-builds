@@ -251,7 +251,7 @@ namespace Prefix {
 		// --- hits ------------------------------------------------------------------------
 		float Reduction(float a_armor) { return std::clamp(a_armor * g_armorScale / 100.0f, 0.0f, g_armorCap / 100.0f); }
 
-		void OnHit(RE::HitData* a_hit, RE::Actor* a_target, RE::InventoryEntryData* a_weap) {
+		void OnHit(RE::HitData* a_hit, RE::Actor* a_target, RE::InventoryEntryData* a_weap, bool a_left) {
 			if (!g_enabled || !a_hit || !a_target) return;
 			float mult = 1.0f;
 			float pen = 0.0f;
@@ -259,7 +259,7 @@ namespace Prefix {
 			if (a_weap && a_weap->object) {
 				const Kind k = KindOf(a_weap->object);
 				if (k != Kind::kNone && k != Kind::kWear) {
-					if (auto* m = ModOf(k, HandList(a_weap, a_hit->flags.any(RE::HitData::Flag::kLeftHand)))) {
+					if (auto* m = ModOf(k, HandList(a_weap, a_left))) {
 						mult *= 1.0f + m->dmg / 100.0f;
 						a_hit->stagger *= (std::max)(0.0f, 1.0f + m->stag / 100.0f);
 						if (k == Kind::kBlunt)
@@ -304,7 +304,7 @@ namespace Prefix {
 		struct PopulateHook {
 			static void thunk(RE::HitData* a_hit, RE::Actor* a_aggressor, RE::Actor* a_target, RE::InventoryEntryData* a_weapon, bool a_left) {
 				func(a_hit, a_aggressor, a_target, a_weapon, a_left);
-				OnHit(a_hit, a_target, a_weapon);
+				OnHit(a_hit, a_target, a_weapon, a_left);  // callers write the 5th arg (isLeftHand) at [rsp+20]
 			}
 			static inline REL::Relocation<decltype(thunk)> func;
 

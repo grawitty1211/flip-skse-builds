@@ -1,4 +1,5 @@
 #include "FlipSave.h"
+#include "FlipFind.h"
 #include "SimpleIni.h"
 #include <chrono>
 #include <cmath>
@@ -283,8 +284,7 @@ namespace FlipSave {
 		logger::info("Save Tokens (native): {}", g_on ? "on" : "off (the Papyrus version runs)");
 		if (g_on && !REL::Module::IsAE()) { logger::warn("Save Tokens: AE only, off"); g_on = false; }
 		if (!g_on) return;
-		if (auto* dh = RE::TESDataHandler::GetSingleton())
-			g_token = dh->LookupForm<RE::TESBoundObject>(0x801, "FLIP - Save Tokens.esp");
+		g_token = FlipFind::As<RE::TESBoundObject>(0x801, "FLIP - Save Tokens.esp");
 		if (!g_token) { logger::warn("Save Tokens: token 0x801 in FLIP - Save Tokens.esp not found, off"); g_on = false; return; }
 		auto* src = RE::ScriptEventSourceHolder::GetSingleton();
 		src->AddEventSink<RE::TESHitEvent>(Sinks::Get());

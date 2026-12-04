@@ -231,11 +231,24 @@ namespace FlipLoot {
 			if (Has(s, { "Heal", "Health", "health", "heal" })) return 0;
 			return 19;
 		}
+		// the stat's name ("OneHanded", "HealRate"...), as po3's GetPrimaryActorValue gives it (the lookup's name differs
+		// between CommonLib versions: whichever exists is used; none -> the effect's own name decides)
+		template <class L>
+		const char* AVName(L* a_list, RE::ActorValue a_av) {
+			if constexpr (requires { a_list->GetActorValueInfo(a_av)->enumName; }) {
+				auto* i = a_list->GetActorValueInfo(a_av);
+				return i ? i->enumName : nullptr;
+			} else if constexpr (requires { a_list->GetActorValue(a_av)->enumName; }) {
+				auto* i = a_list->GetActorValue(a_av);
+				return i ? i->enumName : nullptr;
+			} else
+				return nullptr;
+		}
 		int PotionType(RE::EffectSetting* a_m) {
 			if (!a_m) return 19;
 			int t = 19;
 			if (const auto av = a_m->data.primaryAV; av != RE::ActorValue::kNone)
-				if (auto* info = RE::ActorValueList::GetSingleton()->GetActorValue(av); info && info->enumName) t = TypeOf(info->enumName);
+				if (const char* name = AVName(RE::ActorValueList::GetSingleton(), av)) t = TypeOf(name);
 			if (t == 19) t = TypeOf(a_m->GetFullName() ? a_m->GetFullName() : "");
 			return t;
 		}

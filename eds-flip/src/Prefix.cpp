@@ -243,7 +243,7 @@ namespace Prefix {
 			auto* av = pc->AsActorValueOwner();
 			for (std::size_t i = 0; i < kSlots; ++i) {
 				const float d = want[i] - g_applied[i];
-				if (std::abs(d) > 0.0001f) av->ModActorValue(RE::ACTOR_VALUE_MODIFIER::kTemporary, kAV[i], d);
+				if (std::abs(d) > 0.0001f) av->RestoreActorValue(RE::ACTOR_VALUE_MODIFIER::kTemporary, kAV[i], d);  // vfunc 06 = adds to that modifier
 			}
 			g_applied = want;
 		}

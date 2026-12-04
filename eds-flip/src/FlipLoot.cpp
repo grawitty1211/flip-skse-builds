@@ -592,6 +592,11 @@ namespace FlipLoot {
 				if (e && e->object == g_marker && e->countDelta > 0) return true;
 			return false;
 		}
+		template <class A>
+		bool Vendor(A* a_actor) {  // merchants left out: what they carry could turn up for sale in their barter menu
+			if constexpr (requires { a_actor->GetVendorFaction(); }) return a_actor->GetVendorFaction() != nullptr;
+			else return false;
+		}
 		// alive people near you with a satchel keyword roll their list once: the token is in their pockets before any fight
 		void PreAssign() {
 			auto* pl = RE::ProcessLists::GetSingleton();
@@ -603,7 +608,7 @@ namespace FlipLoot {
 				const Drop* d = nullptr;
 				for (auto& s : g_satchels)
 					if (s.kw && a->HasKeyword(s.kw)) { d = &s; break; }
-				if (!d || HasMarker(a)) continue;
+				if (!d || HasMarker(a) || Vendor(a)) continue;
 				a->AddObjectToContainer(g_marker, nullptr, 1, nullptr);
 				const auto n = d->list ? Give(a, d->list) : 0;
 				++g_rolls;

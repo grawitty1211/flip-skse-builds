@@ -1,0 +1,98 @@
+diff --git a/src/Prefix.cpp b/src/Prefix.cpp
+index c7a4513..a8f7cbd 100644
+--- a/src/Prefix.cpp
++++ b/src/Prefix.cpp
+@@ -439,6 +439,67 @@ namespace Prefix {
+ 			return s;
+ 		}
+ 
++		// --- what menus show (Dec 4, user: the damage number should differ and the bonus should be visible) --------
++		const Mod* ModOfEntry(RE::InventoryEntryData* a_e, Kind* a_k) {
++			if (!g_enabled || !a_e || !a_e->object || !a_e->extraLists) return nullptr;
++			const Kind k = KindOf(a_e->object);
++			if (k == Kind::kNone) return nullptr;
++			for (auto* l : *a_e->extraLists)
++				if (auto* m = ModOf(k, l)) {
++					*a_k = k;
++					return m;
++				}
++			return nullptr;
++		}
++
++		// PlayerCharacter::GetDamage (AE 40253) is only called by menus (list column via 40252, item card 51897,
++		// crafting previews 51612 / 51827-51833); hits never use it, so the shown number can carry the prefix %.
++		template <std::size_t I>
++		struct ShownDamageHook {
++			static float thunk(RE::PlayerCharacter* a_pc, RE::InventoryEntryData* a_e) {
++				float d = func(a_pc, a_e);
++				Kind k = Kind::kNone;
++				if (const auto* m = ModOfEntry(a_e, &k); m && k != Kind::kWear && m->dmg != 0.0f) d *= 1.0f + m->dmg / 100.0f;
++				return d;
++			}
++			static inline REL::Relocation<decltype(thunk)> func;
++			static void Install(REL::ID a_id, std::ptrdiff_t a_off) {
++				REL::Relocation<std::uintptr_t> site{ a_id, a_off };
++				if (*reinterpret_cast<std::uint8_t*>(site.address()) != 0xE8) {
++					logger::warn("Prefixes: damage display site {} +{:X} is not a call, skipped", a_id.id(), a_off);
++					return;
++				}
++				func = SKSE::GetTrampoline().write_call<5>(site.address(), thunk);
++			}
++		};
++
++		// ItemCard::SetItem (AE 51897; card at rcx, entry at rdx). Its 6 callers send card->obj to the movie right
++		// after, so the prefix line added to "effects" shows on the card like an enchantment text.
++		template <std::size_t I>
++		struct CardHook {
++			static void thunk(RE::ItemCard* a_card, RE::InventoryEntryData* a_e, bool a_3) {
++				func(a_card, a_e, a_3);
++				Kind k = Kind::kNone;
++				const auto* m = ModOfEntry(a_e, &k);
++				if (!m || !a_card || !a_card->obj.IsObject()) return;
++				static std::string text;
++				text = std::format("{}: {}.", m->name, Describe(k, m));
++				RE::GFxValue cur;
++				if (a_card->obj.GetMember("effects", &cur) && cur.IsString() && cur.GetString() && *cur.GetString())
++					text = std::string(cur.GetString()) + " " + text;
++				a_card->obj.SetMember("effects", RE::GFxValue(text.c_str()));
++			}
++			static inline REL::Relocation<decltype(thunk)> func;
++			static void Install(REL::ID a_id, std::ptrdiff_t a_off) {
++				REL::Relocation<std::uintptr_t> site{ a_id, a_off };
++				if (*reinterpret_cast<std::uint8_t*>(site.address()) != 0xE8) {
++					logger::warn("Prefixes: item card site {} +{:X} is not a call, skipped", a_id.id(), a_off);
++					return;
++				}
++				func = SKSE::GetTrampoline().write_call<5>(site.address(), thunk);
++			}
++		};
++
+ 		void Reforge() {
+ 			auto* pc = RE::PlayerCharacter::GetSingleton();
+ 			auto menu = RE::UI::GetSingleton()->GetMenu<RE::InventoryMenu>();
+@@ -604,6 +665,25 @@ namespace Prefix {
+ 			RangedHook<0>::Install(REL::ID(44123), 0x25D);
+ 			RangedHook<1>::Install(REL::ID(44204), 0x386);
+ 			RangedHook<2>::Install(REL::ID(38627), 0x1B7);
++			// menus (AE 1.6.1170 call sites, all checked as E8 calls in the exe)
++			ShownDamageHook<0>::Install(REL::ID(40252), 0x105);
++			ShownDamageHook<1>::Install(REL::ID(40252), 0x15A);
++			ShownDamageHook<2>::Install(REL::ID(51612), 0x438);
++			ShownDamageHook<3>::Install(REL::ID(51827), 0x83);
++			ShownDamageHook<4>::Install(REL::ID(51827), 0xE1);
++			ShownDamageHook<5>::Install(REL::ID(51829), 0x22);
++			ShownDamageHook<6>::Install(REL::ID(51833), 0x8C);
++			ShownDamageHook<7>::Install(REL::ID(51833), 0xB7);
++			ShownDamageHook<8>::Install(REL::ID(51833), 0x131);
++			ShownDamageHook<9>::Install(REL::ID(51833), 0x15C);
++			ShownDamageHook<10>::Install(REL::ID(51897), 0x465);
++			ShownDamageHook<11>::Install(REL::ID(51897), 0x7D7);
++			CardHook<0>::Install(REL::ID(50949), 0x80);
++			CardHook<1>::Install(REL::ID(51130), 0xB2);
++			CardHook<2>::Install(REL::ID(51218), 0x35);
++			CardHook<3>::Install(REL::ID(51458), 0x87);
++			CardHook<4>::Install(REL::ID(51569), 0x7A);
++			CardHook<5>::Install(REL::ID(51852), 0x7A);
+ 		} else
+ 			logger::warn("Prefixes: hit effects need AE 1.6.x, names still work");
+ 		logger::info("Prefixes: hooks installed");

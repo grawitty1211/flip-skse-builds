@@ -318,6 +318,29 @@ namespace Prefix {
 			}
 		};
 
+		// Ranged hits fill HitData through a second function (AE 44002, called from 38627 / 44123 / 44204) that
+		// gets a projectile, not the weapon entry: use the shooter's right-hand entry when the hit weapon is a bow.
+		template <std::size_t I>
+		struct RangedHook {
+			static void thunk(RE::HitData* a_hit, void* a_2, void* a_3, void* a_4, void* a_5) {
+				func(a_hit, a_2, a_3, a_4, a_5);
+				if (!a_hit || !a_hit->weapon || !(a_hit->weapon->IsBow() || a_hit->weapon->IsCrossbow())) return;
+				auto aggressor = a_hit->aggressor.get();
+				auto target = a_hit->target.get();
+				if (aggressor && target) OnHit(a_hit, target.get(), aggressor->GetEquippedEntryData(false), false);
+			}
+			static inline REL::Relocation<decltype(thunk)> func;
+
+			static void Install(REL::ID a_id, std::ptrdiff_t a_off) {
+				REL::Relocation<std::uintptr_t> site{ a_id, a_off };
+				if (*reinterpret_cast<std::uint8_t*>(site.address()) != 0xE8) {
+					logger::warn("Prefixes: ranged site {} +{:X} is not a call, skipped", a_id.id(), a_off);
+					return;
+				}
+				func = SKSE::GetTrampoline().write_call<5>(site.address(), thunk);
+			}
+		};
+
 		// --- menus -----------------------------------------------------------------------
 		void RollVendor(RE::Actor* a_vendor) {
 			if (!a_vendor) return;
@@ -572,6 +595,9 @@ namespace Prefix {
 			PopulateHook<2>::Install(REL::ID(38628), 0x110);
 			PopulateHook<3>::Install(REL::ID(43999), 0x83);
 			PopulateHook<4>::Install(REL::ID(44007), 0x11D);
+			RangedHook<0>::Install(REL::ID(44123), 0x25D);
+			RangedHook<1>::Install(REL::ID(44204), 0x386);
+			RangedHook<2>::Install(REL::ID(38627), 0x1B7);
 		} else
 			logger::warn("Prefixes: hit effects need AE 1.6.x, names still work");
 		logger::info("Prefixes: hooks installed");

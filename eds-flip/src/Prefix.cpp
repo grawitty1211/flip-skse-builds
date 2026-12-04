@@ -417,8 +417,8 @@ namespace Prefix {
 		void Reforge() {
 			auto* pc = RE::PlayerCharacter::GetSingleton();
 			auto menu = RE::UI::GetSingleton()->GetMenu<RE::InventoryMenu>();
-			if (!pc || !menu || !menu->itemList) return;
-			auto* item = menu->itemList->GetSelectedItem();
+			if (!pc || !menu || !menu->GetRuntimeData().itemList) return;
+			auto* item = menu->GetRuntimeData().itemList->GetSelectedItem();
 			auto* entry = item ? item->data.objDesc : nullptr;
 			auto* obj = entry ? entry->GetObject() : nullptr;
 			const Kind k = KindOf(obj);
@@ -432,7 +432,7 @@ namespace Prefix {
 				// ponytail: an unrolled stack gets split and rolled first; press again to reforge
 				RollInventory(pc, obj);
 				SKSE::GetTaskInterface()->AddUITask([] {
-					if (auto m = RE::UI::GetSingleton()->GetMenu<RE::InventoryMenu>(); m && m->itemList) m->itemList->Update();
+					if (auto m = RE::UI::GetSingleton()->GetMenu<RE::InventoryMenu>(); m && m->GetRuntimeData().itemList) m->GetRuntimeData().itemList->Update();
 				});
 				return;
 			}
@@ -452,7 +452,7 @@ namespace Prefix {
 			Note(std::format("{}: {}", m->name, Describe(k, m)), "UIMenuOK");
 			if (IsWornList(list)) Recalc();
 			SKSE::GetTaskInterface()->AddUITask([] {
-				if (auto m = RE::UI::GetSingleton()->GetMenu<RE::InventoryMenu>(); m && m->itemList) m->itemList->Update();
+				if (auto m = RE::UI::GetSingleton()->GetMenu<RE::InventoryMenu>(); m && m->GetRuntimeData().itemList) m->GetRuntimeData().itemList->Update();
 			});
 		}
 

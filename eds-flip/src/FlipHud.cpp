@@ -1,5 +1,6 @@
 #include "FlipHud.h"
 #include <chrono>
+#include <filesystem>
 #include <fstream>
 #include <string>
 
@@ -9,7 +10,8 @@ namespace FlipHud {
 		int g_mode = 0, g_key = -1;
 		float g_delay = 5.0f, g_opacity = 100.0f;
 		bool g_loaded = false, g_shown = true, g_applied = false;
-		clock::time_point g_until{};
+		clock::time_point g_until{}, g_nextCheck{};
+		std::filesystem::file_time_type g_mtime{};
 
 		void Load() {
 			g_loaded = true;
@@ -46,8 +48,14 @@ namespace FlipHud {
 
 	void Tick(RE::GFxMovieView* a_movie) {
 		if (!a_movie) return;
-		if (!g_loaded) Load();
 		const auto now = clock::now();
+		if (now >= g_nextCheck) {  // the MCM script rewrites the file after a load / a change: pick that up within 2 s
+			g_nextCheck = now + std::chrono::seconds(2);
+			std::error_code ec;
+			const auto mt = std::filesystem::last_write_time("Data/Interface/DurabilityHUD.txt", ec);
+			if (!ec && mt != g_mtime) { g_mtime = mt; g_loaded = false; }
+		}
+		if (!g_loaded) Load();
 		bool want = true;
 		if (g_mode == 1) {
 			auto* pc = RE::PlayerCharacter::GetSingleton();

@@ -34,3 +34,7 @@ jobs:
           xmake -y
       - uses: actions/upload-artifact@v4
         with:
+          name: EDS-FLIP
+          path: |
+            eds/build/windows/x64/release/*.dll
+            eds/build/windows/x64/release/*.pdb

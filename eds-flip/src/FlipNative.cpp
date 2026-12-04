@@ -9,6 +9,7 @@
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <thread>
 #include <unordered_map>
 
 namespace {
@@ -705,38 +706,36 @@ namespace FlipFav {
 			return std::nullopt;
 		}
 
-		void Sync() {
-			auto* pc = PC();
-			auto* ch = pc ? pc->GetInventoryChanges() : nullptr;
-			if (!ch || !ch->entryList) return;
-			const auto counts = pc->GetInventoryCounts();
-			for (auto* e : *ch->entryList) {
-				if (!e || !e->object) continue;
-				const auto id = e->object->GetFormID();
-				if (auto m = MarkOf(e)) g_marks[id] = *m;
-				else if (auto it = counts.find(e->object); it != counts.end() && it->second > 0) g_marks.erase(id);
-			}
-		}
+		// An item that left and came back (outfit pouch, a container, dropped and picked up) is favorited again the
+		// way it was. If something else favorites it first as a plain favorite (yellow), an important one (red, 0xFA)
+		// or a slot is put back over that; it is checked again 1 s and 3 s later, and a menu-close Sync within 15 s
+		// of the return does not save such a downgrade.
+		std::unordered_map<RE::FormID, double> g_back;  // returned lately -> when
 
-		void Refav(RE::FormID a_id) {
+		void Refav(RE::FormID a_id, bool a_liftOnly = false) {
 			const auto it = g_marks.find(a_id);
 			auto* pc = PC();
 			auto* ch = pc ? pc->GetInventoryChanges() : nullptr;
 			if (it == g_marks.end() || !ch || !ch->entryList) return;
 			RE::InventoryEntryData* entry = nullptr;
 			bool slotTaken = false;
+			const std::uint8_t want = it->second;
 			for (auto* e : *ch->entryList) {
 				if (!e || !e->object) continue;
 				if (e->object->GetFormID() == a_id) entry = e;
-				else if (auto m = MarkOf(e); m && *m == it->second) slotTaken = true;
+				else if (auto m = MarkOf(e); m && *m == want) slotTaken = true;
 			}
-			if (!entry || MarkOf(entry)) return;  // not here, or already marked
-			RE::ExtraDataList* first = nullptr;
-			if (entry->extraLists)
-				for (auto* l : *entry->extraLists)
-					if (l) { first = l; break; }
-			ch->SetFavorite(entry, first);
-			const std::uint8_t want = it->second;
+			if (!entry) return;
+			const auto have = MarkOf(entry);
+			if (have && (*have == want || *have != 0xFF)) return;  // already right, or marked some other way on purpose
+			if (!have) {
+				if (a_liftOnly) return;  // unfavorited since: leave it
+				RE::ExtraDataList* first = nullptr;
+				if (entry->extraLists)
+					for (auto* l : *entry->extraLists)
+						if (l) { first = l; break; }
+				ch->SetFavorite(entry, first);
+			}
 			if (want == 0xFF || (want < 8 && slotTaken)) return;
 			if (entry->extraLists)
 				for (auto* l : *entry->extraLists)
@@ -744,6 +743,37 @@ namespace FlipFav {
 						h->hotkey = static_cast<RE::ExtraHotkey::Hotkey>(want);
 						break;
 					}
+		}
+
+		void Sync() {
+			auto* pc = PC();
+			auto* ch = pc ? pc->GetInventoryChanges() : nullptr;
+			if (!ch || !ch->entryList) return;
+			const double now = Now();
+			std::erase_if(g_back, [now](const auto& b) { return now - b.second > 15.0; });
+			const auto counts = pc->GetInventoryCounts();
+			for (auto* e : *ch->entryList) {
+				if (!e || !e->object) continue;
+				const auto id = e->object->GetFormID();
+				if (auto m = MarkOf(e)) {
+					const auto old = g_marks.find(id);
+					if (*m == 0xFF && old != g_marks.end() && old->second != 0xFF && g_back.contains(id)) {
+						Refav(id, true);  // came back as a plain favorite: put the red star / slot back, keep the record
+						continue;
+					}
+					g_marks[id] = *m;
+				} else if (auto it = counts.find(e->object); it != counts.end() && it->second > 0)
+					g_marks.erase(id);
+			}
+		}
+
+		void Later(RE::FormID a_id) {
+			std::thread([a_id] {
+				for (int s : { 1, 2 }) {  // at +1 s and +3 s
+					std::this_thread::sleep_for(std::chrono::seconds(s));
+					SKSE::GetTaskInterface()->AddTask([a_id] { Refav(a_id, true); });
+				}
+			}).detach();
 		}
 
 		class Sinks :
@@ -762,7 +792,12 @@ namespace FlipFav {
 			Ctl ProcessEvent(const RE::TESContainerChangedEvent* e, RE::BSTEventSource<RE::TESContainerChangedEvent>*) override {
 				if (e && e->newContainer == 0x14 && e->itemCount > 0) {
 					const auto id = e->baseObj;
-					SKSE::GetTaskInterface()->AddTask([id] { Refav(id); });
+					SKSE::GetTaskInterface()->AddTask([id] {  // main thread: g_marks / g_back are only touched there
+						if (!g_marks.contains(id)) return;
+						g_back[id] = Now();
+						Refav(id);
+						Later(id);
+					});
 				}
 				return Ctl::kContinue;
 			}

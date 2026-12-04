@@ -37,6 +37,8 @@ jobs:
           sed -i '0,/#pragma once/s//#pragma once\n#define WIN32_LEAN_AND_MEAN\n#define NOMINMAX/' eds/src/PCH.h
           printf '\nusing std::max;\nusing std::min;\n' >> eds/src/PCH.h
           head -5 eds/src/PCH.h
+          sed -i 's/^\(\s*\)const char\* defaultTranslation =/\1inline const char* defaultTranslation =/' eds/src/EDUI.h
+          grep -n defaultTranslation eds/src/EDUI.h
       - uses: xmake-io/github-action-setup-xmake@v1
         with:
           xmake-version: latest

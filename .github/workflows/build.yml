@@ -16,8 +16,8 @@ jobs:
           cd eds && git checkout -q 637cc69
           git clone -q https://github.com/powerof3/CLibUtil ClibUtil && git -C ClibUtil checkout -q 53d6192
           for m in fmt json simpleini sksemenuframework xbyak; do git submodule update --init -q $m; done
-          git clone -q https://github.com/alandtse/CommonLibVR lib/commonlibsse-ng
-          git -C lib/commonlibsse-ng checkout -q 8b48fb1
+          git clone -q https://github.com/CharmedBaryon/CommonLibSSE-NG lib/commonlibsse-ng
+          git -C lib/commonlibsse-ng checkout -q b93280e
       - name: Apply FLIP changes
         shell: bash
         run: |

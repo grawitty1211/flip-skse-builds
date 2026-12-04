@@ -23,6 +23,8 @@ jobs:
         run: |
           if [ -d eds-flip/src ]; then cp -v eds-flip/src/* eds/src/; fi
           if [ -f eds-flip/flip.patch ]; then git -C eds apply -v --ignore-whitespace ../eds-flip/flip.patch; fi
+          sed -i "s|'\$(projectdir)/json'|'\$(projectdir)/json', '\$(projectdir)/json/include'|" eds/xmake.lua
+          grep -n json eds/xmake.lua
       - uses: xmake-io/github-action-setup-xmake@v1
         with:
           xmake-version: latest

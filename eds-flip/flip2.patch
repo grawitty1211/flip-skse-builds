@@ -1,0 +1,38 @@
+--- a/src/DurabilityMenu.cpp
++++ b/src/DurabilityMenu.cpp
+@@ -4,6 +4,7 @@
+ #include "Utility.h"
+ #include <vector>
+ #include "ItemData/ItemStack.h"
++#include "FlipHud.h"
+ 
+ //===============================================
+ // Durability HUD
+@@ -54,6 +55,9 @@
+ 		}
+ 	}
+ 
++	// FLIP Durability HUD show / hide + opacity (was DH_PlayerAlias.pex)
++	FlipHud::Tick(uiMovie.get());
++
+ 	// Update the menu data
+ 	UpdateItemData();
+ }
+@@ -258,6 +262,9 @@
+ 		if (!durability) return RE::BSEventNotifyControl::kContinue;
+ 
+ 		// Depending on whats going on we will display or hide the menu
++		if (!a_event->opening && (a_event->menuName == RE::JournalMenu::MENU_NAME || a_event->menuName == RE::LoadingMenu::MENU_NAME))
++			FlipHud::Reload();  // FLIP: the MCM (journal) or a load may have changed DurabilityHUD.txt
++
+ 		if (a_event->menuName == RE::LoadingMenu::MENU_NAME && !a_event->opening)
+ 			RE::UIMessageQueue::GetSingleton()->AddMessage(DurabilityMenu::MENU_NAME,RE::UI_MESSAGE_TYPE::kShow,nullptr);
+ 		else if (Utility::GetSingleton()->MenuShouldHide(RE::UI::GetSingleton()) && a_event->opening)
+@@ -306,6 +313,7 @@
+ 
+ 					if ((device == RE::INPUT_DEVICE::kKeyboard || device == RE::INPUT_DEVICE::kGamepad) && !button->IsUp()) {
+ 						auto durability = DurabilityMenu::GetSingleton();
++						FlipHud::OnKey(scan_code);  // FLIP Durability HUD hotkey
+ 						if (durability && scan_code == Settings::GetSingleton()->ED_Widget_ToggleKeyCode) {
+ 							if (!durability->hotkeyActivated)
+ 								durability->hotkeyActivated = true;

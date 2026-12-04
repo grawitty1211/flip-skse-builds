@@ -157,6 +157,19 @@ namespace FlipSave {
 			ApplyLock();
 		}
 
+		// Dec 5 (user: F5 saved at once, no token): the game's own quicksave no longer runs at all while this is on. The
+		// keyboard sink below decides: free in a safe place, else a Save Token and a calm moment. Locking saves with the
+		// chargen flag alone wasn't enough (anything that calls Game.SetInChargen(false...) opens it again).
+		struct QuickSaveHook {
+			static bool thunk(RE::MenuEventHandler* a_this, RE::InputEvent* a_ev) {
+				if (g_on && a_ev)
+					if (auto* b = a_ev->AsButtonEvent())
+						if (auto* ue = RE::UserEvents::GetSingleton(); ue && b->QUserEvent() == ue->quicksave) return false;
+				return func(a_this, a_ev);
+			}
+			static inline REL::Relocation<decltype(thunk)> func;
+		};
+
 		// ------------------------------------------------------------------ events
 		class Sinks :
 			public RE::BSTEventSink<RE::TESHitEvent>,
@@ -263,7 +276,12 @@ namespace FlipSave {
 					if (!ue || b->QUserEvent() != ue->quicksave) continue;
 					SKSE::GetTaskInterface()->AddTask([] {
 						auto* pc = PC();
-						if (!pc || s.safe || RE::UI::GetSingleton()->GameIsPaused()) return;
+						if (!pc || RE::UI::GetSingleton()->GameIsPaused()) return;
+						logger::info("Save Tokens: F5 (safe {}, tokens {}, combat {}, pending {})", s.safe, TokenCount(), pc->IsInCombat(), s.pending);
+						if (s.safe) {  // inn, house, temple, town interior...: free
+							if (!s.pending) DoSave("quicksave, safe place");
+							return;
+						}
 						if (TokenCount() <= 0) { Note("No Save Token: you can't save here yet."); ApplyLock(); return; }
 						if (pc->IsInCombat()) { Note("Can't save in combat: token kept."); return; }
 						if (s.pending) return;
@@ -295,6 +313,8 @@ namespace FlipSave {
 		src->AddEventSink<RE::TESContainerChangedEvent>(Sinks::Get());
 		RE::UI::GetSingleton()->AddEventSink<RE::MenuOpenCloseEvent>(Sinks::Get());
 		RE::BSInputDeviceManager::GetSingleton()->AddEventSink(static_cast<RE::BSTEventSink<RE::InputEvent*>*>(Sinks::Get()));
+		QuickSaveHook::func = REL::Relocation<std::uintptr_t>{ RE::VTABLE_QuickSaveLoadHandler[0] }.write_vfunc(0x1, QuickSaveHook::thunk);
+		logger::info("Save Tokens: the game's own quicksave is off; F5 goes through the token rules");
 	}
 
 	void OnGameLoaded() {

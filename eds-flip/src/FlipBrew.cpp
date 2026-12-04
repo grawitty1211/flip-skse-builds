@@ -1,4 +1,5 @@
 #include "FlipBrew.h"
+#include "FlipFind.h"
 #include "SimpleIni.h"
 #include <array>
 #include <string>
@@ -242,8 +243,7 @@ namespace FlipBrew {
 		if (*reinterpret_cast<std::uint8_t*>(site.address()) != 0xE8) { logger::warn("Spirit Brewing: craft call not found, off"); g_on = false; return; }
 		REL::Relocation<std::uintptr_t> vt{ RE::VTABLE_CraftingSubMenus__AlchemyMenu[0] };
 		g_alchemyVtbl = vt.address();
-		if (auto* dh = RE::TESDataHandler::GetSingleton())
-			g_bottle = dh->LookupForm<RE::TESBoundObject>(0x800, "Alchemy Requires Bottles Redux.esp");
+		g_bottle = FlipFind::As<RE::TESBoundObject>(0x800, "Alchemy Requires Bottles Redux.esp");
 		_CraftItem = SKSE::GetTrampoline().write_call<5>(site.address(), CraftItem);
 		RE::UI::GetSingleton()->AddEventSink<RE::MenuOpenCloseEvent>(Sinks::Get());
 		RE::BSInputDeviceManager::GetSingleton()->AddEventSink(static_cast<RE::BSTEventSink<RE::InputEvent*>*>(Sinks::Get()));

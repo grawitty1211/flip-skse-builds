@@ -18,6 +18,15 @@ jobs:
           for m in fmt json simpleini sksemenuframework xbyak; do git submodule update --init -q $m; done
           git clone -q https://github.com/alandtse/CommonLibVR lib/commonlibsse-ng
           git -C lib/commonlibsse-ng checkout -q 394b105e0
+          find lib/commonlibsse-ng -type f -exec touch -d '2020-01-01' {} +
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            eds/build/.objs/commonlibsse-ng
+            eds/build/.deps/commonlibsse-ng
+            eds/build/.gens/commonlibsse-ng
+            eds/build/windows/x64/release/commonlibsse-ng.lib
+          key: clib-394b105e0-v1
       - name: Apply FLIP changes
         shell: bash
         run: |
@@ -37,6 +46,15 @@ jobs:
           unset GITHUB_ACTIONS
           xmake f -p windows -a x64 -m release --skyrim_se=y --skyrim_ae=y --skyrim_vr=n -y
           xmake -y
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: |
+            eds/build/.objs/commonlibsse-ng
+            eds/build/.deps/commonlibsse-ng
+            eds/build/.gens/commonlibsse-ng
+            eds/build/windows/x64/release/commonlibsse-ng.lib
+          key: clib-394b105e0-v1
       - uses: actions/upload-artifact@v4
         with:
           name: EDS-FLIP

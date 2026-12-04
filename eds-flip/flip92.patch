@@ -1,0 +1,40 @@
+diff --git a/src/Prefix.cpp b/src/Prefix.cpp
+index 8010675..a0f9885 100644
+--- a/src/Prefix.cpp
++++ b/src/Prefix.cpp
+@@ -157,6 +157,24 @@ namespace Prefix {
+ 			return n.substr(0, (std::min)(static_cast<std::size_t>(x->customNameLength), n.size()));
+ 		}
+ 
++		// Dec 5 (user: unequipping a "Forceful" club next to a "Hurtful" or plain one turned it into that one): the game's
++		// ExtraTextDisplayData::IsNotEqual is a stub that returns false (1.6.1170 0x151040, shared by 96 extra types), so
++		// two copies of a base item that differ only in their custom name count as the same stack. The list compare
++		// (BaseExtraList, AE id 11594) asks it per extra; any merge then (Item Stacking Tweaks re-merges lists after an
++		// unequip, containers merge on transfer) kept one name for both. Now two custom names that differ (temper suffix
++		// left out) keep the stacks apart; same name or no custom name on either side: the game's answer.
++		struct TextNotEqual {
++			static bool thunk(const RE::ExtraTextDisplayData* a_this, const RE::BSExtraData* a_rhs) {
++				if (func(a_this, a_rhs)) return true;
++				const auto* r = a_rhs ? static_cast<const RE::ExtraTextDisplayData*>(a_rhs) : nullptr;
++				if (!r || !a_this) return false;
++				const bool ca = IsCustom(a_this), cr = IsCustom(r);
++				if (ca != cr) return true;
++				return ca && CustomName(a_this) != CustomName(r);
++			}
++			static inline REL::Relocation<decltype(thunk)> func;
++		};
++
+ 		// already rolled, or a quest name we must not touch
+ 		bool Rolled(RE::ExtraDataList* l) {
+ 			auto* x = Text(l);
+@@ -793,6 +811,10 @@ namespace Prefix {
+ 		}
+ 		logger::info("Prefixes: enabled {}, key {}, armor scale {} cap {}", g_enabled, g_key, g_armorScale, g_armorCap);
+ 
++		// names keep stacks apart even with prefixes off (the names stay)
++		TextNotEqual::func = REL::Relocation<std::uintptr_t>{ RE::VTABLE_ExtraTextDisplayData[0] }.write_vfunc(0x2, TextNotEqual::thunk);
++		logger::info("Prefixes: items with different names no longer merge into one stack");
++
+ 		// equip sink always runs so turning prefixes off removes old bonuses
+ 		RE::ScriptEventSourceHolder::GetSingleton()->AddEventSink<RE::TESEquipEvent>(Sinks::Get());
+ 		if (!g_enabled) return;

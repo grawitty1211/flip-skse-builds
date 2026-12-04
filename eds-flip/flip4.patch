@@ -1,0 +1,29 @@
+diff --git a/src/main.cpp b/src/main.cpp
+index d31a0bc..6186437 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -8,6 +8,7 @@
+ #include "EDpapyrus.h"
+ #include "Prefix.h"
+ #include "FlipSave.h"
++#include "FlipBrew.h"
+ 
+ using namespace RE::BSScript;
+ using namespace SKSE;
+@@ -25,6 +26,7 @@ static void SKSEMessageHandler(SKSE::MessagingInterface::Message* message)
+ 		TemperManager::Init();
+ 		Prefix::Init();
+ 		FlipSave::Init();
++		FlipBrew::Init();
+ 		PlayerGraphEventHook::Install();
+ 		// Account for other plugins hat might add new temper recipes
+ 		SKSE::GetTaskInterface()->AddTask([] { Utility::GetSingleton()->CacheTemperRecipes(); });
+@@ -60,7 +62,7 @@ extern "C" DLLEXPORT bool SKSEAPI SKSEPlugin_Load(const SKSE::LoadInterface* a_s
+ 	logger::info("{} v{} is loading..."sv, Plugin::NAME, Plugin::VERSION.string());
+ 	 
+ 	SKSE::Init(a_skse);
+-	SKSE::AllocTrampoline(512);
++	SKSE::AllocTrampoline(1024);
+ 	Prefix::RegisterSerialization();
+ 	g_messaging->RegisterListener("SKSE", SKSEMessageHandler);
+ 

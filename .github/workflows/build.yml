@@ -1,0 +1,35 @@
+name: build-eds-flip
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  eds:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get EDS 4.4 (637cc69) + libs
+        shell: bash
+        run: |
+          git clone -q https://github.com/Sandman534/EquipmentDurabilitySystem-NG eds
+          cd eds && git checkout -q 637cc69
+          git clone -q https://github.com/powerof3/CLibUtil ClibUtil && git -C ClibUtil checkout -q 53d6192
+          for m in fmt json simpleini sksemenuframework xbyak; do git submodule update --init -q $m; done
+          git clone -q https://github.com/alandtse/CommonLibVR lib/commonlibsse-ng
+          git -C lib/commonlibsse-ng checkout -q 0934859b4
+      - name: Apply FLIP changes
+        shell: bash
+        run: |
+          if [ -d eds-flip ]; then cp -rv eds-flip/. eds/; fi
+      - uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: latest
+      - name: Build
+        shell: bash
+        working-directory: eds
+        run: |
+          xmake f -m release -y
+          xmake -y
+      - uses: actions/upload-artifact@v4
+        with:
+          name: EDS-FLIP
+          path: eds/build/windows/x64/release/*.dll

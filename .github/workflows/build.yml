@@ -31,7 +31,7 @@ jobs:
         shell: bash
         run: |
           if [ -d eds-flip/src ]; then cp -v eds-flip/src/* eds/src/; fi
-          if [ -f eds-flip/flip.patch ]; then git -C eds apply -v --ignore-whitespace ../eds-flip/flip.patch; fi
+          for p in eds-flip/*.patch; do git -C eds apply -v --ignore-whitespace ../$p; done
           sed -i "s|'\$(projectdir)/json'|'\$(projectdir)/json', '\$(projectdir)/json/include'|" eds/xmake.lua
           grep -n json eds/xmake.lua
           sed -i '0,/#pragma once/s//#pragma once\n#define WIN32_LEAN_AND_MEAN\n#define NOMINMAX/' eds/src/PCH.h

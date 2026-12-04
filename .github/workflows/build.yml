@@ -17,7 +17,7 @@ jobs:
           git clone -q https://github.com/powerof3/CLibUtil ClibUtil && git -C ClibUtil checkout -q 53d6192
           for m in fmt json simpleini sksemenuframework xbyak; do git submodule update --init -q $m; done
           git clone -q https://github.com/alandtse/CommonLibVR lib/commonlibsse-ng
-          git -C lib/commonlibsse-ng checkout -q 0934859b4
+          git -C lib/commonlibsse-ng checkout -q 8b48fb1
       - name: Apply FLIP changes
         shell: bash
         run: |
@@ -34,7 +34,3 @@ jobs:
           xmake -y
       - uses: actions/upload-artifact@v4
         with:
-          name: EDS-FLIP
-          path: |
-            eds/build/windows/x64/release/*.dll
-            eds/build/windows/x64/release/*.pdb

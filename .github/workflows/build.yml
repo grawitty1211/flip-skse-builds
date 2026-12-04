@@ -16,8 +16,8 @@ jobs:
           cd eds && git checkout -q 637cc69
           git clone -q https://github.com/powerof3/CLibUtil ClibUtil && git -C ClibUtil checkout -q 53d6192
           for m in fmt json simpleini sksemenuframework xbyak; do git submodule update --init -q $m; done
-          git clone -q https://github.com/CharmedBaryon/CommonLibSSE-NG lib/commonlibsse-ng
-          git -C lib/commonlibsse-ng checkout -q b93280e
+          git clone -q https://github.com/alandtse/CommonLibVR lib/commonlibsse-ng
+          git -C lib/commonlibsse-ng checkout -q e0e0c867b
       - name: Apply FLIP changes
         shell: bash
         run: |
@@ -25,6 +25,8 @@ jobs:
           if [ -f eds-flip/flip.patch ]; then git -C eds apply -v --ignore-whitespace ../eds-flip/flip.patch; fi
           sed -i "s|'\$(projectdir)/json'|'\$(projectdir)/json', '\$(projectdir)/json/include'|" eds/xmake.lua
           grep -n json eds/xmake.lua
+          sed -i '0,/#pragma once/s//#pragma once\n#define WIN32_LEAN_AND_MEAN\n#define NOMINMAX/' eds/src/PCH.h
+          head -5 eds/src/PCH.h
       - uses: xmake-io/github-action-setup-xmake@v1
         with:
           xmake-version: latest

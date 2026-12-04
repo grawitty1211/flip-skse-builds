@@ -1,0 +1,257 @@
+diff --git a/src/Prefix.cpp b/src/Prefix.cpp
+index 3ad684b..4ef93ed 100644
+--- a/src/Prefix.cpp
++++ b/src/Prefix.cpp
+@@ -1,6 +1,8 @@
+ #undef GetObject
+ #include "Prefix.h"
++#include <algorithm>
+ #include <cstring>
++#include <tuple>
+ #include <chrono>
+ #include <format>
+ #include <random>
+@@ -20,6 +22,7 @@ namespace Prefix {
+ 			float weight;
+ 			float dmg, spec, stag;                        // weapons: % damage, crit % (blades, bows) or pen (blunt, x4 %), % stagger
+ 			float armor, mag, hp, st, mreg, hreg, sreg;   // wearables: flat armor / magicka / health / stamina, % regen
++			float cost, power;                            // staves: % cheaper / % stronger spells of the staff's school
+ 		};
+ 
+ 		constexpr float kNoneWeight = 20.0f;
+@@ -59,6 +62,21 @@ namespace Prefix {
+ 			{ "Exalted", 1, 0, 0, 0, 10, 15, 15, 15 },
+ 		};
+ 
++		// Dec 5 (user): staves are for casting, not hitting. While one is in your hand: magicka, magicka regen and its
++		// own school (cost = % cheaper spells of that school, power = % stronger). Skyrim has no casting speed stat.
++		constexpr Mod kStaff[] = {
++			{ .name = "Inept", .weight = 6, .cost = -10 },
++			{ .name = "Ignorant", .weight = 6, .power = -10 },
++			{ .name = "Deranged", .weight = 5, .mag = -15, .mreg = -10 },
++			{ .name = "Adept", .weight = 8, .cost = 10 },
++			{ .name = "Mystic", .weight = 8, .power = 10 },
++			{ .name = "Taboo", .weight = 7, .mreg = 15, .power = 5 },
++			{ .name = "Manic", .weight = 6, .mag = -10, .cost = 15 },
++			{ .name = "Furious", .weight = 5, .cost = -5, .power = 20 },
++			{ .name = "Celestial", .weight = 3, .mag = 25, .power = 12 },
++			{ .name = "Mythical", .weight = 1, .mag = 25, .mreg = 15, .cost = 15, .power = 15 },
++		};
++
+ 		struct Gem { const char* name; int tier; };
+ 		constexpr Gem kGems[] = {
+ 			{ "Garnet", 0 }, { "Amethyst", 0 },
+@@ -75,6 +93,12 @@ namespace Prefix {
+ 			RE::ActorValue::kStamina, RE::ActorValue::kMagickaRateMult, RE::ActorValue::kHealRateMult, RE::ActorValue::kStaminaRateMult };
+ 		constexpr std::size_t kSlots = std::size(kAV);
+ 		std::array<float, kSlots> g_applied{};
++		// staff slots: cost then power, per school (alteration, conjuration, destruction, illusion, restoration); cosave 'PAPS'
++		constexpr RE::ActorValue kSchoolAV[] = { RE::ActorValue::kAlterationModifier, RE::ActorValue::kConjurationModifier,
++			RE::ActorValue::kDestructionModifier, RE::ActorValue::kIllusionModifier, RE::ActorValue::kRestorationModifier,
++			RE::ActorValue::kAlterationPowerModifier, RE::ActorValue::kConjurationPowerModifier, RE::ActorValue::kDestructionPowerModifier,
++			RE::ActorValue::kIllusionPowerModifier, RE::ActorValue::kRestorationPowerModifier };
++		std::array<float, std::size(kSchoolAV)> g_school{};
+ 
+ 		bool g_enabled = true;
+ 		std::uint32_t g_key = 34;  // G
+@@ -82,7 +106,7 @@ namespace Prefix {
+ 		float g_armorScale = 0.12f;
+ 		float g_armorCap = 80.0f;
+ 
+-		enum class Kind { kNone, kBlade, kBlunt, kRanged, kWear };
++		enum class Kind { kNone, kBlade, kBlunt, kRanged, kWear, kStaff };
+ 
+ 		std::mt19937& Rng() {
+ 			static std::mt19937 rng{ std::random_device{}() };
+@@ -93,6 +117,7 @@ namespace Prefix {
+ 		Kind KindOf(const RE::TESForm* a_form) {
+ 			if (!a_form) return Kind::kNone;
+ 			if (auto* w = a_form->As<RE::TESObjectWEAP>()) {
++				if (w->IsStaff() && !w->IsBound()) return w->GetPlayable() ? Kind::kStaff : Kind::kNone;
+ 				if (w->IsBound() || w->IsStaff() || w->IsHandToHandMelee() || !w->GetPlayable()) return Kind::kNone;
+ 				switch (w->GetWeaponType()) {
+ 				case RE::WEAPON_TYPE::kBow:
+@@ -115,6 +140,7 @@ namespace Prefix {
+ 
+ 		std::span<const Mod> TableOf(Kind k) {
+ 			if (k == Kind::kWear) return kWear;
++			if (k == Kind::kStaff) return kStaff;
+ 			return kWeapon;
+ 		}
+ 
+@@ -231,6 +257,24 @@ namespace Prefix {
+ 		}
+ 
+ 		// --- player bonuses (actor values, saved in our cosave record) ------------------
++		int StaffSchool(const RE::TESBoundObject* a_obj) {  // 0-4 = alteration .. restoration, -1 = none
++			const auto* w = a_obj ? a_obj->As<RE::TESObjectWEAP>() : nullptr;
++			const auto* ench = w ? w->formEnchanting : nullptr;
++			if (!ench) return -1;
++			for (auto* e : ench->effects) {
++				if (!e || !e->baseEffect) continue;
++				switch (e->baseEffect->data.associatedSkill) {
++				case RE::ActorValue::kAlteration: return 0;
++				case RE::ActorValue::kConjuration: return 1;
++				case RE::ActorValue::kDestruction: return 2;
++				case RE::ActorValue::kIllusion: return 3;
++				case RE::ActorValue::kRestoration: return 4;
++				default: break;
++				}
++			}
++			return -1;
++		}
++
+ 		void Recalc() {
+ 			auto* pc = RE::PlayerCharacter::GetSingleton();
+ 			if (!pc) return;
+@@ -243,12 +287,31 @@ namespace Prefix {
+ 					}
+ 				});
+ 			}
++			std::array<float, std::size(kSchoolAV)> school{};
++			if (g_enabled)
++				for (const bool left : { false, true }) {
++					auto* e = pc->GetEquippedEntryData(left);
++					if (!e || !e->object || KindOf(e->object) != Kind::kStaff) continue;
++					if (auto* m = ModOf(Kind::kStaff, HandList(e, left))) {
++						want[1] += m->mag;
++						want[4] += m->mreg;
++						if (const int sc = StaffSchool(e->object); sc >= 0) {
++							school[sc] += m->cost;
++							school[5 + sc] += m->power;
++						}
++					}
++				}
+ 			auto* av = pc->AsActorValueOwner();
+ 			for (std::size_t i = 0; i < kSlots; ++i) {
+ 				const float d = want[i] - g_applied[i];
+ 				if (std::abs(d) > 0.0001f) av->RestoreActorValue(RE::ACTOR_VALUE_MODIFIER::kTemporary, kAV[i], d);  // vfunc 06 = adds to that modifier
+ 			}
+ 			g_applied = want;
++			for (std::size_t i = 0; i < school.size(); ++i) {
++				const float d = school[i] - g_school[i];
++				if (std::abs(d) > 0.0001f) av->RestoreActorValue(RE::ACTOR_VALUE_MODIFIER::kTemporary, kSchoolAV[i], d);
++			}
++			g_school = school;
+ 		}
+ 
+ 		// --- hits ------------------------------------------------------------------------
+@@ -424,7 +487,12 @@ namespace Prefix {
+ 				if (!s.empty()) s += ", ";
+ 				s += std::format("{:+g}{} {}", v, pct ? "%" : "", what);
+ 			};
+-			if (k == Kind::kWear) {
++			if (k == Kind::kStaff) {
++				add(m->mag, "magicka", false);
++				add(m->mreg, "magicka regen", true);
++				add(-m->cost, "cost of its school's spells", true);
++				add(m->power, "power of its school's spells", true);
++			} else if (k == Kind::kWear) {
+ 				add(m->armor, "armor", false);
+ 				add(m->mag, "magicka", false);
+ 				add(m->hp, "health", false);
+@@ -543,6 +611,70 @@ namespace Prefix {
+ 			});
+ 		}
+ 
++		// --- Dec 5 (user: the prefix must stay through tempering, repair and enchanting) ----------------------------
++		// Tempering / repairing keep the item (its name, so its prefix). Enchanting makes a NEW item whose name comes from
++		// the name box, so the prefix could drop or be re-rolled. The gear you carry is noted when the Crafting Menu
++		// opens; when it closes, an item that went missing hands its prefix (or its "no prefix") to the new copy of the
++		// same base item. ponytail: matched by base item only; melting one copy while forging another of the same base in
++		// the same visit would move the prefix too.
++		struct Snap { RE::TESBoundObject* obj; const Mod* mod; };
++		std::vector<Snap> g_snap;
++		std::vector<RE::ExtraDataList*> g_snapLists;
++
++		template <class F>
++		void ForEachGearList(F&& a_fn) {
++			auto* pc = RE::PlayerCharacter::GetSingleton();
++			auto* changes = pc ? pc->GetInventoryChanges() : nullptr;
++			if (!changes || !changes->entryList) return;
++			for (auto* e : *changes->entryList) {
++				if (!e || !e->object || !e->extraLists) continue;
++				const Kind k = KindOf(e->object);
++				if (k == Kind::kNone) continue;
++				for (auto* l : *e->extraLists)
++					if (l) a_fn(e->object, k, l);
++			}
++		}
++
++		void SnapGear() {
++			g_snap.clear();
++			g_snapLists.clear();
++			ForEachGearList([](RE::TESBoundObject* o, Kind k, RE::ExtraDataList* l) {
++				if (!Rolled(l)) return;
++				g_snap.push_back({ o, ModOf(k, l) });
++				g_snapLists.push_back(l);
++			});
++		}
++
++		void CarryPrefixes() {
++			if (g_snap.empty()) return;
++			std::vector<std::tuple<RE::TESBoundObject*, Kind, RE::ExtraDataList*>> fresh;
++			ForEachGearList([&](RE::TESBoundObject* o, Kind k, RE::ExtraDataList* l) {
++				if (std::find(g_snapLists.begin(), g_snapLists.end(), l) == g_snapLists.end()) {
++					fresh.emplace_back(o, k, l);
++					return;
++				}
++				const Mod* m = ModOf(k, l);
++				if (auto it = std::find_if(g_snap.begin(), g_snap.end(), [&](const Snap& x) { return x.obj == o && x.mod == m; }); it != g_snap.end())
++					g_snap.erase(it);
++			});
++			int moved = 0;
++			for (auto& [o, k, l] : fresh) {
++				auto it = std::find_if(g_snap.begin(), g_snap.end(), [&](const Snap& x) { return x.obj == o; });
++				if (it == g_snap.end()) continue;
++				if (!Rolled(l) || ModOf(k, l) != it->mod) {
++					SetMod(o, l, k, it->mod);
++					++moved;
++				}
++				g_snap.erase(it);
++			}
++			g_snap.clear();
++			g_snapLists.clear();
++			if (moved) {
++				logger::info("Prefixes: {} prefix(es) carried onto newly crafted / enchanted copies", moved);
++				Recalc();
++			}
++		}
++
+ 		// --- event sinks ---------------------------------------------------------------
+ 		class Sinks :
+ 			public RE::BSTEventSink<RE::TESContainerChangedEvent>,
+@@ -579,6 +711,10 @@ namespace Prefix {
+ 			}
+ 
+ 			RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent* a_ev, RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override {
++				if (a_ev && a_ev->menuName == RE::CraftingMenu::MENU_NAME) {
++					if (a_ev->opening) SKSE::GetTaskInterface()->AddTask([] { SnapGear(); });
++					else SKSE::GetTaskInterface()->AddTask([] { CarryPrefixes(); });
++				}
+ 				if (a_ev && a_ev->opening && a_ev->menuName == RE::InventoryMenu::MENU_NAME) {
+ 					g_nearBench = NearBench();
+ 					static auto last = std::chrono::steady_clock::time_point{};
+@@ -608,6 +744,7 @@ namespace Prefix {
+ 
+ 		void Save(SKSE::SerializationInterface* a_intfc) {
+ 			if (a_intfc->OpenRecord(kRecord, 1)) a_intfc->WriteRecordData(g_applied.data(), sizeof(g_applied));
++			if (a_intfc->OpenRecord('PAPS', 1)) a_intfc->WriteRecordData(g_school.data(), sizeof(g_school));  // staff school slots
+ 			FlipSave::Save(a_intfc);  // same cosave id, record 'STOK'
+ 			FlipTorch::Save(a_intfc);  // record 'TRCH'
+ 			FlipLoot::Save(a_intfc);   // record 'ALPK'
+@@ -617,12 +754,13 @@ namespace Prefix {
+ 			std::uint32_t type, version, length;
+ 			while (a_intfc->GetNextRecordInfo(type, version, length))
+ 				if (type == kRecord && length == sizeof(g_applied)) a_intfc->ReadRecordData(g_applied.data(), sizeof(g_applied));
++				else if (type == 'PAPS' && length == sizeof(g_school)) a_intfc->ReadRecordData(g_school.data(), sizeof(g_school));
+ 				else if (type == 'STOK') FlipSave::Load(a_intfc, version, length);
+ 				else if (type == 'TRCH') FlipTorch::Load(a_intfc, length);
+ 				else if (type == 'ALPK') FlipLoot::Load(a_intfc, version, length);
+ 		}
+ 
+-		void Revert(SKSE::SerializationInterface*) { g_applied = {}; FlipSave::Revert(); FlipTorch::Revert(); FlipLoot::Revert(); }
++		void Revert(SKSE::SerializationInterface*) { g_applied = {}; g_school = {}; FlipSave::Revert(); FlipTorch::Revert(); FlipLoot::Revert(); }
+ 	}
+ 
+ 	bool Enabled() { return g_enabled; }

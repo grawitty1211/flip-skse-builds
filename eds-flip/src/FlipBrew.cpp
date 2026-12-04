@@ -10,6 +10,8 @@
 //   spirit multiplies what the brew made (Catalysis included); each extra copy takes its own bottle.
 // - No bottle / no spirit: the craft is refused (corner note + sound) before the game makes anything. Out of either at the
 //   start or after a brew: the menu's own exit runs (you get up), never under an open message box (crash Nov 28).
+// - Dec 4: an Alchemist's vial (any item with the keyword FLIP_SB_Vial; the Alchemy perk Alchemist's Vial makes them
+//   drop from slain people) is a fourth kind: x5.
 // - T = next kind you carry. The menu's button shows "<kind> (<brews left>)" (craftingmenu.swf v9: _root.ALC_*), and its
 //   SB_Brew event (sent after each brew) just gets the button back.
 // AlchemyMenu::ProcessUserEvent (AE 51377) calls CraftItem (51354) for "XButton"; the mouse Craft button queues the same
@@ -17,7 +19,9 @@
 namespace FlipBrew {
 	namespace {
 		constexpr std::uint32_t kKeyT = 20;
-		const char* kLabels[3] = { "Spirit x1", "Potent spirit x2", "Rare spirit x3" };
+		constexpr int kKinds = 4;
+		const char* kLabels[kKinds] = { "Spirit x1", "Potent spirit x2", "Rare spirit x3", "Alchemist's vial x5" };
+		constexpr int kMult[kKinds] = { 1, 2, 3, 5 };
 
 		bool g_on = false;
 		RE::TESBoundObject* g_bottle = nullptr;  // Alchemy Requires Bottles Redux.esp 0x800 (none: unlimited)
@@ -27,18 +31,25 @@ namespace FlipBrew {
 
 		struct Stock {
 			int bottles = 9999, total = 0;
-			std::array<int, 3> cnt{};
-			std::array<RE::TESBoundObject*, 3> cheapest{};
+			std::array<int, kKinds> cnt{};
+			std::array<RE::TESBoundObject*, kKinds> cheapest{};
 		};
 
 		RE::PlayerCharacter* PC() { return RE::PlayerCharacter::GetSingleton(); }
 
-		int Kind(const RE::TESBoundObject* a_obj) {
+		bool IsVial(RE::TESBoundObject* a_obj) {
+			auto* kf = a_obj ? a_obj->As<RE::BGSKeywordForm>() : nullptr;
+			return kf && kf->HasKeywordString("FLIP_SB_Vial");
+		}
+
+		int Kind(RE::TESBoundObject* a_obj) {
+			if (IsVial(a_obj)) return 3;
 			const auto v = a_obj->GetGoldValue();
 			return v <= 40 ? 0 : v <= 80 ? 1 : 2;
 		}
 
 		bool IsSpirit(RE::TESBoundObject* a_obj) {
+			if (IsVial(a_obj)) return a_obj != g_bottle;
 			auto* alch = a_obj ? a_obj->As<RE::AlchemyItem>() : nullptr;
 			if (!alch || a_obj == g_bottle) return false;
 			for (auto* k : { "AlcoholMead", "AlcoholWine", "AlcoholGrain", "AlcoholSpirit", "AlcoholRectifiedSpirit" })
@@ -65,8 +76,8 @@ namespace FlipBrew {
 		}
 
 		int NextKind(const Stock& a_s, int a_start) {
-			for (int i = 0; i < 3; ++i)
-				if (const int k = (a_start + i) % 3; a_s.cnt[k] > 0) return k;
+			for (int i = 0; i < kKinds; ++i)
+				if (const int k = (a_start + i) % kKinds; a_s.cnt[k] > 0) return k;
 			return -1;
 		}
 
@@ -169,10 +180,10 @@ namespace FlipBrew {
 			if (!potion || made <= 0) return;  // nothing was brewed (no new potion)
 
 			pc->RemoveItem(spirit, 1, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
-			const int extra = (std::min)(kind * made, s.bottles - 1);
+			const int extra = (std::min)((kMult[kind] - 1) * made, s.bottles - 1);
 			if (g_bottle) pc->RemoveItem(g_bottle, 1 + extra, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
 			if (extra > 0) pc->AddObjectToContainer(potion, nullptr, extra, nullptr);
-			logger::info("[SB] brew {} x{} ({} -> {} extra, spirit {:X})", made, kind + 1, potion->GetName(), extra, spirit->GetFormID());
+			logger::info("[SB] brew {} x{} ({} -> {} extra, spirit {:X})", made, kMult[kind], potion->GetName(), extra, spirit->GetFormID());
 
 			s = Count();
 			if (Settle(s, false)) Show(s);

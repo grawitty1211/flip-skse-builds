@@ -1,0 +1,48 @@
+diff --git a/src/FlipBrew.cpp b/src/FlipBrew.cpp
+index 44dcb2c..95c6730 100644
+--- a/src/FlipBrew.cpp
++++ b/src/FlipBrew.cpp
+@@ -18,7 +18,7 @@
+ // - Dec 5 (user: a Spirits section in the alchemy menu instead of the T key): craftingmenu.swf v10 shows a "Spirits" tab
+ //   listing every spirit you carry ("<name> x<mult>", count); one with fewer empty bottles than its multiplier is greyed
+ //   out. Picking one (FLIP_SB_Pick, strArg = form id) makes it the spirit the next brews use; the Craft button reads
+-//   "Craft x<mult> (<brews left>)". _root.ALC_SpiritsStr = "id|text|count|1/0;..." , _root.ALC_Craft = " x3 (4)", then
++//   "Craft x<mult>" (first row: your empty bottles). _root.ALC_SpiritsStr = "id|text|count|1/0;..." , _root.ALC_Craft = " x3", then
+ //   _root.FLIP_Refresh() (swf v10). The T key is gone. Older swfs still get ALC_Base / ALC_Left / ALC_Ready.
+ // AlchemyMenu::ProcessUserEvent (AE 51377) calls CraftItem (51354) for "XButton"; the mouse Craft button queues the same
+ // user event, so that one call site sees every craft.
+@@ -120,7 +120,8 @@ namespace FlipBrew {
+ 			if (!g_session || g_gone || !menu || !menu->uiMovie || !g_pickForm) return;
+ 			const int mult = kMult[g_pick];
+ 			const int n = (std::min)(Have(a_s, g_pickForm), a_s.bottles / mult);
+-			std::string rows;
++			// Dec 5 (user): the bottles show as the first row of the Spirits tab, so the Craft button only says the multiplier
++			std::string rows = g_bottle ? std::format("0|{}|{}|0", g_bottle->GetName(), a_s.bottles) : std::string();
+ 			for (auto& [o, cnt] : a_s.items) {
+ 				std::string name = o->GetName();
+ 				std::erase(name, '|');
+@@ -133,7 +134,7 @@ namespace FlipBrew {
+ 			v->CreateString(&str, rows.c_str());
+ 			v->SetVariable("_root.ALC_SpiritsStr", str);
+ 			RE::GFxValue craft;
+-			v->CreateString(&craft, std::format(" x{} ({})", mult, n).c_str());
++			v->CreateString(&craft, std::format(" x{}", mult).c_str());
+ 			v->SetVariable("_root.ALC_Craft", craft);
+ 			v->SetVariable("_root.ALC_Base", RE::GFxValue(kLabels[g_pick]));  // swf v9 and older
+ 			v->SetVariable("_root.ALC_Left", RE::GFxValue(static_cast<double>(n)));
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index e7e8455..7ca52e3 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -1029,9 +1029,9 @@ namespace FlipRepair {
+ 		const char* kWords[] = { "Stalhrim", "Chitin", "Bonemold", "Dragon", "Daedric", "Ebony", "Glass", "Elven", "Dwarven", "Orcish",
+ 			"Nordic", "Quicksilver", "Falmer", "Silver", "Iron", "Leather", "Hide", "Fur", "Scale", "Steel", "Imperial", "Draugr",
+ 			"AncientNord", "Blades", "Chainmail", "Wolf", "Wood" };
+-		constexpr int kWordTier[] = { 13, 13, 13, 14, 15, 12, 11, 9, 8, 10, 7, 7, 5, 4, 2, 1, 1, 1, 6, 3, 3, 3, 3, 3, 3, 3, 0 };
++		constexpr int kWordTier[] = { 16, 13, 13, 14, 15, 12, 11, 9, 8, 10, 7, 7, 5, 4, 2, 1, 1, 1, 6, 3, 3, 3, 3, 3, 3, 3, 0 };
+ 
+-		int TierOf(RE::TESBoundObject* a_obj) {  // BRK_PlayerAlias.TierOf (+ Nov 28: no material + MagicDisallowEnchanting -> Orcish)
++		int TierOf(RE::TESBoundObject* a_obj) {  // BRK_PlayerAlias v12 TierOf (Stalhrim = 16, kit 0x820; no material + MagicDisallowEnchanting -> Orcish)
+ 			constexpr int n = static_cast<int>(std::size(kWords));
+ 			int best = n;
+ 			if (auto* kf = a_obj->As<RE::BGSKeywordForm>()) {

@@ -1,5 +1,5 @@
 diff --git a/src/Prefix.cpp b/src/Prefix.cpp
-index a0f9885..8ac520c 100644
+index a0f9885..497cc4e 100644
 --- a/src/Prefix.cpp
 +++ b/src/Prefix.cpp
 @@ -78,17 +78,6 @@ namespace Prefix {
@@ -71,11 +71,11 @@ index a0f9885..8ac520c 100644
 -					}
 +					// Dec 5 (user: show G in the bottom bar like the T hints, only where it works): inventorymenu.swf (Cleared
 +					// Ground - Loot Lists, patch_reforge.py) adds "G Reforge" on weapons / armor while _root.FLIP_Reforge is set.
-+					const bool near = g_nearBench;
-+					SKSE::GetTaskInterface()->AddUITask([near] {
++					const bool atBench = g_nearBench;
++					SKSE::GetTaskInterface()->AddUITask([atBench] {
 +						auto m = RE::UI::GetSingleton()->GetMenu<RE::InventoryMenu>();
 +						if (!m || !m->uiMovie) return;
-+						m->uiMovie->SetVariable("_root.FLIP_Reforge", RE::GFxValue(near));
++						m->uiMovie->SetVariable("_root.FLIP_Reforge", RE::GFxValue(atBench));
 +						RE::GFxValue sel;
 +						if (m->uiMovie->GetVariable(&sel, "_root.Menu_mc.inventoryLists.itemList.selectedEntry") && sel.IsObject()) {
 +							RE::GFxValue arg(true);

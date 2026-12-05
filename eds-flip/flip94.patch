@@ -1,0 +1,222 @@
+diff --git a/src/Events.cpp b/src/Events.cpp
+index 506aafb..767ec65 100644
+--- a/src/Events.cpp
++++ b/src/Events.cpp
+@@ -565,6 +565,7 @@ static std::int32_t OnUpdate() {
+ 		FlipLoot::Tick();
+ 		FlipPace::Tick();
+ 		FlipOutfit::Tick();
++		FlipLids::Tick();
+ 
+ 		// Run the dynamic system every second
+ 		if (g_deltaTime > 0) {
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index bc4336f..2fad58d 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -3,6 +3,7 @@
+ #include "SimpleIni.h"
+ #include <algorithm>
+ #include <array>
++#include <atomic>
+ #include <chrono>
+ #include <format>
+ #include <fstream>
+@@ -835,3 +836,171 @@ namespace FlipFav {
+ 	}
+ 	void Revert() { g_marks.clear(); }
+ }
++
++// =====================================================================================================================
++// FlipLids (Dec 5, user: script fades to black -> the eyelids close and open instead, KCD2-like)
++// The Papyrus natives ImageSpaceModifier.Apply / PopTo / Remove (AE 55936 / 55938 / 55939) end in tail jumps to
++// ImageSpaceModifierInstanceForm::Trigger / Stop; those go through here. A modifier whose fade colour turns black (a key
++// with alpha >= 0.9: FadeToBlack / Hold / Back, the MQ101 blackouts, mods' copies) is followed: each frame its fade
++// alpha (keys at age / duration, x strength) goes to the HUD as _root.FLIP_Forced (eyelids.swf v5 closes the lids by
++// it), and the black itself is held back (instance strength ~0) until the lids are 90% shut. Only while the eyelids
++// widget drew a visible frame in the last ~0.6 s (_root.FLIP_LidsT); else the vanilla black.
++// =====================================================================================================================
++namespace FlipLids {
++	namespace {
++		using TriggerFn = RE::ImageSpaceModifierInstanceForm* (*)(RE::TESImageSpaceModifier*, float, RE::NiAVObject*);
++		using StopFn = void (*)(RE::TESImageSpaceModifier*);
++		struct Curve {
++			bool black = false;
++			bool anim = true;
++			float dur = 1.f;
++			std::array<float, 21> a{};
++		};
++		struct Live {
++			RE::NiPointer<RE::ImageSpaceModifierInstanceForm> inst;
++			RE::TESImageSpaceModifier* imod;
++			float s;
++		};
++		bool g_on = false;
++		std::mutex g_lock;
++		std::unordered_map<RE::FormID, Curve> g_curves;
++		std::vector<Live> g_live;
++		std::atomic<bool> g_alive{ false };
++		float g_sent = -1.f;
++		double g_poll = 0.0;
++		TriggerFn g_trigger = nullptr;
++		StopFn g_stop = nullptr;
++
++		const Curve& Get(RE::TESImageSpaceModifier* a_m) {
++			auto it = g_curves.find(a_m->formID);
++			if (it != g_curves.end()) return it->second;
++			Curve c;
++			c.anim = a_m->data.animatable;
++			c.dur = a_m->data.duration > 0.01f ? a_m->data.duration : 1.f;
++			auto* ci = a_m->fadeColor.get();
++			auto* cd = ci ? ci->colorData.get() : nullptr;
++			if (cd && cd->keys && cd->numKeys > 0 && cd->keySize >= 20) {
++				const auto* base = reinterpret_cast<const std::uint8_t*>(cd->keys);
++				const auto key = [&](std::uint32_t i) { return reinterpret_cast<const float*>(base + std::size_t(i) * cd->keySize); };
++				float tmax = 0.f;
++				for (std::uint32_t i = 0; i < cd->numKeys; ++i) {
++					const float* k = key(i);
++					tmax = std::max(tmax, k[0]);
++					if (k[4] >= 0.9f && k[1] + k[2] + k[3] < 0.3f) c.black = true;
++				}
++				const float sc = tmax > 1.01f ? c.dur : 1.f;  // key times relative (0..1), or seconds
++				for (int j = 0; j <= 20 && c.black; ++j) {
++					const float x = j / 20.f * sc;
++					float v = key(cd->numKeys - 1)[4];
++					if (x <= key(0)[0]) v = key(0)[4];
++					else
++						for (std::uint32_t i = 1; i < cd->numKeys; ++i) {
++							const float *k0 = key(i - 1), *k1 = key(i);
++							if (x <= k1[0]) {
++								const float u = k1[0] > k0[0] ? (x - k0[0]) / (k1[0] - k0[0]) : 1.f;
++								v = k0[4] + (k1[4] - k0[4]) * u;
++								break;
++							}
++						}
++					c.a[j] = std::clamp(v, 0.f, 1.f);
++				}
++			}
++			return g_curves.emplace(a_m->formID, c).first->second;
++		}
++		float Alpha(const Curve& c, float a_age) {
++			const float x = c.anim ? std::clamp(a_age / c.dur, 0.f, 1.f) : 0.f;
++			const float f = x * 20.f;
++			const int i = std::min(int(f), 19);
++			return c.a[i] + (c.a[i + 1] - c.a[i]) * (f - i);
++		}
++		void Shape(Live& l) {
++			const float a = std::clamp(Alpha(Get(l.imod), l.inst->age) * l.s, 0.f, 1.f);
++			l.inst->strength = a >= 0.9f ? l.s : 0.0001f;
++		}
++		RE::ImageSpaceModifierInstanceForm* MyTrigger(RE::TESImageSpaceModifier* a_imod, float a_strength, RE::NiAVObject* a_target) {
++			auto* inst = g_trigger(a_imod, a_strength, a_target);
++			if (inst && a_imod && !a_target && g_alive.load()) {
++				std::lock_guard lk(g_lock);
++				if (Get(a_imod).black) {
++					std::erase_if(g_live, [&](const Live& l) { return l.imod == a_imod; });
++					g_live.push_back({ RE::NiPointer<RE::ImageSpaceModifierInstanceForm>(inst), a_imod, a_strength });
++					Shape(g_live.back());
++				}
++			}
++			return inst;
++		}
++		void MyStop(RE::TESImageSpaceModifier* a_imod) {
++			{
++				std::lock_guard lk(g_lock);
++				std::erase_if(g_live, [&](const Live& l) { return l.imod == a_imod; });
++			}
++			g_stop(a_imod);
++		}
++		bool Site(std::uintptr_t a_site, std::uint8_t a_op, std::uintptr_t a_target) {
++			const auto* p = reinterpret_cast<const std::uint8_t*>(a_site);
++			return p[0] == a_op && a_site + 5 + *reinterpret_cast<const std::int32_t*>(p + 1) == a_target;
++		}
++	}
++
++	void Init() {
++		g_on = IniOn("Lids") && REL::Module::IsAE();
++		if (!g_on) return;
++		const auto trig = REL::ID(18570).address(), stop = REL::ID(18573).address();
++		const auto apply = REL::ID(55936).address() + 0x9, popStop = REL::ID(55938).address() + 0xC,
++				   popTrig = REL::ID(55938).address() + 0x22, remove = REL::ID(55939).address() + 0x3;
++		if (!Site(apply, 0xE9, trig) || !Site(popStop, 0xE8, stop) || !Site(popTrig, 0xE9, trig) || !Site(remove, 0xE9, stop)) {
++			logger::warn("FlipLids: this game version's code differs, left off");
++			g_on = false;
++			return;
++		}
++		g_trigger = reinterpret_cast<TriggerFn>(trig);
++		g_stop = reinterpret_cast<StopFn>(stop);
++		auto& t = SKSE::GetTrampoline();
++		t.write_branch<5>(apply, MyTrigger);
++		t.write_branch<5>(popTrig, MyTrigger);
++		t.write_call<5>(popStop, MyStop);
++		t.write_branch<5>(remove, MyStop);
++		logger::info("FlipLids: fades to black go to the eyelids");
++	}
++
++	void Tick() {
++		if (!g_on) return;
++		float f = 0.f;
++		{
++			std::lock_guard lk(g_lock);
++			for (auto it = g_live.begin(); it != g_live.end();) {
++				auto* inst = it->inst.get();
++				const auto& c = Get(it->imod);
++				// the game let go of it (finished, stopped elsewhere, a load): only our reference is left
++				if (!inst || inst->GetRefCount() <= 1 || (c.anim && inst->age > c.dur + 0.05f)) {
++					it = g_live.erase(it);
++					continue;
++				}
++				f = std::max(f, std::clamp(Alpha(c, inst->age) * it->s, 0.f, 1.f));
++				Shape(*it);
++				++it;
++			}
++		}
++		const double now = Now();
++		if (std::abs(f - g_sent) < 0.002f && now - g_poll < 0.25) return;
++		g_sent = f;
++		g_poll = now;
++		SKSE::GetTaskInterface()->AddUITask([f] {
++			static double seen = -10.0, last = -2.0;
++			auto* ui = RE::UI::GetSingleton();
++			RE::GPtr<RE::IMenu> hud;
++			if (ui) hud = ui->GetMenu(RE::HUDMenu::MENU_NAME);
++			if (!hud || !hud->uiMovie) {
++				g_alive = false;
++				return;
++			}
++			hud->uiMovie->SetVariable("_root.FLIP_Forced", RE::GFxValue(double(f)));
++			RE::GFxValue v;
++			double t = -1.0;
++			if (hud->uiMovie->GetVariable(&v, "_root.FLIP_LidsT") && v.IsNumber()) t = v.GetNumber();
++			if (t > 0.0 && t != last) seen = Now();
++			last = t;
++			g_alive = Now() - seen < 0.6;
++		});
++	}
++}
+diff --git a/src/FlipNative.h b/src/FlipNative.h
+index bd1adab..f97baf3 100644
+--- a/src/FlipNative.h
++++ b/src/FlipNative.h
+@@ -31,3 +31,9 @@ namespace FlipFav {
+ 	void Load(SKSE::SerializationInterface* a_intfc, std::uint32_t a_length);
+ 	void Revert();
+ }
++// FLIP Dec 5 (user: the fades to black in scenes - carriages, ferries, Mercer, Helgen - should be the eyelids closing and
++// opening instead). Native.ini [Lids] Enabled.
++namespace FlipLids {
++	void Init();
++	void Tick();
++}
+diff --git a/src/main.cpp b/src/main.cpp
+index 4686ab9..69df324 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -37,6 +37,7 @@ static void SKSEMessageHandler(SKSE::MessagingInterface::Message* message)
+ 		FlipPace::Init();
+ 		FlipOutfit::Init();
+ 		FlipFav::Init();
++		FlipLids::Init();
+ 		PlayerGraphEventHook::Install();
+ 		// Account for other plugins hat might add new temper recipes
+ 		SKSE::GetTaskInterface()->AddTask([] { Utility::GetSingleton()->CacheTemperRecipes(); });

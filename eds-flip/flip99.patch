@@ -1,0 +1,38 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index 7ca52e3..fb3d0be 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -1059,13 +1059,24 @@ namespace FlipRepair {
+ 		}
+ 		bool AtFire(RE::CraftingSubMenus::CraftingSubMenu* a_sub) {
+ 			auto* f = a_sub ? a_sub->furniture : nullptr;
+-			if (!f || !f->HasKeywordString("CraftingCookpot")) return false;
++			// Camping_CampfireCookingShared (Update.esm): CC Camping's own campfire (the camp you pitch) and Campfire's fires
++			if (!f || !(f->HasKeywordString("CraftingCookpot") || f->HasKeywordString("Camping_CampfireCookingShared"))) return false;
+ 			auto* cell = PC() ? PC()->GetParentCell() : nullptr;
+ 			std::string name = f->GetName();
+ 			std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+ 			return (cell && !cell->IsInteriorCell()) || name.find("fire") != std::string::npos;
+ 		}
+ 
++		// Dec 5 (user): sitting down at a campfire's menu warms you right through (freezing weather): Survival Mode's cold
++		// back to 0 (Survival_ColdNeedValue; SMI's cold health penalty follows it on its next update)
++		void Warm() {
++			auto* g = RE::TESDataHandler::GetSingleton()->LookupForm<RE::TESGlobal>(0x81B, "ccQDRSSE001-SurvivalMode.esl");
++			if (g && g->value > 0.0f) {
++				g->value = 0.0f;
++				RE::DebugNotification("The fire's warmth soaks into you.");
++			}
++		}
++
+ 		void Build() {
+ 			g_rows.clear();
+ 			auto* changes = PC() ? PC()->GetInventoryChanges() : nullptr;
+@@ -1150,6 +1161,7 @@ namespace FlipRepair {
+ 					}
+ 					g_here = AtFire(sub);
+ 					if (!g_here) return;
++					Warm();
+ 					Build();
+ 					Push();
+ 				});

@@ -1,0 +1,40 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index dd5e964..fd781ac 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -1231,6 +1231,25 @@ namespace FlipRepair {
+ 			if (v->GetVariable(&fn, "_root.FLIP_Refresh") && !fn.IsUndefined()) v->Invoke("_root.FLIP_Refresh", nullptr, nullptr, 0);
+ 		}
+ 
++		// Dec 6: at the camp campfire the menu's script was not running yet when the list was sent (no tab, no T button):
++		// wait until _root.FLIP_Refresh exists (up to ~90 frames), then send; send once more 0.6 s later.
++		void PushWhenReady(int a_tries) {
++			SKSE::GetTaskInterface()->AddTask([a_tries] {
++				auto menu = Menu();
++				if (!g_here || !menu || !menu->uiMovie) return;
++				RE::GFxValue fn;
++				const bool ready = menu->uiMovie->GetVariable(&fn, "_root.FLIP_Refresh") && !fn.IsUndefined();
++				if (!ready && a_tries < 90) { PushWhenReady(a_tries + 1); return; }
++				Push();
++				if (g_logged < 40) logger::info("FlipRepair: list sent after {} frame(s), menu script {}", a_tries, ready ? "ready" : "NOT ready");
++				if (a_tries >= 0)
++					std::thread([] {
++						std::this_thread::sleep_for(std::chrono::milliseconds(600));
++						SKSE::GetTaskInterface()->AddTask([] { if (g_here && Menu()) Push(); });
++					}).detach();
++			});
++		}
++
+ 		void Repair(std::size_t a_i) {
+ 			if (!g_here || a_i >= g_rows.size()) return;
+ 			Build();  // the list may have moved since it was shown: find the same copy again
+@@ -1277,8 +1296,8 @@ namespace FlipRepair {
+ 					if (!g_here) return;
+ 					if (g_kind == Kind::kFire) Warm();
+ 					Build();
+-					Push();
+ 					if (g_logged < 40) logger::info("FlipRepair: {} damaged item(s) listed", g_rows.size());
++					PushWhenReady(0);
+ 				});
+ 			}
+ 			Ctl ProcessEvent(RE::InputEvent* const* a_ev, RE::BSTEventSource<RE::InputEvent*>*) override {

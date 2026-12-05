@@ -1,0 +1,49 @@
+diff --git a/src/FlipBrew.cpp b/src/FlipBrew.cpp
+index 95c6730..3b4c907 100644
+--- a/src/FlipBrew.cpp
++++ b/src/FlipBrew.cpp
+@@ -111,7 +111,7 @@ namespace FlipBrew {
+ 		}
+ 
+ 		void Say(const char* a_msg) {
+-			RE::BSAudioManager::GetSingleton()->Play(0x3AD50);  // UIInventoryOpen, as before
++			RE::BSAudioManager::GetSingleton()->Play(0x3F293);  // UIInventoryOpenSD (0x3AD50 is its SOUN: Play(FormID) wants the descriptor)
+ 			RE::DebugNotification(a_msg);
+ 		}
+ 
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index fb3d0be..d1012da 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -1125,14 +1125,13 @@ namespace FlipRepair {
+ 			auto* kit = Kit(TierOf(r.obj));
+ 			if (!kit) return;
+ 			if (PC()->GetItemCount(kit) < 1) {
+-				RE::BSAudioManager::GetSingleton()->Play(0x3AD50);  // UIInventoryOpen: the "no" sound
++				RE::BSAudioManager::GetSingleton()->Play(0x3F293);  // UIInventoryOpenSD: the "no" sound
+ 				RE::DebugNotification(std::format("Need {}", kit->GetName()).c_str());
+ 				return;
+ 			}
+ 			FoundEquipData(r.obj, r.xl).SetItemHealthPercent(1.0f);
+ 			PC()->RemoveItem(kit, 1, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
+-			if (auto* snd = RE::TESForm::LookupByID<RE::TESSound>(0x27F0C); snd && snd->descriptor)  // NPCHumanBlacksmithHammer
+-				RE::BSAudioManager::GetSingleton()->Play(snd->descriptor);
++			RE::BSAudioManager::GetSingleton()->Play(0x10C646);  // UISmithingCreateGeneric: the forge's hammering (Dec 5, user)
+ 			RE::DebugNotification(std::format("{} repaired", r.obj->GetName()).c_str());
+ 			Build();
+ 			Push();
+diff --git a/src/Prefix.cpp b/src/Prefix.cpp
+index c4efd6f..609ce4d 100644
+--- a/src/Prefix.cpp
++++ b/src/Prefix.cpp
+@@ -659,7 +659,9 @@ namespace Prefix {
+ 			pc->RemoveItem(gem, 1, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
+ 			const Mod* m = Pick(k, false, ModOf(k, list));
+ 			SetMod(obj, list, k, m);
+-			Note(std::format("{}: {}", m->name, Describe(k, m)), "UIMenuOK");
++			Note(std::format("{}: {}", m->name, Describe(k, m)));
++			// Dec 5 (user: crafting should sound like it): the forge's improve sounds
++			RE::BSAudioManager::GetSingleton()->Play(k == Kind::kWear ? 0xC8C73 : 0xC8C70);  // UISmithingImproveArmor / Weapon
+ 			if (IsWornList(list)) Recalc();
+ 			SKSE::GetTaskInterface()->AddUITask([] {
+ 				if (auto m = RE::UI::GetSingleton()->GetMenu<RE::InventoryMenu>(); m && m->GetRuntimeData().itemList) m->GetRuntimeData().itemList->Update();

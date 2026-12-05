@@ -1,0 +1,103 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index fd781ac..dc47c92 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -739,13 +739,17 @@ namespace FlipFav {
+ 						if (l) { first = l; break; }
+ 				ch->SetFavorite(entry, first);
+ 			}
+-			if (want == 0xFF || (want < 8 && slotTaken)) return;
+-			if (entry->extraLists)
++			if (!(want == 0xFF || (want < 8 && slotTaken)) && entry->extraLists)
+ 				for (auto* l : *entry->extraLists)
+ 					if (auto* h = l ? l->GetByType<RE::ExtraHotkey>() : nullptr) {
+ 						h->hotkey = static_cast<RE::ExtraHotkey::Hotkey>(want);
+ 						break;
+ 					}
++			const auto after = MarkOf(entry);
++			static int s_logged = 0;
++			if (s_logged++ < 60)
++				logger::info("FlipFav: restore {:X}: had {:X}, want {:X}, now {:X} (extra lists {})", a_id, have ? *have : 0x100, want,
++					after ? *after : 0x100, entry->extraLists ? "yes" : "none");
+ 		}
+ 
+ 		void Sync() {
+@@ -764,6 +768,10 @@ namespace FlipFav {
+ 						Refav(id, true);  // came back as a plain favorite: put the red star / slot back, keep the record
+ 						continue;
+ 					}
++					if (const auto o = g_marks.find(id); o == g_marks.end() || o->second != *m) {
++						static int s_logged = 0;
++						if (s_logged++ < 60) logger::info("FlipFav: {:X} marked {:X} (was {:X})", id, *m, o == g_marks.end() ? 0x100 : o->second);
++					}
+ 					g_marks[id] = *m;
+ 				} else if (g_back.contains(id) && g_marks.contains(id)) {
+ 					// Dec 6 (user: the red star was lost after taking an item out of a chest and back): a return that
+@@ -792,8 +800,24 @@ namespace FlipFav {
+ 			if (a_name == RE::ContainerMenu::MENU_NAME) return static_cast<RE::ContainerMenu*>(a_menu)->GetRuntimeData().itemList;
+ 			if (a_name == RE::BarterMenu::MENU_NAME) return static_cast<RE::BarterMenu*>(a_menu)->GetRuntimeData().itemList;
+ 			if (a_name == RE::GiftMenu::MENU_NAME) return static_cast<RE::GiftMenu*>(a_menu)->GetRuntimeData().itemList;
++			if (a_name == RE::InventoryMenu::MENU_NAME) return static_cast<RE::InventoryMenu*>(a_menu)->GetRuntimeData().itemList;
+ 			return nullptr;
+ 		}
++		// Dec 6: marks as they were when the item menu opened, kept up to date by Cycle. The press is judged from this,
++		// not from the live mark, which the menu may already have flipped by the time we look.
++		// ponytail: keyed by base item, two copies of one item with different marks share one entry.
++		std::unordered_map<RE::FormID, int> g_open;  // -1 = no mark
++		void Snapshot() {
++			g_open.clear();
++			auto* pc = PC();
++			auto* ch = pc ? pc->GetInventoryChanges() : nullptr;
++			if (!ch || !ch->entryList) return;
++			for (auto* e : *ch->entryList)
++				if (e && e->object) {
++					const auto m = MarkOf(e);
++					g_open[e->object->GetFormID()] = m ? *m : -1;
++				}
++		}
+ 		void Cycle(std::string a_menu) {
+ 			auto menu = RE::UI::GetSingleton()->GetMenu(a_menu);
+ 			auto* il = menu ? ListOf(menu.get(), a_menu) : nullptr;
+@@ -801,9 +825,12 @@ namespace FlipFav {
+ 			auto* pc = PC();
+ 			if (!sel || !sel->data.objDesc || !sel->data.objDesc->object || !pc || sel->data.owner != pc->GetHandle().native_handle()) return;
+ 			auto* obj = sel->data.objDesc->object;
+-			const auto before = MarkOf(sel->data.objDesc);
++			const auto live = MarkOf(sel->data.objDesc);
++			const auto o = g_open.find(obj->GetFormID());
++			const int before = o != g_open.end() ? o->second : (live ? *live : -1);
+ 			// none -> favorite (0xFF), favorite -> important (0xFA), important / a slot -> none
+-			const int want = !before ? 0xFF : (*before == 0xFF ? 0xFA : -1);
++			const int want = before < 0 ? 0xFF : (before == 0xFF ? 0xFA : -1);
++			g_open[obj->GetFormID()] = want;
+ 			RE::ExtraDataList* xl = nullptr;
+ 			if (sel->data.objDesc->extraLists)
+ 				for (auto* l : *sel->data.objDesc->extraLists)
+@@ -863,9 +890,14 @@ namespace FlipFav {
+ 					auto* b = ev->AsButtonEvent();
+ 					if (!b || !b->IsDown()) continue;
+ 					const auto& ue = b->QUserEvent();
+-					if (ue != "ToggleFavorite" && ue != "Favorite") continue;
+ 					auto* ui = RE::UI::GetSingleton();
+-					for (const char* n : { "ContainerMenu", "BarterMenu", "GiftMenu" })
++					static int s_seen = 0;
++					if (s_seen < 40 && (ui->IsMenuOpen("InventoryMenu") || ui->IsMenuOpen("ContainerMenu") || ui->IsMenuOpen("BarterMenu"))) {
++						++s_seen;  // Dec 6: which name does the favorite key carry in item menus?
++						logger::info("FlipFav: key {} in an item menu -> '{}'", b->GetIDCode(), ue.c_str() ? ue.c_str() : "");
++					}
++					if (ue != "ToggleFavorite" && ue != "Favorite" && ue != "YButton") continue;
++					for (const char* n : { "ContainerMenu", "BarterMenu", "GiftMenu", "InventoryMenu" })
+ 						if (ui->IsMenuOpen(n)) {
+ 							Cycle(n);  // input runs on the main thread, before the menu handles the press: read the state now
+ 							break;
+@@ -874,6 +906,10 @@ namespace FlipFav {
+ 				return Ctl::kContinue;
+ 			}
+ 			Ctl ProcessEvent(const RE::MenuOpenCloseEvent* e, RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override {
++				if (e && e->opening &&
++					(e->menuName == RE::InventoryMenu::MENU_NAME || e->menuName == RE::ContainerMenu::MENU_NAME ||
++						e->menuName == RE::BarterMenu::MENU_NAME || e->menuName == RE::GiftMenu::MENU_NAME))
++					SKSE::GetTaskInterface()->AddTask([] { Snapshot(); });
+ 				if (e && !e->opening &&
+ 					(e->menuName == RE::InventoryMenu::MENU_NAME || e->menuName == RE::ContainerMenu::MENU_NAME ||
+ 						e->menuName == RE::BarterMenu::MENU_NAME || e->menuName == RE::FavoritesMenu::MENU_NAME || e->menuName == RE::GiftMenu::MENU_NAME))

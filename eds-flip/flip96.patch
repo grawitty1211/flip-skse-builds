@@ -1,0 +1,536 @@
+diff --git a/src/FlipBrew.cpp b/src/FlipBrew.cpp
+index e0ba66e..44dcb2c 100644
+--- a/src/FlipBrew.cpp
++++ b/src/FlipBrew.cpp
+@@ -2,7 +2,9 @@
+ #include "FlipFind.h"
+ #include "SimpleIni.h"
+ #include <array>
++#include <format>
+ #include <string>
++#include <vector>
+ 
+ // Same rules as SB_PlayerAlias v12, but checked and booked inside the game's own craft call, so nothing can lag behind:
+ // - Every potion / poison is brewed into a spirit: Spirit x1 / Potent spirit x2 / Rare spirit x3 (gold value up to 40 /
+@@ -13,13 +15,15 @@
+ //   start or after a brew: the menu's own exit runs (you get up), never under an open message box (crash Nov 28).
+ // - Dec 4: an Alchemist's vial (any item with the keyword FLIP_SB_Vial; the Alchemy perk Alchemist's Vial makes them
+ //   drop from slain people) is a fourth kind: x5.
+-// - T = next kind you carry. The menu's button shows "<kind> (<brews left>)" (craftingmenu.swf v9: _root.ALC_*), and its
+-//   SB_Brew event (sent after each brew) just gets the button back.
++// - Dec 5 (user: a Spirits section in the alchemy menu instead of the T key): craftingmenu.swf v10 shows a "Spirits" tab
++//   listing every spirit you carry ("<name> x<mult>", count); one with fewer empty bottles than its multiplier is greyed
++//   out. Picking one (FLIP_SB_Pick, strArg = form id) makes it the spirit the next brews use; the Craft button reads
++//   "Craft x<mult> (<brews left>)". _root.ALC_SpiritsStr = "id|text|count|1/0;..." , _root.ALC_Craft = " x3 (4)", then
++//   _root.FLIP_Refresh() (swf v10). The T key is gone. Older swfs still get ALC_Base / ALC_Left / ALC_Ready.
+ // AlchemyMenu::ProcessUserEvent (AE 51377) calls CraftItem (51354) for "XButton"; the mouse Craft button queues the same
+ // user event, so that one call site sees every craft.
+ namespace FlipBrew {
+ 	namespace {
+-		constexpr std::uint32_t kKeyT = 20;
+ 		constexpr int kKinds = 4;
+ 		const char* kLabels[kKinds] = { "Spirit x1", "Potent spirit x2", "Rare spirit x3", "Alchemist's vial x5" };
+ 		constexpr int kMult[kKinds] = { 1, 2, 3, 5 };
+@@ -29,11 +33,13 @@ namespace FlipBrew {
+ 		std::uintptr_t g_alchemyVtbl = 0;
+ 		bool g_session = false, g_gone = false;
+ 		int g_pick = -1;
++		RE::TESBoundObject* g_pickForm = nullptr;  // the spirit picked in the Spirits tab (or the default one)
+ 
+ 		struct Stock {
+ 			int bottles = 9999, total = 0;
+ 			std::array<int, kKinds> cnt{};
+ 			std::array<RE::TESBoundObject*, kKinds> cheapest{};
++			std::vector<std::pair<RE::TESBoundObject*, int>> items;  // every spirit you carry, with its count
+ 		};
+ 
+ 		RE::PlayerCharacter* PC() { return RE::PlayerCharacter::GetSingleton(); }
+@@ -69,6 +75,7 @@ namespace FlipBrew {
+ 				if (obj == g_bottle) { s.bottles = n; continue; }
+ 				if (!IsSpirit(obj)) continue;
+ 				const int k = Kind(obj);
++				s.items.emplace_back(obj, n);
+ 				s.cnt[k] += n;
+ 				s.total += n;
+ 				if (!s.cheapest[k] || obj->GetGoldValue() < s.cheapest[k]->GetGoldValue()) s.cheapest[k] = obj;
+@@ -76,10 +83,23 @@ namespace FlipBrew {
+ 			return s;
+ 		}
+ 
+-		int NextKind(const Stock& a_s, int a_start) {
+-			for (int i = 0; i < kKinds; ++i)
+-				if (const int k = (a_start + i) % kKinds; a_s.cnt[k] > 0) return k;
+-			return -1;
++		bool Usable(const Stock& a_s, RE::TESBoundObject* a_obj) {  // enough empty bottles for its multiplier
++			return a_obj && a_s.bottles >= kMult[Kind(a_obj)];
++		}
++		int Have(const Stock& a_s, RE::TESBoundObject* a_obj) {
++			for (auto& [o, n] : a_s.items)
++				if (o == a_obj) return n;
++			return 0;
++		}
++		// the picked spirit if you still carry it and have the bottles for it, else the cheapest usable one (lowest kind)
++		RE::TESBoundObject* Pick(const Stock& a_s) {
++			if (g_pickForm && Have(a_s, g_pickForm) > 0 && Usable(a_s, g_pickForm)) return g_pickForm;
++			RE::TESBoundObject* best = nullptr;
++			for (auto& [o, n] : a_s.items) {
++				if (n <= 0 || !Usable(a_s, o)) continue;
++				if (!best || Kind(o) < Kind(best) || (Kind(o) == Kind(best) && o->GetGoldValue() < best->GetGoldValue())) best = o;
++			}
++			return best;
+ 		}
+ 
+ 		RE::GPtr<RE::IMenu> Menu() { return RE::UI::GetSingleton()->GetMenu(RE::CraftingMenu::MENU_NAME); }
+@@ -97,12 +117,30 @@ namespace FlipBrew {
+ 
+ 		void Show(const Stock& a_s) {
+ 			auto menu = Menu();
+-			if (!g_session || g_gone || !menu || !menu->uiMovie || g_pick < 0) return;
+-			const int n = (std::min)(a_s.cnt[g_pick], a_s.bottles);
+-			menu->uiMovie->SetVariable("_root.ALC_Base", RE::GFxValue(kLabels[g_pick]));
+-			menu->uiMovie->SetVariable("_root.ALC_Left", RE::GFxValue(static_cast<double>(n)));
+-			menu->uiMovie->SetVariable("_root.ALC_Ready", RE::GFxValue(true));
+-			menu->uiMovie->Invoke("_root.Menu.UpdateButtonText", nullptr, nullptr, 0);
++			if (!g_session || g_gone || !menu || !menu->uiMovie || !g_pickForm) return;
++			const int mult = kMult[g_pick];
++			const int n = (std::min)(Have(a_s, g_pickForm), a_s.bottles / mult);
++			std::string rows;
++			for (auto& [o, cnt] : a_s.items) {
++				std::string name = o->GetName();
++				std::erase(name, '|');
++				std::erase(name, ';');
++				if (!rows.empty()) rows += ';';
++				rows += std::format("{}|{}{} x{}|{}|{}", o->GetFormID(), o == g_pickForm ? "> " : "", name, kMult[Kind(o)], cnt, Usable(a_s, o) ? 1 : 0);
++			}
++			auto* v = menu->uiMovie.get();
++			RE::GFxValue str;
++			v->CreateString(&str, rows.c_str());
++			v->SetVariable("_root.ALC_SpiritsStr", str);
++			RE::GFxValue craft;
++			v->CreateString(&craft, std::format(" x{} ({})", mult, n).c_str());
++			v->SetVariable("_root.ALC_Craft", craft);
++			v->SetVariable("_root.ALC_Base", RE::GFxValue(kLabels[g_pick]));  // swf v9 and older
++			v->SetVariable("_root.ALC_Left", RE::GFxValue(static_cast<double>(n)));
++			v->SetVariable("_root.ALC_Ready", RE::GFxValue(true));
++			RE::GFxValue fn;
++			if (v->GetVariable(&fn, "_root.FLIP_Refresh") && !fn.IsUndefined()) v->Invoke("_root.FLIP_Refresh", nullptr, nullptr, 0);
++			else v->Invoke("_root.Menu.UpdateButtonText", nullptr, nullptr, 0);
+ 		}
+ 
+ 		// the menu's own exit (like Tab: you get up), on a later frame and never under an open message box
+@@ -131,11 +169,13 @@ namespace FlipBrew {
+ 			Leave(0);
+ 		}
+ 
+-		// after a count: out of bottles / spirits -> leave; this kind used up -> the next one
++		// after a count: out of bottles / spirits (or no spirit you have the bottles for) -> leave; else the spirit to use
+ 		bool Settle(const Stock& a_s, bool a_start) {
+ 			if (a_s.bottles < 1) { SendAway(a_start ? "No empty bottle" : "Out of bottles"); return false; }
+ 			if (a_s.total < 1) { SendAway(a_start ? "No spirit" : "Out of spirits"); return false; }
+-			if (g_pick < 0 || a_s.cnt[g_pick] < 1) g_pick = NextKind(a_s, 0);
++			g_pickForm = Pick(a_s);
++			if (!g_pickForm) { SendAway("Not enough empty bottles for your spirits"); return false; }
++			g_pick = Kind(g_pickForm);
+ 			return true;
+ 		}
+ 
+@@ -145,7 +185,7 @@ namespace FlipBrew {
+ 				if (a_tries < 10) SKSE::GetTaskInterface()->AddTask([a_tries] { Start(a_tries + 1); });
+ 				return;
+ 			}
+-			g_session = true; g_gone = false; g_pick = -1;
++			g_session = true; g_gone = false; g_pick = -1; g_pickForm = nullptr;
+ 			const auto s = Count();
+ 			if (Settle(s, true)) Show(s);
+ 		}
+@@ -162,12 +202,12 @@ namespace FlipBrew {
+ 			auto* pc = PC();
+ 			const bool ready = *reinterpret_cast<void**>(static_cast<std::byte*>(a_menu) + 0x170) != nullptr;  // resultPotionEntry
+ 			if (!g_on || !pc || !ready || *reinterpret_cast<std::uintptr_t*>(a_menu) != g_alchemyVtbl) return _CraftItem(a_menu);
+-			if (!g_session) { g_session = true; g_gone = false; g_pick = -1; }
++			if (!g_session) { g_session = true; g_gone = false; g_pick = -1; g_pickForm = nullptr; }
+ 			if (g_gone) return;  // leaving: no more brews
+ 			auto s = Count();
+ 			if (!Settle(s, false)) return;  // refused before anything is made
+ 			const int kind = g_pick;
+-			auto* spirit = s.cheapest[kind];
++			auto* spirit = g_pickForm;
+ 
+ 			const auto before = Potions();
+ 			_CraftItem(a_menu);
+@@ -181,7 +221,7 @@ namespace FlipBrew {
+ 			if (!potion || made <= 0) return;  // nothing was brewed (no new potion)
+ 
+ 			pc->RemoveItem(spirit, 1, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
+-			const int extra = (std::min)((kMult[kind] - 1) * made, s.bottles - 1);
++			const int extra = (std::max)(0, (std::min)((kMult[kind] - 1) * made, s.bottles - 1));
+ 			if (g_bottle) pc->RemoveItem(g_bottle, 1 + extra, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
+ 			if (extra > 0) pc->AddObjectToContainer(potion, nullptr, extra, nullptr);
+ 			logger::info("[SB] brew {} x{} ({} -> {} extra, spirit {:X})", made, kMult[kind], potion->GetName(), extra, spirit->GetFormID());
+@@ -193,7 +233,6 @@ namespace FlipBrew {
+ 		// ------------------------------------------------------------------ events
+ 		class Sinks :
+ 			public RE::BSTEventSink<RE::MenuOpenCloseEvent>,
+-			public RE::BSTEventSink<RE::InputEvent*>,
+ 			public RE::BSTEventSink<SKSE::ModCallbackEvent>
+ 		{
+ 		public:
+@@ -203,23 +242,24 @@ namespace FlipBrew {
+ 			Ctl ProcessEvent(const RE::MenuOpenCloseEvent* e, RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override {
+ 				if (!e || e->menuName != RE::CraftingMenu::MENU_NAME) return Ctl::kContinue;
+ 				if (e->opening) SKSE::GetTaskInterface()->AddTask([] { Start(0); });
+-				else { g_session = false; g_gone = false; g_pick = -1; }
++				else { g_session = false; g_gone = false; g_pick = -1; g_pickForm = nullptr; }
+ 				return Ctl::kContinue;
+ 			}
+-			Ctl ProcessEvent(RE::InputEvent* const* a_ev, RE::BSTEventSource<RE::InputEvent*>*) override {
+-				if (!a_ev || !g_session || g_gone) return Ctl::kContinue;
+-				for (auto* ev = *a_ev; ev; ev = ev->next) {
+-					auto* b = ev->AsButtonEvent();
+-					if (!b || !b->IsDown() || b->GetDevice() != RE::INPUT_DEVICE::kKeyboard || b->GetIDCode() != kKeyT) continue;
+-					SKSE::GetTaskInterface()->AddTask([] {  // T: next kind you carry
+-						if (!g_session || g_gone || g_pick < 0 || !Alchemy()) return;
++			Ctl ProcessEvent(const SKSE::ModCallbackEvent* e, RE::BSTEventSource<SKSE::ModCallbackEvent>*) override {
++				if (e && e->eventName == "FLIP_SB_Pick") {  // a spirit picked in the Spirits tab
++					RE::FormID id = 0;
++					try { id = static_cast<RE::FormID>(std::stoull(e->strArg.c_str())); } catch (...) { id = 0; }
++					SKSE::GetTaskInterface()->AddTask([id] {
++						if (!g_session || g_gone || !Alchemy()) return;
++						auto* obj = RE::TESForm::LookupByID<RE::TESBoundObject>(id);
+ 						const auto s = Count();
+-						if (const int k = NextKind(s, g_pick + 1); k >= 0) { g_pick = k; Show(s); }
++						if (!obj || Have(s, obj) < 1) return;
++						if (!Usable(s, obj)) { Say(std::format("{} needs {} empty bottles", obj->GetName(), kMult[Kind(obj)]).c_str()); return; }
++						g_pickForm = obj;
++						g_pick = Kind(obj);
++						Show(s);
+ 					});
+ 				}
+-				return Ctl::kContinue;
+-			}
+-			Ctl ProcessEvent(const SKSE::ModCallbackEvent* e, RE::BSTEventSource<SKSE::ModCallbackEvent>*) override {
+ 				if (e && e->eventName == "SB_Brew")  // the menu locked itself after a brew: give the button back
+ 					SKSE::GetTaskInterface()->AddTask([] {
+ 						if (!g_session || g_gone || !Alchemy()) return;
+@@ -246,7 +286,6 @@ namespace FlipBrew {
+ 		g_bottle = FlipFind::As<RE::TESBoundObject>(0x800, "Alchemy Requires Bottles Redux.esp");
+ 		_CraftItem = SKSE::GetTrampoline().write_call<5>(site.address(), CraftItem);
+ 		RE::UI::GetSingleton()->AddEventSink<RE::MenuOpenCloseEvent>(Sinks::Get());
+-		RE::BSInputDeviceManager::GetSingleton()->AddEventSink(static_cast<RE::BSTEventSink<RE::InputEvent*>*>(Sinks::Get()));
+ 		SKSE::GetModCallbackEventSource()->AddEventSink(static_cast<RE::BSTEventSink<SKSE::ModCallbackEvent>*>(Sinks::Get()));
+ 		logger::info("Spirit Brewing: craft hook installed (bottle {})", g_bottle ? "Alchemy Requires Bottles" : "none");
+ 	}
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index 2fad58d..e7e8455 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -1,9 +1,11 @@
+ #include "FlipNative.h"
+ #include "FlipFind.h"
++#include "FoundEquipData.h"
+ #include "SimpleIni.h"
+ #include <algorithm>
+ #include <array>
+ #include <atomic>
++#include <cctype>
+ #include <chrono>
+ #include <format>
+ #include <fstream>
+@@ -1004,3 +1006,186 @@ namespace FlipLids {
+ 		});
+ 	}
+ }
++
++// =====================================================================================================================
++// FlipRepair (Dec 5, user: field repair only at a campfire). In the cooking menu of a cooking spot outdoors (a furniture
++// with CraftingCookpot, an exterior cell, or "fire" in its name: camp campfires) the swf (v10) gets a "Repair" tab: every
++// weapon / armor you carry that is broken (health < 0) or worn (< 1.0, EDS keeps 0.9 .. 1.0) with the Repair Kit of its
++// tier (Broken Relics 0x810 + tier, the same tier rules as BRK_PlayerAlias.TierOf). Highlight one: the bottom bar shows
++// "F Repair: <kit> (n)" or "Need <kit>"; F (or picking the row) uses 1 kit and sets that copy's health to 1.0 (plain;
++// EDS's names drop "(Broken)" by themselves). The inventory T repair (BRK FieldFix) is off (BRK_PlayerAlias v13).
++// =====================================================================================================================
++namespace FlipRepair {
++	namespace {
++		bool g_on = false, g_here = false;
++		std::uintptr_t g_coVtbl = 0;
++		struct Row {
++			RE::TESBoundObject* obj;
++			RE::ExtraDataList* xl;
++			float h;
++		};
++		std::vector<Row> g_rows;
++		constexpr std::uint32_t kKeyF = 33;
++		const char* kWords[] = { "Stalhrim", "Chitin", "Bonemold", "Dragon", "Daedric", "Ebony", "Glass", "Elven", "Dwarven", "Orcish",
++			"Nordic", "Quicksilver", "Falmer", "Silver", "Iron", "Leather", "Hide", "Fur", "Scale", "Steel", "Imperial", "Draugr",
++			"AncientNord", "Blades", "Chainmail", "Wolf", "Wood" };
++		constexpr int kWordTier[] = { 13, 13, 13, 14, 15, 12, 11, 9, 8, 10, 7, 7, 5, 4, 2, 1, 1, 1, 6, 3, 3, 3, 3, 3, 3, 3, 0 };
++
++		int TierOf(RE::TESBoundObject* a_obj) {  // BRK_PlayerAlias.TierOf (+ Nov 28: no material + MagicDisallowEnchanting -> Orcish)
++			constexpr int n = static_cast<int>(std::size(kWords));
++			int best = n;
++			if (auto* kf = a_obj->As<RE::BGSKeywordForm>()) {
++				for (std::uint32_t i = 0; i < kf->GetNumKeywords(); ++i) {
++					auto k = kf->GetKeywordAt(i);
++					const char* ed = k && *k ? (*k)->GetFormEditorID() : nullptr;
++					if (!ed) continue;
++					const std::string_view s = ed;
++					if (s.find("Material") == std::string_view::npos && s.find("ArmorSet") == std::string_view::npos) continue;
++					for (int p = 0; p < best; ++p)
++						if (s.find(kWords[p]) != std::string_view::npos) { best = p; break; }
++				}
++				if (best == n && kf->HasKeywordString("MagicDisallowEnchanting")) return 10;
++			}
++			if (best < n) return kWordTier[best];
++			return a_obj->IsWeapon() ? 3 : 1;
++		}
++		RE::TESBoundObject* Kit(int a_tier) { return FlipFind::As<RE::TESBoundObject>(0x810 + a_tier, "BrokenRelics.esp"); }
++
++		RE::GPtr<RE::IMenu> Menu() { return RE::UI::GetSingleton()->GetMenu(RE::CraftingMenu::MENU_NAME); }
++		RE::CraftingSubMenus::CraftingSubMenu* Sub() {
++			auto menu = Menu();
++			auto* sub = menu ? static_cast<RE::CraftingMenu*>(menu.get())->GetCraftingSubMenu() : nullptr;
++			return sub && *reinterpret_cast<std::uintptr_t*>(sub) == g_coVtbl ? sub : nullptr;
++		}
++		bool AtFire(RE::CraftingSubMenus::CraftingSubMenu* a_sub) {
++			auto* f = a_sub ? a_sub->furniture : nullptr;
++			if (!f || !f->HasKeywordString("CraftingCookpot")) return false;
++			auto* cell = PC() ? PC()->GetParentCell() : nullptr;
++			std::string name = f->GetName();
++			std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
++			return (cell && !cell->IsInteriorCell()) || name.find("fire") != std::string::npos;
++		}
++
++		void Build() {
++			g_rows.clear();
++			auto* changes = PC() ? PC()->GetInventoryChanges() : nullptr;
++			if (!changes || !changes->entryList) return;
++			for (auto* e : *changes->entryList) {
++				if (!e || !e->object || !e->extraLists || !(e->object->IsWeapon() || e->object->IsArmor())) continue;
++				for (auto* xl : *e->extraLists) {
++					auto* xh = xl ? xl->GetByType<RE::ExtraHealth>() : nullptr;
++					if (!xh || xh->health == 0.0f || xh->health >= 0.9995f) continue;  // 0 = "never set" (old EDS bug), not worn
++					g_rows.push_back({ e->object, xl, xh->health });
++				}
++			}
++			std::stable_sort(g_rows.begin(), g_rows.end(), [](const Row& a, const Row& b) { return a.h < b.h; });  // broken first
++		}
++
++		void Push() {
++			auto menu = Menu();
++			if (!menu || !menu->uiMovie) return;
++			std::string out;
++			for (std::size_t i = 0; i < g_rows.size(); ++i) {
++				const auto& r = g_rows[i];
++				std::string name = r.xl->GetDisplayName(r.obj);
++				std::erase(name, '|');
++				std::erase(name, ';');
++				const std::string state = r.h < 0.0f ? "broken" : std::format("{}%", static_cast<int>(std::round(std::clamp((r.h - 0.9f) / 0.1f, 0.0f, 1.0f) * 100.0f)));
++				auto* kit = Kit(TierOf(r.obj));
++				const int have = kit ? PC()->GetItemCount(kit) : 0;
++				const std::string kitName = kit ? kit->GetName() : "Repair Kit";
++				const std::string kitText = have > 0 ? std::format("Repair: {} ({})", kitName, have) : std::format("Need {}", kitName);
++				if (!out.empty()) out += ';';
++				out += std::format("{}|{} ({})|1|{}|{}|{}", i, name, state, have > 0 ? 1 : 0, kitText, r.obj->IsWeapon() ? 41 : 26);
++			}
++			auto* v = menu->uiMovie.get();
++			RE::GFxValue s;
++			v->CreateString(&s, out.c_str());
++			v->SetVariable("_root.FLIP_RepStr", s);
++			RE::GFxValue fn;
++			if (v->GetVariable(&fn, "_root.FLIP_Refresh") && !fn.IsUndefined()) v->Invoke("_root.FLIP_Refresh", nullptr, nullptr, 0);
++		}
++
++		void Repair(std::size_t a_i) {
++			if (!g_here || a_i >= g_rows.size()) return;
++			Build();  // the list may have moved since it was shown: find the same copy again
++			if (a_i >= g_rows.size()) { Push(); return; }
++			const auto r = g_rows[a_i];
++			auto* kit = Kit(TierOf(r.obj));
++			if (!kit) return;
++			if (PC()->GetItemCount(kit) < 1) {
++				RE::BSAudioManager::GetSingleton()->Play(0x3AD50);  // UIInventoryOpen: the "no" sound
++				RE::DebugNotification(std::format("Need {}", kit->GetName()).c_str());
++				return;
++			}
++			FoundEquipData(r.obj, r.xl).SetItemHealthPercent(1.0f);
++			PC()->RemoveItem(kit, 1, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
++			if (auto* snd = RE::TESForm::LookupByID<RE::TESSound>(0x27F0C); snd && snd->descriptor)  // NPCHumanBlacksmithHammer
++				RE::BSAudioManager::GetSingleton()->Play(snd->descriptor);
++			RE::DebugNotification(std::format("{} repaired", r.obj->GetName()).c_str());
++			Build();
++			Push();
++		}
++
++		class Sinks :
++			public RE::BSTEventSink<RE::MenuOpenCloseEvent>,
++			public RE::BSTEventSink<RE::InputEvent*>,
++			public RE::BSTEventSink<SKSE::ModCallbackEvent>
++		{
++		public:
++			static Sinks* Get() { static Sinks x; return &x; }
++			Ctl ProcessEvent(const RE::MenuOpenCloseEvent* e, RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override {
++				if (!e || e->menuName != RE::CraftingMenu::MENU_NAME) return Ctl::kContinue;
++				if (!e->opening) { g_here = false; g_rows.clear(); return Ctl::kContinue; }
++				Start(0);
++				return Ctl::kContinue;
++			}
++			static void Start(int a_tries) {
++				SKSE::GetTaskInterface()->AddTask([a_tries] {
++					if (!Menu()) return;
++					auto* sub = Sub();
++					if (!sub) {  // the sub menu may come a frame late; other menus never match
++						if (a_tries < 10) Start(a_tries + 1);
++						return;
++					}
++					g_here = AtFire(sub);
++					if (!g_here) return;
++					Build();
++					Push();
++				});
++			}
++			Ctl ProcessEvent(RE::InputEvent* const* a_ev, RE::BSTEventSource<RE::InputEvent*>*) override {
++				if (!a_ev || !g_here) return Ctl::kContinue;
++				for (auto* ev = *a_ev; ev; ev = ev->next) {
++					auto* b = ev->AsButtonEvent();
++					if (!b || !b->IsDown() || b->GetDevice() != RE::INPUT_DEVICE::kKeyboard || b->GetIDCode() != kKeyF) continue;
++					SKSE::GetTaskInterface()->AddUITask([] {
++						auto menu = Menu();
++						RE::GFxValue sel;
++						if (!g_here || !menu || !menu->uiMovie || !menu->uiMovie->GetVariable(&sel, "_root.FLIP_Sel") || !sel.IsString()) return;
++						const auto i = static_cast<std::size_t>(std::strtoul(sel.GetString(), nullptr, 10));
++						SKSE::GetTaskInterface()->AddTask([i] { Repair(i); });
++					});
++				}
++				return Ctl::kContinue;
++			}
++			Ctl ProcessEvent(const SKSE::ModCallbackEvent* e, RE::BSTEventSource<SKSE::ModCallbackEvent>*) override {
++				if (!e || e->eventName != "FLIP_Repair") return Ctl::kContinue;
++				const auto i = static_cast<std::size_t>(std::strtoul(e->strArg.c_str(), nullptr, 10));
++				SKSE::GetTaskInterface()->AddTask([i] { Repair(i); });
++				return Ctl::kContinue;
++			}
++		};
++	}
++
++	void Init() {
++		g_on = IniOn("Repair");
++		if (!g_on) return;
++		REL::Relocation<std::uintptr_t> vt{ RE::VTABLE_CraftingSubMenus__ConstructibleObjectMenu[0] };
++		g_coVtbl = vt.address();
++		RE::UI::GetSingleton()->AddEventSink<RE::MenuOpenCloseEvent>(Sinks::Get());
++		RE::BSInputDeviceManager::GetSingleton()->AddEventSink(static_cast<RE::BSTEventSink<RE::InputEvent*>*>(Sinks::Get()));
++		SKSE::GetModCallbackEventSource()->AddEventSink(static_cast<RE::BSTEventSink<SKSE::ModCallbackEvent>*>(Sinks::Get()));
++		logger::info("FlipRepair: repair tab at campfires on");
++	}
++}
+diff --git a/src/FlipNative.h b/src/FlipNative.h
+index f97baf3..f6eeada 100644
+--- a/src/FlipNative.h
++++ b/src/FlipNative.h
+@@ -37,3 +37,8 @@ namespace FlipLids {
+ 	void Init();
+ 	void Tick();
+ }
++// FLIP Dec 5 (user: repairing gear only at a campfire, in a Repair section of its cooking menu; F repairs with the item's
++// Repair Kit). Native.ini [Repair] Enabled. Needs craftingmenu.swf v10 (FLIP_RepStr / FLIP_Refresh / FLIP_Repair).
++namespace FlipRepair {
++	void Init();
++}
+diff --git a/src/FlipTorch.cpp b/src/FlipTorch.cpp
+index 77d9952..d5fa90d 100644
+--- a/src/FlipTorch.cpp
++++ b/src/FlipTorch.cpp
+@@ -1,5 +1,6 @@
+ #include "FlipTorch.h"
+ #include "SimpleIni.h"
++#include <algorithm>
+ #include <chrono>
+ 
+ // A torch burns Seconds (240) in all, counted only while it is in your left hand and the game runs (menus pause it).
+@@ -7,17 +8,38 @@
+ // burning low". Zero: that torch is used up ("Your torch burned out") and the next one starts fresh.
+ // Dec 5 (user, weather: torches burn faster in rain): outdoors in rain it burns RainMult (1.5) x as fast, in snow
+ // SnowMult (1.25) x.
++// Dec 5 (user: show it, like an enchantment charge bar): while the torch is in your hand the HUD's left-hand charge
++// meter shows what is left of it (HUDMovieBaseInstance.SetChargeMeterPercent, every 0.25 s; the game itself only calls
++// it when an enchantment's charge changes). Hidden again when the torch goes away (unless a weapon took its place: the
++// game shows that one's own charge). Torch.ini Bar = 0 turns it off.
+ namespace FlipTorch {
+ 	namespace {
+ 		bool g_on = false;
+ 		float g_total = 240.0f, g_warn = 30.0f, g_rain = 1.5f, g_snow = 1.25f;
+ 		float g_left = -1.0f;  // seconds left on the torch you're burning; < 0 = a fresh one
+ 		double g_last = 0;
++		bool g_bar = true, g_shown = false;
++		double g_barAt = 0;
+ 
+ 		double Now() {
+ 			using namespace std::chrono;
+ 			return duration<double>(steady_clock::now().time_since_epoch()).count();
+ 		}
++
++		void Bar(bool a_show, double a_pct) {
++			SKSE::GetTaskInterface()->AddUITask([a_show, a_pct] {
++				auto* ui = RE::UI::GetSingleton();
++				RE::GPtr<RE::IMenu> hud;
++				if (ui) hud = ui->GetMenu(RE::HUDMenu::MENU_NAME);
++				if (!hud || !hud->uiMovie) return;
++				RE::GFxValue args[4];
++				args[0].SetNumber(a_pct);
++				args[1].SetBoolean(true);    // force
++				args[2].SetBoolean(true);    // left hand
++				args[3].SetBoolean(a_show);  // show
++				hud->uiMovie->Invoke("_root.HUDMovieBaseInstance.SetChargeMeterPercent", nullptr, args, 4);
++			});
++		}
+ 	}
+ 
+ 	void Init() {
+@@ -29,6 +51,7 @@ namespace FlipTorch {
+ 			g_warn = static_cast<float>(ini.GetDoubleValue("Torch", "WarnAt", 30.0));
+ 			g_rain = static_cast<float>(ini.GetDoubleValue("Torch", "RainMult", 1.5));
+ 			g_snow = static_cast<float>(ini.GetDoubleValue("Torch", "SnowMult", 1.25));
++			g_bar = ini.GetBoolValue("Torch", "Bar", true);
+ 		}
+ 		if (g_total < 1.0f) g_total = 240.0f;
+ 		logger::info("Torch burn (native): {} ({} s, warn at {} s)", g_on ? "on" : "off", g_total, g_warn);
+@@ -42,7 +65,14 @@ namespace FlipTorch {
+ 		auto* pc = RE::PlayerCharacter::GetSingleton();
+ 		auto* held = pc ? pc->GetEquippedObject(true) : nullptr;
+ 		auto* torch = held && held->Is(RE::FormType::Light) ? held->As<RE::TESBoundObject>() : nullptr;
+-		if (!torch || dt <= 0.0 || dt > 0.5) return;  // no torch, or the first frame after a pause / load: the gap doesn't count
++		if (!torch) {
++			if (g_shown) {
++				g_shown = false;
++				if (!(held && held->IsWeapon())) Bar(false, 0.0);
++			}
++			return;
++		}
++		if (dt <= 0.0 || dt > 0.5) return;  // the first frame after a pause / load: the gap doesn't count
+ 		if (g_left <= 0.0f) g_left = g_total;
+ 		const float before = g_left;
+ 		float mult = 1.0f;
+@@ -57,6 +87,11 @@ namespace FlipTorch {
+ 		} else if (before > g_warn && g_left <= g_warn) {
+ 			RE::DebugNotification("Your torch is burning low");
+ 		}
++		if (g_bar && (!g_shown || now - g_barAt > 0.25)) {
++			g_shown = true;
++			g_barAt = now;
++			Bar(true, 100.0 * std::clamp(g_left / g_total, 0.0f, 1.0f));
++		}
+ 	}
+ 
+ 	void Save(SKSE::SerializationInterface* a_intfc) {
+diff --git a/src/main.cpp b/src/main.cpp
+index 69df324..44e7774 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -38,6 +38,7 @@ static void SKSEMessageHandler(SKSE::MessagingInterface::Message* message)
+ 		FlipOutfit::Init();
+ 		FlipFav::Init();
+ 		FlipLids::Init();
++		FlipRepair::Init();
+ 		PlayerGraphEventHook::Install();
+ 		// Account for other plugins hat might add new temper recipes
+ 		SKSE::GetTaskInterface()->AddTask([] { Utility::GetSingleton()->CacheTemperRecipes(); });

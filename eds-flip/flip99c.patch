@@ -1,0 +1,58 @@
+diff --git a/src/Prefix.cpp b/src/Prefix.cpp
+index 609ce4d..23e16d0 100644
+--- a/src/Prefix.cpp
++++ b/src/Prefix.cpp
+@@ -292,10 +292,25 @@ namespace Prefix {
+ 			return -1;
+ 		}
+ 
++		// Dec 5 (user: no health regen; stones / perks that gave it now give armor per hit taken): every hit you take
++		// adds the spare actor value LastBribedIntimidated (90, raised by FLIP - No Regen.esp's FLIP_ArmorOnHit) as armor for
++		// 10 s; hits stack (max 10). Game time only (menus pause it). Applied through slot 0 (DamageResist) below.
++		struct Stack { float until; float amount; };
++		std::vector<Stack> g_stacks;
++		float g_clock = 0.0f;
++		constexpr float kStackSeconds = 10.0f;
++		constexpr std::size_t kMaxStacks = 10;
++		float StackArmor() {
++			float t = 0.0f;
++			for (auto& s : g_stacks) t += s.amount;
++			return t;
++		}
++
+ 		void Recalc() {
+ 			auto* pc = RE::PlayerCharacter::GetSingleton();
+ 			if (!pc) return;
+ 			std::array<float, kSlots> want{};
++			want[0] += StackArmor();
+ 			if (g_enabled) {
+ 				ForEachWorn(pc, [&](RE::TESBoundObject*, RE::ExtraDataList* l) {
+ 					if (auto* m = ModOf(Kind::kWear, l)) {
+@@ -336,6 +351,15 @@ namespace Prefix {
+ 
+ 		void OnHit(RE::HitData* a_hit, RE::Actor* a_target, RE::InventoryEntryData* a_weap, bool a_left) {
+ 			if (!g_enabled || !a_hit || !a_target) return;
++			if (a_target->IsPlayerRef() && !a_hit->flags.any(RE::HitData::Flag::kPredictDamage)) {
++				const float per = a_target->AsActorValueOwner()->GetActorValue(RE::ActorValue::kLastBribedIntimidated);
++				if (per > 0.0f)
++					SKSE::GetTaskInterface()->AddTask([per] {  // main thread: Tick touches the stacks too
++						if (g_stacks.size() >= kMaxStacks) g_stacks.erase(g_stacks.begin());
++						g_stacks.push_back({ g_clock + kStackSeconds, per });
++						Recalc();
++					});
++			}
+ 			float mult = 1.0f;
+ 			float pen = 0.0f;
+ 
+@@ -980,6 +1004,11 @@ namespace Prefix {
+ 	// Dec 5: the player's sized weapons look that size, in both hands, drawn or sheathed, first and third person.
+ 	// ponytail: player only (NPCs still get the reach); the same base item in both hands: the shield slot is the left one
+ 	void Tick() {
++		g_clock += RE::GetSecondsSinceLastFrame();
++		if (!g_stacks.empty() && g_stacks.front().until <= g_clock) {
++			std::erase_if(g_stacks, [](const Stack& s) { return s.until <= g_clock; });
++			Recalc();
++		}
+ 		auto* pc = g_enabled ? RE::PlayerCharacter::GetSingleton() : nullptr;
+ 		if (!pc) return;
+ 		auto* wr = pc->GetEquippedObject(false);

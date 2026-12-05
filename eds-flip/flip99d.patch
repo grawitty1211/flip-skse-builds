@@ -1,0 +1,111 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index d1012da..283d7c7 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -1018,7 +1018,12 @@ namespace FlipLids {
+ namespace FlipRepair {
+ 	namespace {
+ 		bool g_on = false, g_here = false;
+-		std::uintptr_t g_coVtbl = 0;
++		std::uintptr_t g_coVtbl = 0, g_smVtbl = 0;
++		// Dec 5 (user): repair kits also work in towns: armour at a workbench (armour table), weapons at a sharpening wheel;
++		// a campfire still does both. g_kind: what this station repairs.
++		enum class Kind { kNone, kFire, kArmor, kWeapon };
++		Kind g_kind = Kind::kNone;
++		int g_logged = 0;
+ 		struct Row {
+ 			RE::TESBoundObject* obj;
+ 			RE::ExtraDataList* xl;
+@@ -1052,19 +1057,35 @@ namespace FlipRepair {
+ 		RE::TESBoundObject* Kit(int a_tier) { return FlipFind::As<RE::TESBoundObject>(0x810 + a_tier, "BrokenRelics.esp"); }
+ 
+ 		RE::GPtr<RE::IMenu> Menu() { return RE::UI::GetSingleton()->GetMenu(RE::CraftingMenu::MENU_NAME); }
+-		RE::CraftingSubMenus::CraftingSubMenu* Sub() {
++		RE::CraftingSubMenus::CraftingSubMenu* Sub() {  // any sub menu once it exists (the kind is decided in KindAt)
+ 			auto menu = Menu();
+-			auto* sub = menu ? static_cast<RE::CraftingMenu*>(menu.get())->GetCraftingSubMenu() : nullptr;
+-			return sub && *reinterpret_cast<std::uintptr_t*>(sub) == g_coVtbl ? sub : nullptr;
++			return menu ? static_cast<RE::CraftingMenu*>(menu.get())->GetCraftingSubMenu() : nullptr;
+ 		}
+-		bool AtFire(RE::CraftingSubMenus::CraftingSubMenu* a_sub) {
++		Kind KindAt(RE::CraftingSubMenus::CraftingSubMenu* a_sub) {
+ 			auto* f = a_sub ? a_sub->furniture : nullptr;
+-			// Camping_CampfireCookingShared (Update.esm): CC Camping's own campfire (the camp you pitch) and Campfire's fires
+-			if (!f || !(f->HasKeywordString("CraftingCookpot") || f->HasKeywordString("Camping_CampfireCookingShared"))) return false;
+-			auto* cell = PC() ? PC()->GetParentCell() : nullptr;
+-			std::string name = f->GetName();
++			const auto vt = a_sub ? *reinterpret_cast<std::uintptr_t*>(a_sub) : 0;
++			std::string name = f ? f->GetName() : "";
+ 			std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+-			return (cell && !cell->IsInteriorCell()) || name.find("fire") != std::string::npos;
++			Kind k = Kind::kNone;
++			if (f && vt == g_smVtbl) {
++				if (f->HasKeywordString("CraftingSmithingArmorTable")) k = Kind::kArmor;
++				else if (f->HasKeywordString("CraftingSmithingSharpeningWheel")) k = Kind::kWeapon;
++			} else if (f && vt == g_coVtbl) {
++				// Camping_CampfireCookingShared (Update.esm): CC Camping's own campfire (the camp you pitch) and Campfire's fires
++				const bool cook = f->HasKeywordString("CraftingCookpot") || f->HasKeywordString("Camping_CampfireCookingShared");
++				auto* cell = PC() ? PC()->GetParentCell() : nullptr;
++				if ((cook && ((cell && !cell->IsInteriorCell()) || name.find("fire") != std::string::npos)) || name.find("campfire") != std::string::npos)
++					k = Kind::kFire;
++			}
++			if (g_logged < 40) {  // Dec 5: the camp's campfire showed no Repair tab; say what each crafting menu was
++				++g_logged;
++				logger::info("FlipRepair: menu {} furniture {:X} '{}' cookpot {} camping {} armor {} wheel {} -> {}",
++					vt == g_coVtbl ? "constructible" : vt == g_smVtbl ? "smithing" : "other", f ? f->GetFormID() : 0, name,
++					f && f->HasKeywordString("CraftingCookpot"), f && f->HasKeywordString("Camping_CampfireCookingShared"),
++					f && f->HasKeywordString("CraftingSmithingArmorTable"), f && f->HasKeywordString("CraftingSmithingSharpeningWheel"),
++					static_cast<int>(k));
++			}
++			return k;
+ 		}
+ 
+ 		// Dec 5 (user): sitting down at a campfire's menu warms you right through (freezing weather): Survival Mode's cold
+@@ -1083,6 +1104,7 @@ namespace FlipRepair {
+ 			if (!changes || !changes->entryList) return;
+ 			for (auto* e : *changes->entryList) {
+ 				if (!e || !e->object || !e->extraLists || !(e->object->IsWeapon() || e->object->IsArmor())) continue;
++				if ((g_kind == Kind::kArmor && !e->object->IsArmor()) || (g_kind == Kind::kWeapon && !e->object->IsWeapon())) continue;
+ 				for (auto* xl : *e->extraLists) {
+ 					auto* xh = xl ? xl->GetByType<RE::ExtraHealth>() : nullptr;
+ 					if (!xh || xh->health == 0.0f || xh->health >= 0.9995f) continue;  // 0 = "never set" (old EDS bug), not worn
+@@ -1110,7 +1132,9 @@ namespace FlipRepair {
+ 				out += std::format("{}|{} ({})|1|{}|{}|{}", i, name, state, have > 0 ? 1 : 0, kitText, r.obj->IsWeapon() ? 41 : 26);
+ 			}
+ 			auto* v = menu->uiMovie.get();
+-			RE::GFxValue s;
++			RE::GFxValue s, kind;
++			v->CreateString(&kind, g_kind == Kind::kArmor ? "armor" : g_kind == Kind::kWeapon ? "weapon" : "fire");
++			v->SetVariable("_root.FLIP_RepKind", kind);  // the swf's section icons (Dec 5)
+ 			v->CreateString(&s, out.c_str());
+ 			v->SetVariable("_root.FLIP_RepStr", s);
+ 			RE::GFxValue fn;
+@@ -1158,11 +1182,13 @@ namespace FlipRepair {
+ 						if (a_tries < 10) Start(a_tries + 1);
+ 						return;
+ 					}
+-					g_here = AtFire(sub);
++					g_kind = KindAt(sub);
++					g_here = g_kind != Kind::kNone;
+ 					if (!g_here) return;
+-					Warm();
++					if (g_kind == Kind::kFire) Warm();
+ 					Build();
+ 					Push();
++					if (g_logged < 40) logger::info("FlipRepair: {} damaged item(s) listed", g_rows.size());
+ 				});
+ 			}
+ 			Ctl ProcessEvent(RE::InputEvent* const* a_ev, RE::BSTEventSource<RE::InputEvent*>*) override {
+@@ -1194,9 +1220,11 @@ namespace FlipRepair {
+ 		if (!g_on) return;
+ 		REL::Relocation<std::uintptr_t> vt{ RE::VTABLE_CraftingSubMenus__ConstructibleObjectMenu[0] };
+ 		g_coVtbl = vt.address();
++		REL::Relocation<std::uintptr_t> vs{ RE::VTABLE_CraftingSubMenus__SmithingMenu[0] };
++		g_smVtbl = vs.address();
+ 		RE::UI::GetSingleton()->AddEventSink<RE::MenuOpenCloseEvent>(Sinks::Get());
+ 		RE::BSInputDeviceManager::GetSingleton()->AddEventSink(static_cast<RE::BSTEventSink<RE::InputEvent*>*>(Sinks::Get()));
+ 		SKSE::GetModCallbackEventSource()->AddEventSink(static_cast<RE::BSTEventSink<SKSE::ModCallbackEvent>*>(Sinks::Get()));
+-		logger::info("FlipRepair: repair tab at campfires on");
++		logger::info("FlipRepair: maintenance at campfires (all gear), workbenches (armour) and sharpening wheels (weapons) on");
+ 	}
+ }

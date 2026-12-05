@@ -1,0 +1,40 @@
+diff --git a/src/FlipTorch.cpp b/src/FlipTorch.cpp
+index d0b890c..77d9952 100644
+--- a/src/FlipTorch.cpp
++++ b/src/FlipTorch.cpp
+@@ -5,10 +5,12 @@
+ // A torch burns Seconds (240) in all, counted only while it is in your left hand and the game runs (menus pause it).
+ // What is left is kept when you put it away, drop it or save (cosave 'TRCH'). WarnAt (30) s left: "Your torch is
+ // burning low". Zero: that torch is used up ("Your torch burned out") and the next one starts fresh.
++// Dec 5 (user, weather: torches burn faster in rain): outdoors in rain it burns RainMult (1.5) x as fast, in snow
++// SnowMult (1.25) x.
+ namespace FlipTorch {
+ 	namespace {
+ 		bool g_on = false;
+-		float g_total = 240.0f, g_warn = 30.0f;
++		float g_total = 240.0f, g_warn = 30.0f, g_rain = 1.5f, g_snow = 1.25f;
+ 		float g_left = -1.0f;  // seconds left on the torch you're burning; < 0 = a fresh one
+ 		double g_last = 0;
+ 
+@@ -25,6 +27,8 @@ namespace FlipTorch {
+ 			g_on = ini.GetBoolValue("Torch", "Enabled", false);
+ 			g_total = static_cast<float>(ini.GetDoubleValue("Torch", "Seconds", 240.0));
+ 			g_warn = static_cast<float>(ini.GetDoubleValue("Torch", "WarnAt", 30.0));
++			g_rain = static_cast<float>(ini.GetDoubleValue("Torch", "RainMult", 1.5));
++			g_snow = static_cast<float>(ini.GetDoubleValue("Torch", "SnowMult", 1.25));
+ 		}
+ 		if (g_total < 1.0f) g_total = 240.0f;
+ 		logger::info("Torch burn (native): {} ({} s, warn at {} s)", g_on ? "on" : "off", g_total, g_warn);
+@@ -41,7 +45,11 @@ namespace FlipTorch {
+ 		if (!torch || dt <= 0.0 || dt > 0.5) return;  // no torch, or the first frame after a pause / load: the gap doesn't count
+ 		if (g_left <= 0.0f) g_left = g_total;
+ 		const float before = g_left;
+-		g_left -= static_cast<float>(dt);
++		float mult = 1.0f;
++		auto* cell = pc->GetParentCell();
++		auto* sky = RE::Sky::GetSingleton();
++		if (cell && !cell->IsInteriorCell() && sky) mult = sky->IsRaining() ? g_rain : sky->IsSnowing() ? g_snow : 1.0f;
++		g_left -= static_cast<float>(dt) * mult;
+ 		if (g_left <= 0.0f) {
+ 			g_left = g_total;
+ 			pc->RemoveItem(torch, 1, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);

@@ -1,0 +1,87 @@
+diff --git a/src/Prefix.cpp b/src/Prefix.cpp
+index a0f9885..8ac520c 100644
+--- a/src/Prefix.cpp
++++ b/src/Prefix.cpp
+@@ -78,17 +78,6 @@ namespace Prefix {
+ 			{ .name = "Mythical", .weight = 1, .mag = 25, .mreg = 15, .cost = 15, .power = 15 },
+ 		};
+ 
+-		struct Gem { const char* name; int tier; };
+-		constexpr Gem kGems[] = {
+-			{ "Garnet", 0 }, { "Amethyst", 0 },
+-			{ "Flawless Garnet", 1 }, { "Flawless Amethyst", 1 },
+-			{ "Sapphire", 2 }, { "Ruby", 2 },
+-			{ "Flawless Sapphire", 3 }, { "Flawless Ruby", 3 }, { "Emerald", 3 },
+-			{ "Flawless Emerald", 4 }, { "Diamond", 4 }, { "Flawless Diamond", 4 },
+-		};
+-		constexpr const char* kTierGem[] = { "Garnet or Amethyst", "Flawless Garnet or Amethyst", "Sapphire or Ruby",
+-			"Flawless Sapphire, Flawless Ruby or Emerald", "Flawless Emerald or Diamond" };
+-
+ 		// player bonus slots
+ 		constexpr RE::ActorValue kAV[] = { RE::ActorValue::kDamageResist, RE::ActorValue::kMagicka, RE::ActorValue::kHealth,
+ 			RE::ActorValue::kStamina, RE::ActorValue::kMagickaRateMult, RE::ActorValue::kHealRateMult, RE::ActorValue::kStaminaRateMult };
+@@ -484,16 +473,21 @@ namespace Prefix {
+ 			return v < 100 ? 0 : v < 300 ? 1 : v < 700 ? 2 : v < 1500 ? 3 : 4;
+ 		}
+ 
+-		RE::TESBoundObject* FindGem(RE::PlayerCharacter* a_pc, int a_tier) {
++		// Dec 5 (user: reroll with something smelted from gems, 5 tiers): Reforging Flux (BrokenRelics.esp, add_flux.py),
++		// keywords FLIP_ReforgeFlux1..5; an item of tier t takes the cheapest flux of tier t + 1 or better.
++		constexpr const char* kFluxName[] = { "Crude", "Refined", "Pure", "Radiant", "Flawless" };
++		RE::TESBoundObject* FindFlux(RE::PlayerCharacter* a_pc, int a_tier) {
+ 			RE::TESBoundObject* best = nullptr;
+ 			int bestTier = 99;
+ 			for (auto& [obj, data] : a_pc->GetInventory([](RE::TESBoundObject& a_obj) { return a_obj.Is(RE::FormType::Misc); })) {
+ 				if (data.first <= 0) continue;
+-				const std::string_view name = obj->GetName();
+-				for (auto& g : kGems)
+-					if (name == g.name && g.tier >= a_tier && g.tier < bestTier) {
++				auto* kwf = obj->As<RE::BGSKeywordForm>();
++				if (!kwf) continue;
++				for (int t = a_tier; t < 5 && t < bestTier; ++t)
++					if (kwf->HasKeywordString(std::format("FLIP_ReforgeFlux{}", t + 1))) {
+ 						best = obj;
+-						bestTier = g.tier;
++						bestTier = t;
++						break;
+ 					}
+ 			}
+ 			return best;
+@@ -615,9 +609,9 @@ namespace Prefix {
+ 				return;
+ 			}
+ 			const int tier = TierOf(obj);
+-			auto* gem = FindGem(pc, tier);
++			auto* gem = FindFlux(pc, tier);
+ 			if (!gem) {
+-				Note(std::format("Reforging this needs a {} (or better).", kTierGem[tier]));
++				Note(std::format("Reforging this needs {} Reforging Flux or better. Smelt a gem at a smelter.", kFluxName[tier]));
+ 				return;
+ 			}
+ 			pc->RemoveItem(gem, 1, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
+@@ -736,12 +730,19 @@ namespace Prefix {
+ 				}
+ 				if (a_ev && a_ev->opening && a_ev->menuName == RE::InventoryMenu::MENU_NAME) {
+ 					g_nearBench = NearBench();
+-					static auto last = std::chrono::steady_clock::time_point{};
+-					const auto now = std::chrono::steady_clock::now();
+-					if (g_nearBench && now - last > std::chrono::minutes(5)) {
+-						last = now;
+-						Note("Press G on gear to reforge it with a gem.");
+-					}
++					// Dec 5 (user: show G in the bottom bar like the T hints, only where it works): inventorymenu.swf (Cleared
++					// Ground - Loot Lists, patch_reforge.py) adds "G Reforge" on weapons / armor while _root.FLIP_Reforge is set.
++					const bool near = g_nearBench;
++					SKSE::GetTaskInterface()->AddUITask([near] {
++						auto m = RE::UI::GetSingleton()->GetMenu<RE::InventoryMenu>();
++						if (!m || !m->uiMovie) return;
++						m->uiMovie->SetVariable("_root.FLIP_Reforge", RE::GFxValue(near));
++						RE::GFxValue sel;
++						if (m->uiMovie->GetVariable(&sel, "_root.Menu_mc.inventoryLists.itemList.selectedEntry") && sel.IsObject()) {
++							RE::GFxValue arg(true);
++							m->uiMovie->Invoke("_root.Menu_mc.updateBottomBar", nullptr, &arg, 1);
++						}
++					});
+ 				}
+ 				return RE::BSEventNotifyControl::kContinue;
+ 			}

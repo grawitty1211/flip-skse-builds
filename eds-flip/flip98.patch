@@ -1,0 +1,156 @@
+diff --git a/src/Events.cpp b/src/Events.cpp
+index 767ec65..e7e52d6 100644
+--- a/src/Events.cpp
++++ b/src/Events.cpp
+@@ -566,6 +566,7 @@ static std::int32_t OnUpdate() {
+ 		FlipPace::Tick();
+ 		FlipOutfit::Tick();
+ 		FlipLids::Tick();
++		Prefix::Tick();
+ 
+ 		// Run the dynamic system every second
+ 		if (g_deltaTime > 0) {
+diff --git a/src/Prefix.cpp b/src/Prefix.cpp
+index 497cc4e..c4efd6f 100644
+--- a/src/Prefix.cpp
++++ b/src/Prefix.cpp
+@@ -24,6 +24,7 @@ namespace Prefix {
+ 			float dmg, spec, stag;                        // weapons: % damage, crit % (blades, bows) or pen (blunt, x4 %), % stagger
+ 			float armor, mag, hp, st, mreg, hreg, sreg;   // wearables: flat armor / magicka / health / stamina, % regen
+ 			float cost, power;                            // staves: % cheaper / % stronger spells of the staff's school
++			float size;                                   // melee: % reach and % model size (Dec 5)
+ 		};
+ 
+ 		constexpr float kNoneWeight = 20.0f;
+@@ -36,7 +37,7 @@ namespace Prefix {
+ 			{ "Hurtful", 8, 8, 0, 0 },
+ 			{ "Keen", 8, 0, 5, 0 },
+ 			{ "Strong", 8, 0, 0, 15 },
+-			{ "Savage", 7, 10, 0, 10 },
++			{ .name = "Savage", .weight = 7, .dmg = 10, .stag = 10, .size = 10 },
+ 			{ "Zealous", 6, 0, 8, 0 },
+ 			{ "Forceful", 6, 5, 0, 15 },
+ 			{ "Masterful", 4, 10, 4, 10 },
+@@ -44,6 +45,13 @@ namespace Prefix {
+ 			{ "Demonic", 2, 15, 6, 0 },
+ 			{ "Godly", 1.5f, 15, 6, 15 },
+ 			{ "Mythic", 1, 18, 8, 20 },
++			// Dec 5 (user: Tiny / Massive should be real, a bigger model in the hand and longer reach). Melee only.
++			{ .name = "Tiny", .weight = 5, .size = -18 },
++			{ .name = "Small", .weight = 6, .size = -10 },
++			{ .name = "Terrible", .weight = 4, .dmg = -15, .stag = -15, .size = -13 },
++			{ .name = "Large", .weight = 6, .size = 12 },
++			{ .name = "Massive", .weight = 4, .size = 18 },
++			{ .name = "Dangerous", .weight = 5, .dmg = 5, .spec = 2, .size = 5 },
+ 		};
+ 
+ 		constexpr Mod kWear[] = {
+@@ -206,11 +214,12 @@ namespace Prefix {
+ 		const Mod* Pick(Kind k, bool a_allowNone, const Mod* a_avoid) {
+ 			auto table = TableOf(k);
+ 			float total = a_allowNone ? kNoneWeight : 0.0f;
++			auto skip = [&](const Mod& m) { return &m == a_avoid || (k == Kind::kRanged && m.size != 0.0f); };  // bows: no size
+ 			for (auto& m : table)
+-				if (&m != a_avoid) total += m.weight;
++				if (!skip(m)) total += m.weight;
+ 			float r = std::uniform_real_distribution<float>(0.0f, total)(Rng());
+ 			for (auto& m : table) {
+-				if (&m == a_avoid) continue;
++				if (skip(m)) continue;
+ 				if ((r -= m.weight) < 0.0f) return &m;
+ 			}
+ 			return a_allowNone ? nullptr : &table[0];
+@@ -415,6 +424,38 @@ namespace Prefix {
+ 			}
+ 		};
+ 
++		// --- size (Dec 5): reach and model scale of melee weapons ---------------------------
++		float SizeOf(RE::Actor* a_actor, bool a_left) {
++			auto* e = g_enabled && a_actor ? a_actor->GetEquippedEntryData(a_left) : nullptr;
++			if (!e || !e->object) return 0.0f;
++			const Kind k = KindOf(e->object);
++			if (k != Kind::kBlade && k != Kind::kBlunt) return 0.0f;
++			const auto* m = ModOf(k, HandList(e, a_left));
++			return m ? m->size : 0.0f;
++		}
++
++		// Actor::GetReach (AE 38538: right-hand weapon reach x fCombatDistance x actor scale). Only its two melee hit
++		// callers are hooked (38603 sweeps targets, 38608 picks the target); the combat AI's call (42350) is left alone.
++		// Precision is off in this list, so these decide whether a swing connects.
++		template <std::size_t I>
++		struct ReachHook {
++			static float thunk(RE::Actor* a_actor) {
++				const float r = func(a_actor);
++				const float s = SizeOf(a_actor, false);
++				return s != 0.0f ? r * (1.0f + s / 100.0f) : r;
++			}
++			static inline REL::Relocation<decltype(thunk)> func;
++
++			static void Install(REL::ID a_id, std::ptrdiff_t a_off) {
++				REL::Relocation<std::uintptr_t> site{ a_id, a_off };
++				if (*reinterpret_cast<std::uint8_t*>(site.address()) != 0xE8) {
++					logger::warn("Prefixes: reach site {} +{:X} is not a call, skipped", a_id.id(), a_off);
++					return;
++				}
++				func = SKSE::GetTrampoline().write_call<5>(site.address(), thunk);
++			}
++		};
++
+ 		// --- menus -----------------------------------------------------------------------
+ 		void RollVendor(RE::Actor* a_vendor) {
+ 			if (!a_vendor) return;
+@@ -517,6 +558,7 @@ namespace Prefix {
+ 				add(m->dmg, "damage", true);
+ 				add(k == Kind::kBlunt ? m->spec * 4.0f : m->spec, k == Kind::kBlunt ? "armor pierce" : "crit chance", true);
+ 				add(m->stag, "stagger", true);
++				add(m->size, "size and reach", true);
+ 			}
+ 			return s;
+ 		}
+@@ -833,6 +875,8 @@ namespace Prefix {
+ 			PopulateHook<2>::Install(REL::ID(38628), 0x110);
+ 			PopulateHook<3>::Install(REL::ID(43999), 0x83);
+ 			PopulateHook<4>::Install(REL::ID(44007), 0x11D);
++			ReachHook<0>::Install(REL::ID(38603), 0x3C0);
++			ReachHook<1>::Install(REL::ID(38608), 0x86);
+ 			RangedHook<0>::Install(REL::ID(44123), 0x25D);
+ 			RangedHook<1>::Install(REL::ID(44204), 0x386);
+ 			RangedHook<2>::Install(REL::ID(38627), 0x1B7);
+@@ -930,4 +974,27 @@ namespace Prefix {
+ 			return !arm->HasPartOf(RE::BGSBipedObjectForm::BipedObjectSlot::kShield) && Chance(0.5f);
+ 		return a_base->IsWeapon() && Chance(0.25f);
+ 	}
++
++	// Dec 5: the player's sized weapons look that size, in both hands, drawn or sheathed, first and third person.
++	// ponytail: player only (NPCs still get the reach); the same base item in both hands: the shield slot is the left one
++	void Tick() {
++		auto* pc = g_enabled ? RE::PlayerCharacter::GetSingleton() : nullptr;
++		if (!pc) return;
++		auto* wr = pc->GetEquippedObject(false);
++		auto* wl = pc->GetEquippedObject(true);
++		if (!wr && !wl) return;
++		const float sr = 1.0f + SizeOf(pc, false) / 100.0f, sl = 1.0f + SizeOf(pc, true) / 100.0f;
++		for (const bool fp : { false, true }) {
++			const auto& b = pc->GetBiped(fp);
++			if (!b) continue;
++			for (std::size_t i = 0; i < RE::BIPED_OBJECTS::kTotal; ++i) {
++				auto& o = b->objects[i];
++				if (!o.item || !o.partClone || !o.item->Is(RE::FormType::Weapon)) continue;
++				const bool left = o.item == wl && (o.item != wr || i == RE::BIPED_OBJECTS::kShield);
++				if (!left && o.item != wr) continue;
++				const float want = left ? sl : sr;
++				if (o.partClone->local.scale != want) o.partClone->local.scale = want;
++			}
++		}
++	}
+ }
+diff --git a/src/Prefix.h b/src/Prefix.h
+index 321b5ba..e8a4036 100644
+--- a/src/Prefix.h
++++ b/src/Prefix.h
+@@ -10,4 +10,5 @@ namespace Prefix {
+ 	void RollList(RE::TESBoundObject* a_obj, RE::ExtraDataList* a_list);  // one instance, only if not rolled yet
+ 	void RollInventory(RE::TESObjectREFR* a_ref, RE::TESBoundObject* a_only = nullptr);  // splits plain stacks
+ 	bool SkipWear(RE::Actor* a_actor, RE::TESForm* a_base);       // carried-over shield care patch
++	void Tick();                                                   // main thread, each frame: sized weapon models
+ }

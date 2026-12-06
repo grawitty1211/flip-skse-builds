@@ -1,0 +1,40 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index e26a7e3..a783da1 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -9,6 +9,7 @@
+ #include <chrono>
+ #include <format>
+ #include <utility>
++#include <string_view>
+ #include <fstream>
+ #include <functional>
+ #include <mutex>
+@@ -1085,10 +1086,17 @@ namespace FlipLids {
+ 			"CustomMenu" };
+ 		constexpr const char* kHide[] = { "Loading Menu", "Main Menu", "RaceSex Menu" };
+ 		RE::UI::Create_t* g_make[std::size(kUnder)]{};
++		// Dec 6, later (user: the lids still vanish in the escape menu): the game draws only from the topmost menu flagged
++		// kTopmostRenderedMenu upward (render loop 0x140FA5138 walks down to the first one with flag 0x200) - the Journal
++		// (escape) menu and the console carry it, so the HUD under them was never drawn. The flag is cleared on our item
++		// menus, except the map and the skills sky, which replace the whole view.
+ 		template <std::size_t I>
+ 		RE::IMenu* MakeOver() {
+ 			auto* m = g_make[I] ? g_make[I]() : nullptr;
+-			if (m && m->depthPriority < 3) m->depthPriority = 3;
++			if (!m) return m;
++			if (m->depthPriority < 3) m->depthPriority = 3;
++			const std::string_view n = kUnder[I];
++			if (n != "MapMenu" && n != "StatsMenu") m->menuFlags.reset(RE::IMenu::Flag::kTopmostRenderedMenu);
+ 			return m;
+ 		}
+ 		template <std::size_t... I>
+@@ -1114,7 +1122,7 @@ namespace FlipLids {
+ 				if (a_ev && a_ev->opening && s_n < 30) {
+ 					++s_n;
+ 					auto m = RE::UI::GetSingleton()->GetMenu(a_ev->menuName);
+-					logger::info("FlipLids: '{}' opened at depth {}", a_ev->menuName.c_str(), m ? static_cast<int>(m->depthPriority) : -99);
++					logger::info("FlipLids: '{}' opened at depth {}, flags {:X}", a_ev->menuName.c_str(), m ? static_cast<int>(m->depthPriority) : -99, m ? m->menuFlags.underlying() : 0u);
+ 				}
+ 				SKSE::GetTaskInterface()->AddUITask([] {
+ 					auto* ui = RE::UI::GetSingleton();

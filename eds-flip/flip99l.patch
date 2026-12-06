@@ -1,0 +1,333 @@
+diff --git a/src/Prefix.cpp b/src/Prefix.cpp
+index 6d655e3..8067936 100644
+--- a/src/Prefix.cpp
++++ b/src/Prefix.cpp
+@@ -27,53 +27,95 @@ namespace Prefix {
+ 			float cost, power;                            // staves: % cheaper / % stronger spells of the staff's school
+ 			float size;                                   // melee: % reach and % model size (Dec 5)
+ 			float cdmg;                                   // bows / crossbows: % more crit damage (crit = x1.5 + this, Dec 6)
++			float speed;                                  // weapons: % attack / draw speed (player only, Dec 6)
+ 		};
+ 
+-		constexpr float kNoneWeight = 20.0f;
++		constexpr float kNoneWeight = 35.0f;  // Dec 6: ~16% plain with the longer Terraria lists
+ 
++		// Dec 6 (user: Terraria's own prefix lists per class, all of them): melee = Terraria universal + common + melee (40).
++		// dmg %, crit = Terraria crit x1.6 (blunt: x4 % armor pierce), stagger = knockback %, size %, speed = attack speed %.
++		// Weight by Terraria tier (-2 5, -1 6, 0 6, +1 5, +2 3; Godly 1.5, Demonic 2, Legendary 1).
+ 		constexpr Mod kWeapon[] = {
+-			{ "Damaged", 6, -15, 0, 0 },
+-			{ "Shoddy", 6, -10, 0, -15 },
+-			{ "Weak", 6, 0, 0, -20 },
+-			{ "Dull", 5, -8, 0, -5 },
+-			{ "Hurtful", 8, 8, 0, 0 },
+-			{ "Keen", 8, 0, 5, 0 },
+-			{ "Strong", 8, 0, 0, 15 },
+-			{ .name = "Savage", .weight = 7, .dmg = 10, .stag = 10, .size = 10 },
+-			{ "Zealous", 6, 0, 8, 0 },
+-			{ "Forceful", 6, 5, 0, 15 },
+-			{ "Masterful", 4, 10, 4, 10 },
+-			{ "Deadly", 3, 12, 6, 0 },
+-			{ "Demonic", 2, 15, 6, 0 },
+-			{ "Godly", 1.5f, 15, 6, 15 },
+-			{ "Mythic", 1, 18, 8, 20 },
+-			// Dec 5 (user: Tiny / Massive should be real, a bigger model in the hand and longer reach). Melee only.
+-			{ .name = "Tiny", .weight = 5, .size = -18 },
++			{ .name = "Keen", .weight = 5, .spec = 5 },
++			{ .name = "Superior", .weight = 3, .dmg = 10, .spec = 5, .stag = 10 },
++			{ .name = "Forceful", .weight = 5, .stag = 15 },
++			{ .name = "Broken", .weight = 5, .dmg = -30, .stag = -20 },
++			{ .name = "Damaged", .weight = 6, .dmg = -15 },
++			{ .name = "Shoddy", .weight = 5, .dmg = -10, .stag = -15 },
++			{ .name = "Hurtful", .weight = 5, .dmg = 10 },
++			{ .name = "Strong", .weight = 5, .stag = 15 },
++			{ .name = "Unpleasant", .weight = 3, .dmg = 5, .stag = 15 },
++			{ .name = "Weak", .weight = 6, .stag = -20 },
++			{ .name = "Ruthless", .weight = 5, .dmg = 18, .stag = -10 },
++			{ .name = "Godly", .weight = 1.5f, .dmg = 15, .spec = 8, .stag = 15 },
++			{ .name = "Demonic", .weight = 2, .dmg = 15, .spec = 8 },
++			{ .name = "Zealous", .weight = 5, .spec = 8 },
++			{ .name = "Quick", .weight = 5, .speed = 10 },
++			{ .name = "Deadly", .weight = 3, .dmg = 10, .speed = 10 },
++			{ .name = "Agile", .weight = 5, .spec = 5, .speed = 10 },
++			{ .name = "Nimble", .weight = 5, .speed = 5 },
++			{ .name = "Murderous", .weight = 3, .dmg = 7, .spec = 5, .speed = 6 },
++			{ .name = "Slow", .weight = 6, .speed = -15 },
++			{ .name = "Sluggish", .weight = 5, .speed = -20 },
++			{ .name = "Lazy", .weight = 6, .speed = -8 },
++			{ .name = "Annoying", .weight = 5, .dmg = -20, .speed = -15 },
++			{ .name = "Nasty", .weight = 5, .dmg = 5, .spec = 3, .stag = -10, .speed = 10 },
++			{ .name = "Large", .weight = 5, .size = 12 },
++			{ .name = "Massive", .weight = 5, .size = 18 },
++			{ .name = "Dangerous", .weight = 5, .dmg = 5, .spec = 3, .size = 5 },
++			{ .name = "Savage", .weight = 3, .dmg = 10, .stag = 10, .size = 10 },
++			{ .name = "Sharp", .weight = 5, .dmg = 15 },
++			{ .name = "Pointy", .weight = 5, .dmg = 10 },
++			{ .name = "Tiny", .weight = 6, .size = -18 },
++			{ .name = "Terrible", .weight = 5, .dmg = -15, .stag = -15, .size = -13 },
+ 			{ .name = "Small", .weight = 6, .size = -10 },
+-			{ .name = "Terrible", .weight = 4, .dmg = -15, .stag = -15, .size = -13 },
+-			{ .name = "Large", .weight = 6, .size = 12 },
+-			{ .name = "Massive", .weight = 4, .size = 18 },
+-			{ .name = "Dangerous", .weight = 5, .dmg = 5, .spec = 2, .size = 5 },
++			{ .name = "Dull", .weight = 6, .dmg = -15 },
++			{ .name = "Unhappy", .weight = 5, .stag = -10, .size = -10, .speed = -10 },
++			{ .name = "Bulky", .weight = 5, .dmg = 5, .stag = 10, .size = 10, .speed = -15 },
++			{ .name = "Shameful", .weight = 5, .dmg = -10, .stag = -20, .size = 10 },
++			{ .name = "Heavy", .weight = 6, .stag = 15, .speed = -10 },
++			{ .name = "Light", .weight = 6, .stag = -10, .speed = 15 },
++			{ .name = "Legendary", .weight = 1, .dmg = 15, .spec = 8, .stag = 15, .size = 10, .speed = 10 },
+ 		};
+ 
+-		// Dec 6 (user: size and stagger make no sense on bows; give them Terraria-strong crit chance and crit damage
+-		// instead, same names). Crit = x(1.5 + cdmg / 100): Mythic 25% chance for x2.5.
++		// ranged = Terraria universal + common + ranged (35; the ranged Deadly replaces the common one). No size, no
++		// stagger: crit chance = Terraria crit x4, crit damage = (velocity + knockback) x4 % (Unreal 100), speed = draw speed %.
+ 		constexpr Mod kBow[] = {
++			{ .name = "Keen", .weight = 5, .spec = 12 },
++			{ .name = "Superior", .weight = 3, .dmg = 10, .spec = 12, .cdmg = 40 },
++			{ .name = "Forceful", .weight = 5, .cdmg = 60 },
++			{ .name = "Broken", .weight = 5, .dmg = -30, .cdmg = -80 },
+ 			{ .name = "Damaged", .weight = 6, .dmg = -15 },
+-			{ .name = "Shoddy", .weight = 6, .dmg = -10, .cdmg = -20 },
+-			{ .name = "Weak", .weight = 6, .dmg = -6, .cdmg = -10 },
+-			{ .name = "Dull", .weight = 5, .dmg = -4, .cdmg = -25 },
+-			{ .name = "Hurtful", .weight = 8, .dmg = 8 },
+-			{ .name = "Keen", .weight = 8, .spec = 8 },
+-			{ .name = "Strong", .weight = 8, .cdmg = 30 },
+-			{ .name = "Savage", .weight = 7, .dmg = 8, .cdmg = 25 },
+-			{ .name = "Zealous", .weight = 6, .spec = 12 },
+-			{ .name = "Forceful", .weight = 6, .dmg = 5, .cdmg = 40 },
+-			{ .name = "Masterful", .weight = 4, .dmg = 10, .spec = 10, .cdmg = 30 },
+-			{ .name = "Deadly", .weight = 3, .dmg = 12, .spec = 14, .cdmg = 40 },
+-			{ .name = "Demonic", .weight = 2, .dmg = 15, .spec = 12, .cdmg = 50 },
+-			{ .name = "Godly", .weight = 1.5f, .dmg = 15, .spec = 18, .cdmg = 60 },
+-			{ .name = "Mythic", .weight = 1, .dmg = 18, .spec = 25, .cdmg = 100 },
++			{ .name = "Shoddy", .weight = 5, .dmg = -10, .cdmg = -60 },
++			{ .name = "Hurtful", .weight = 5, .dmg = 10 },
++			{ .name = "Strong", .weight = 5, .cdmg = 60 },
++			{ .name = "Unpleasant", .weight = 3, .dmg = 5, .cdmg = 60 },
++			{ .name = "Weak", .weight = 6, .cdmg = -80 },
++			{ .name = "Ruthless", .weight = 5, .dmg = 18, .cdmg = -40 },
++			{ .name = "Godly", .weight = 1.5f, .dmg = 15, .spec = 20, .cdmg = 60 },
++			{ .name = "Demonic", .weight = 2, .dmg = 15, .spec = 20 },
++			{ .name = "Zealous", .weight = 5, .spec = 20 },
++			{ .name = "Quick", .weight = 5, .speed = 10 },
++			{ .name = "Agile", .weight = 5, .spec = 12, .speed = 10 },
++			{ .name = "Nimble", .weight = 5, .speed = 5 },
++			{ .name = "Murderous", .weight = 3, .dmg = 7, .spec = 12, .speed = 6 },
++			{ .name = "Slow", .weight = 6, .speed = -15 },
++			{ .name = "Sluggish", .weight = 5, .speed = -20 },
++			{ .name = "Lazy", .weight = 6, .speed = -8 },
++			{ .name = "Annoying", .weight = 5, .dmg = -20, .speed = -15 },
++			{ .name = "Nasty", .weight = 5, .dmg = 5, .spec = 8, .cdmg = -40, .speed = 10 },
++			{ .name = "Sighted", .weight = 5, .dmg = 10, .spec = 12 },
++			{ .name = "Rapid", .weight = 3, .cdmg = 40, .speed = 15 },
++			{ .name = "Hasty", .weight = 3, .cdmg = 60, .speed = 10 },
++			{ .name = "Intimidating", .weight = 3, .cdmg = 80 },
++			{ .name = "Deadly", .weight = 3, .dmg = 10, .spec = 8, .cdmg = 40, .speed = 5 },
++			{ .name = "Staunch", .weight = 3, .dmg = 10, .cdmg = 60 },
++			{ .name = "Awful", .weight = 5, .dmg = -15, .cdmg = -80 },
++			{ .name = "Lethargic", .weight = 5, .cdmg = -40, .speed = -15 },
++			{ .name = "Awkward", .weight = 5, .cdmg = -80, .speed = -10 },
++			{ .name = "Powerful", .weight = 5, .dmg = 15, .spec = 4, .speed = -10 },
++			{ .name = "Frenzying", .weight = 6, .dmg = -15, .speed = 15 },
++			{ .name = "Unreal", .weight = 1, .dmg = 15, .spec = 20, .cdmg = 100, .speed = 10 },
+ 		};
+ 
+ 		constexpr Mod kWear[] = {
+@@ -94,18 +136,46 @@ namespace Prefix {
+ 		};
+ 
+ 		// Dec 5 (user): staves are for casting, not hitting. While one is in your hand: magicka, magicka regen and its
+-		// own school (cost = % cheaper spells of that school, power = % stronger). Skyrim has no casting speed stat.
++		// own school (cost = % cheaper spells of that school, power = % stronger).
++		// staves (Terraria magic) = universal + common + magic (36): damage + crit x2 -> power of its school %, mana -> cost
++		// (mana -15 = 15% cheaper), speed x1.5 -> magicka regen %, knockback x1.5 -> magicka.
+ 		constexpr Mod kStaff[] = {
++			{ .name = "Keen", .weight = 5, .power = 6 },
++			{ .name = "Superior", .weight = 3, .mag = 15, .power = 16 },
++			{ .name = "Forceful", .weight = 5, .mag = 22 },
++			{ .name = "Broken", .weight = 5, .mag = -30, .power = -30 },
++			{ .name = "Damaged", .weight = 6, .power = -15 },
++			{ .name = "Shoddy", .weight = 5, .mag = -22, .power = -10 },
++			{ .name = "Hurtful", .weight = 5, .power = 10 },
++			{ .name = "Strong", .weight = 5, .mag = 22 },
++			{ .name = "Unpleasant", .weight = 3, .mag = 22, .power = 5 },
++			{ .name = "Weak", .weight = 6, .mag = -30 },
++			{ .name = "Ruthless", .weight = 5, .mag = -15, .power = 18 },
++			{ .name = "Godly", .weight = 1.5f, .mag = 22, .power = 25 },
++			{ .name = "Demonic", .weight = 2, .power = 25 },
++			{ .name = "Zealous", .weight = 5, .power = 10 },
++			{ .name = "Quick", .weight = 5, .mreg = 15 },
++			{ .name = "Deadly", .weight = 3, .mreg = 15, .power = 10 },
++			{ .name = "Agile", .weight = 5, .mreg = 15, .power = 6 },
++			{ .name = "Nimble", .weight = 5, .mreg = 8 },
++			{ .name = "Murderous", .weight = 3, .mreg = 9, .power = 13 },
++			{ .name = "Slow", .weight = 6, .mreg = -22 },
++			{ .name = "Sluggish", .weight = 5, .mreg = -30 },
++			{ .name = "Lazy", .weight = 6, .mreg = -12 },
++			{ .name = "Annoying", .weight = 5, .mreg = -22, .power = -20 },
++			{ .name = "Nasty", .weight = 5, .mag = -15, .mreg = 15, .power = 9 },
++			{ .name = "Mystic", .weight = 3, .cost = 15, .power = 10 },
++			{ .name = "Adept", .weight = 5, .cost = 15 },
++			{ .name = "Masterful", .weight = 3, .mag = 8, .cost = 15, .power = 15 },
+ 			{ .name = "Inept", .weight = 6, .cost = -10 },
+-			{ .name = "Ignorant", .weight = 6, .power = -10 },
+-			{ .name = "Deranged", .weight = 5, .mag = -15, .mreg = -10 },
+-			{ .name = "Adept", .weight = 8, .cost = 10 },
+-			{ .name = "Mystic", .weight = 8, .power = 10 },
+-			{ .name = "Taboo", .weight = 7, .mreg = 15, .power = 5 },
+-			{ .name = "Manic", .weight = 6, .mag = -10, .cost = 15 },
+-			{ .name = "Furious", .weight = 5, .cost = -5, .power = 20 },
+-			{ .name = "Celestial", .weight = 3, .mag = 25, .power = 12 },
+-			{ .name = "Mythical", .weight = 1, .mag = 25, .mreg = 15, .cost = 15, .power = 15 },
++			{ .name = "Ignorant", .weight = 5, .cost = -20, .power = -10 },
++			{ .name = "Deranged", .weight = 6, .mag = -15, .power = -10 },
++			{ .name = "Intense", .weight = 6, .cost = -15, .power = 10 },
++			{ .name = "Taboo", .weight = 5, .mag = 15, .mreg = 15, .cost = -10 },
++			{ .name = "Celestial", .weight = 5, .mag = 15, .mreg = -15, .cost = 10, .power = 10 },
++			{ .name = "Furious", .weight = 5, .mag = 22, .cost = -20, .power = 15 },
++			{ .name = "Manic", .weight = 5, .mreg = 15, .cost = 10, .power = -10 },
++			{ .name = "Mythical", .weight = 1, .mag = 22, .mreg = 15, .cost = 10, .power = 25 },
+ 		};
+ 
+ 		// player bonus slots
+@@ -113,6 +183,7 @@ namespace Prefix {
+ 			RE::ActorValue::kStamina, RE::ActorValue::kMagickaRateMult, RE::ActorValue::kHealRateMult, RE::ActorValue::kStaminaRateMult };
+ 		constexpr std::size_t kSlots = std::size(kAV);
+ 		std::array<float, kSlots> g_applied{};
++		std::array<float, 2> g_spd{};  // Dec 6: our part of WeaponSpeedMult (right) / LeftWeaponSpeedMultiply (left)
+ 		// staff slots: cost then power, per school (alteration, conjuration, destruction, illusion, restoration); cosave 'PAPS'
+ 		constexpr RE::ActorValue kSchoolAV[] = { RE::ActorValue::kAlterationModifier, RE::ActorValue::kConjurationModifier,
+ 			RE::ActorValue::kDestructionModifier, RE::ActorValue::kIllusionModifier, RE::ActorValue::kRestorationModifier,
+@@ -175,7 +246,8 @@ namespace Prefix {
+ 			float q;
+ 			if (k == Kind::kWear) q = (m.armor * 1.5f + 0.3f * (m.mag + m.hp + m.st) + 0.1f * (m.mreg + m.hreg + m.sreg)) / 8.0f;
+ 			else if (k == Kind::kStaff) q = (0.3f * (m.mag + m.mreg) + m.cost + m.power) / 8.0f;
+-			else q = (m.dmg + 2.0f * m.spec + 0.5f * m.stag + 0.4f * m.size + 0.15f * m.cdmg) / 12.0f;
++			else if (k == Kind::kRanged) q = (m.dmg + 0.6f * m.spec + 0.15f * m.cdmg + 0.6f * m.speed) / 12.0f;
++			else q = (m.dmg + 2.0f * m.spec + 0.5f * m.stag + 0.4f * m.size + 0.6f * m.speed) / 12.0f;
+ 			return std::clamp(q, -2.0f, 3.0f);
+ 		}
+ 
+@@ -215,12 +287,27 @@ namespace Prefix {
+ 			return x && (IsCustom(x) || x->displayNameText || x->ownerQuest);
+ 		}
+ 
+-		const Mod* FindMod(Kind k, std::string_view a_name) {
++		// Dec 6: names from before the Terraria lists, read as their nearest Terraria prefix (renamed on load)
++		struct Alias { Kind k; const char* from; const char* to; };
++		constexpr Alias kAlias[] = {
++			{ Kind::kBlade, "Masterful", "Superior" }, { Kind::kBlade, "Mythic", "Legendary" },
++			{ Kind::kBlunt, "Masterful", "Superior" }, { Kind::kBlunt, "Mythic", "Legendary" },
++			{ Kind::kRanged, "Masterful", "Superior" }, { Kind::kRanged, "Mythic", "Unreal" }, { Kind::kRanged, "Dull", "Damaged" },
++			{ Kind::kRanged, "Savage", "Staunch" },
++		};
++		const Mod* FindMod(Kind k, std::string_view a_name, bool* a_legacy = nullptr) {
+ 			const auto sp = a_name.find(' ');
+ 			if (sp == std::string_view::npos) return nullptr;
+ 			const auto word = a_name.substr(0, sp);
+ 			for (auto& m : TableOf(k))
+ 				if (word == m.name) return &m;
++			for (auto& a : kAlias)
++				if (a.k == k && word == a.from)
++					for (auto& m : TableOf(k))
++						if (std::string_view(m.name) == a.to) {
++							if (a_legacy) *a_legacy = true;
++							return &m;
++						}
+ 			return nullptr;
+ 		}
+ 
+@@ -237,7 +324,7 @@ namespace Prefix {
+ 			std::string base = a_obj->GetName();
+ 			if (IsCustom(x)) {
+ 				std::string_view cur = CustomName(x);
+-				if (auto* old = FindMod(k, cur)) cur.remove_prefix(std::strlen(old->name) + 1);
++				if (FindMod(k, cur)) cur.remove_prefix(cur.find(' ') + 1);  // the old first word (an alias can differ in length)
+ 				if (!cur.empty()) base = cur;
+ 			}
+ 			const std::string name = m ? std::string(m->name) + " " + base : base;
+@@ -387,6 +474,24 @@ namespace Prefix {
+ 				if (std::abs(d) > 0.0001f) av->RestoreActorValue(RE::ACTOR_VALUE_MODIFIER::kTemporary, kSchoolAV[i], d);
+ 			}
+ 			g_school = school;
++			// Dec 6: Terraria speed prefixes = attack / draw speed of the weapon in that hand (player). These actor values
++			// read 0 as "normal" (x1): from 0 ours sets 1 + s; otherwise it scales what is there by s.
++			// ponytail: if something else changes the value while ours is on, ours stays sized for the old value until the next equip
++			constexpr RE::ActorValue kSpdAV[2] = { RE::ActorValue::kWeaponSpeedMult, RE::ActorValue::kLeftWeaponSpeedMultiply };
++			for (int h = 0; h < 2; ++h) {
++				float sp = 0.0f;
++				if (g_enabled)
++					if (auto* e = pc->GetEquippedEntryData(h == 1); e && e->object) {
++						const Kind k = KindOf(e->object);
++						if (k == Kind::kBlade || k == Kind::kBlunt || k == Kind::kRanged)
++							if (auto* m = ModOf(k, HandList(e, h == 1))) sp = m->speed;
++					}
++				const float other = av->GetActorValue(kSpdAV[h]) - g_spd[h];
++				const float want = sp == 0.0f ? 0.0f : (std::abs(other) < 0.0001f ? 1.0f + sp / 100.0f : other * sp / 100.0f);
++				const float d = want - g_spd[h];
++				if (std::abs(d) > 0.0001f) av->RestoreActorValue(RE::ACTOR_VALUE_MODIFIER::kTemporary, kSpdAV[h], d);
++				g_spd[h] = want;
++			}
+ 		}
+ 
+ 		// --- hits ------------------------------------------------------------------------
+@@ -627,6 +732,7 @@ namespace Prefix {
+ 				add(m->stag, "stagger", true);
+ 				add(m->size, "size and reach", true);
+ 				add(m->cdmg, "crit damage", true);
++				add(m->speed, k == Kind::kRanged ? "draw speed" : "attack speed", true);
+ 			}
+ 			return s;
+ 		}
+@@ -877,6 +983,7 @@ namespace Prefix {
+ 		void Save(SKSE::SerializationInterface* a_intfc) {
+ 			if (a_intfc->OpenRecord(kRecord, 1)) a_intfc->WriteRecordData(g_applied.data(), sizeof(g_applied));
+ 			if (a_intfc->OpenRecord('PAPS', 1)) a_intfc->WriteRecordData(g_school.data(), sizeof(g_school));  // staff school slots
++			if (a_intfc->OpenRecord('PASP', 1)) a_intfc->WriteRecordData(g_spd.data(), sizeof(g_spd));        // weapon speed
+ 			FlipSave::Save(a_intfc);  // same cosave id, record 'STOK'
+ 			FlipTorch::Save(a_intfc);  // record 'TRCH'
+ 			FlipLoot::Save(a_intfc);   // record 'ALPK'
+@@ -890,6 +997,7 @@ namespace Prefix {
+ 			while (a_intfc->GetNextRecordInfo(type, version, length))
+ 				if (type == kRecord && length == sizeof(g_applied)) a_intfc->ReadRecordData(g_applied.data(), sizeof(g_applied));
+ 				else if (type == 'PAPS' && length == sizeof(g_school)) a_intfc->ReadRecordData(g_school.data(), sizeof(g_school));
++				else if (type == 'PASP' && length == sizeof(g_spd)) a_intfc->ReadRecordData(g_spd.data(), sizeof(g_spd));
+ 				else if (type == 'STOK') FlipSave::Load(a_intfc, version, length);
+ 				else if (type == 'TRCH') FlipTorch::Load(a_intfc, length);
+ 				else if (type == 'ALPK') FlipLoot::Load(a_intfc, version, length);
+@@ -898,7 +1006,7 @@ namespace Prefix {
+ 				else if (type == 'FAVS') FlipFav::Load(a_intfc, length);
+ 		}
+ 
+-		void Revert(SKSE::SerializationInterface*) { g_applied = {}; g_school = {}; FlipSave::Revert(); FlipTorch::Revert(); FlipLoot::Revert(); FlipPace::Revert(); FlipOutfit::Revert(); FlipFav::Revert(); }
++		void Revert(SKSE::SerializationInterface*) { g_applied = {}; g_school = {}; g_spd = {}; FlipSave::Revert(); FlipTorch::Revert(); FlipLoot::Revert(); FlipPace::Revert(); FlipOutfit::Revert(); FlipFav::Revert(); }
+ 	}
+ 
+ 	bool Enabled() { return g_enabled; }
+@@ -978,6 +1086,23 @@ namespace Prefix {
+ 	void OnGameLoaded() {
+ 		SKSE::GetTaskInterface()->AddTask([] {
+ 			if (g_enabled) RollInventory(RE::PlayerCharacter::GetSingleton());
++			// Dec 6: your gear with a pre-Terraria name gets its Terraria name (same strength)
++			int renamed = 0;
++			if (auto* ch = g_enabled ? RE::PlayerCharacter::GetSingleton()->GetInventoryChanges() : nullptr; ch && ch->entryList)
++				for (auto* e : *ch->entryList) {
++					if (!e || !e->object || !e->extraLists) continue;
++					const Kind k = KindOf(e->object);
++					if (k == Kind::kNone) continue;
++					for (auto* l : *e->extraLists) {
++						auto* x = Text(l);
++						bool legacy = false;
++						if (const Mod* m = IsCustom(x) ? FindMod(k, CustomName(x), &legacy) : nullptr; m && legacy) {
++							SetMod(e->GetObject(), l, k, m);
++							++renamed;
++						}
++					}
++				}
++			if (renamed) logger::info("Prefixes: {} item(s) renamed to Terraria prefixes", renamed);
+ 			Recalc();
+ 		});
+ 	}

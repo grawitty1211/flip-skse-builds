@@ -1,0 +1,141 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index 6f784cf..602982e 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -1512,6 +1512,30 @@ namespace FlipCold {
+ 		float g_bellyUntil = -1.0f, g_lastMin = -1.0f, g_heat = 0.0f;
+ 		int g_healLogged = 0;
+ 
++		// Dec 6 later (user: embers, braziers, forges, dwarven heat - any fire out in the world heals; the only exceptions are
++		// wall torches, handheld torches, fire spells and healing spells): forges / smelters count now; a torch lying on the
++		// ground (carried light, Survival lists Torch01) does not; FLIP_HeatSources.ini adds ~210 braziers, forges, smelters,
++		// cooking fires, lava and mod fires to the heat source list at load (so they warm you too).
++		// Also (user: health still comes back at 0% health rate - Well Fed): constant restore-health effects on you (Survival's
++		// Well Fed 0.5/s and Satiated 0.2/s via DVS Survival Tweaks, any other ability or worn enchantment that heals per
++		// second) are set to 0 here. Fortify (recover) and harmful ones, and anything with a duration (potions, food over
++		// time, spells) are left alone.
++		int g_regenLogged = 0;
++		void NoPassiveHeal(RE::PlayerCharacter* pc) {
++			auto* list = pc->AsMagicTarget()->GetActiveEffectList();
++			if (!list) return;
++			for (auto* ae : *list) {
++				if (!ae || !(ae->magnitude > 0.0f) || !ae->spell || ae->spell->GetCastingType() != RE::MagicSystem::CastingType::kConstantEffect) continue;
++				auto* mg = ae->GetBaseObject();
++				if (!mg || mg->data.primaryAV != RE::ActorValue::kHealth) continue;
++				const auto arch = mg->GetArchetype();
++				if (arch != RE::EffectSetting::Archetype::kValueModifier && arch != RE::EffectSetting::Archetype::kPeakValueModifier) continue;
++				if (mg->data.flags.any(RE::EffectSetting::EffectSettingData::Flag::kRecover, RE::EffectSetting::EffectSettingData::Flag::kDetrimental)) continue;
++				if (g_regenLogged < 20) { g_regenLogged++; logger::info("FlipCold: passive heal {:.2f}/s from {:08X} ({}) set to 0", ae->magnitude, mg->GetFormID(), ae->spell->GetName()); }
++				ae->magnitude = 0.0f;
++			}
++		}
++
+ 		// Dec 6 (user: standing by any campfire - tent and camp fires, fires out in the world, not forges - heals 1% of
+ 		// your max health a second; the only passive health besides potions, ingredients and sleep; torches, fire spells
+ 		// and healing spells don't): Survival's heat sources (CC FormList 0x8AA, what it warms you at) within 400 units,
+@@ -1524,6 +1548,7 @@ namespace FlipCold {
+ 				av->SetBaseActorValue(RE::ActorValue::kHealRate, 0.0f);
+ 				if (g_healLogged < 10) { g_healLogged++; logger::info("FlipCold: base health regen was {:.2f} again: back to 0", hr); }
+ 			}
++			NoPassiveHeal(pc);
+ 			auto* tes = RE::TES::GetSingleton();
+ 			auto* st = pc->AsActorState();
+ 			if (!tes || !g_warmList || pc->IsInCombat() || pc->IsRunning() || st->IsSprinting() || st->IsSwimming()) return;
+@@ -1531,9 +1556,7 @@ namespace FlipCold {
+ 			tes->ForEachReferenceInRange(pc, 400.0f, [&](RE::TESObjectREFR* r) {
+ 				auto* base = r && !r->IsDisabled() && r->Is3DLoaded() ? r->GetBaseObject() : nullptr;
+ 				if (!base || !g_warmList->HasForm(base)) return RE::BSContainer::ForEachResult::kContinue;
+-				if (auto* kf = base->As<RE::BGSKeywordForm>();
+-					kf && (kf->HasKeywordString("CraftingSmithingForge") || kf->HasKeywordString("CraftingSmelter") || kf->HasKeywordString("CraftingSmithingSkyforge")))
+-					return RE::BSContainer::ForEachResult::kContinue;
++				if (auto* l = base->As<RE::TESObjectLIGH>(); l && l->CanBeCarried()) return RE::BSContainer::ForEachResult::kContinue;
+ 				fire = true;
+ 				return RE::BSContainer::ForEachResult::kStop;
+ 			});
+@@ -1674,6 +1697,22 @@ namespace FlipCold {
+ 		g_numb = Lookup<RE::TESGlobal>(0x813, sm);
+ 		g_warmList = Lookup<RE::BGSListForm>(0x8AA, sm);
+ 		g_hotFood = Lookup<RE::EffectSetting>(0x2EE5, "Update.esm");
++		if (g_warmList) {  // FLIP_HeatSources.ini: lines "Plugin.esp|0x123 ; note"
++			std::ifstream in("Data/SKSE/Plugins/EquipmentDurability/FLIP_HeatSources.ini");
++			int added = 0, missing = 0;
++			for (std::string line; std::getline(in, line);) {
++				line = line.substr(0, line.find(';'));
++				const auto bar = line.find('|');
++				if (bar == std::string::npos) continue;
++				std::string plugin = line.substr(0, bar);
++				while (!plugin.empty() && std::isspace(static_cast<unsigned char>(plugin.back()))) plugin.pop_back();
++				const auto id = static_cast<RE::FormID>(std::strtoul(line.c_str() + bar + 1, nullptr, 16));
++				auto* f = RE::TESDataHandler::GetSingleton()->LookupForm(id, plugin);
++				if (!f) { missing++; continue; }
++				if (!g_warmList->HasForm(f)) { g_warmList->AddForm(f); added++; }
++			}
++			logger::info("FlipCold: heat sources +{} from FLIP_HeatSources.ini ({} not loaded)", added, missing);
++		}
+ 		logger::info("FlipCold: Survival globals cold {} small {} medium {} cap {} numb {}, hot food {}", g_cold != nullptr, g_small ? g_small->value : -1.0f,
+ 			g_medium ? g_medium->value : -1.0f, g_cap ? g_cap->value : -1.0f, g_numb ? g_numb->value : -1.0f, g_hotFood != nullptr);
+ 	}
+diff --git a/src/Prefix.cpp b/src/Prefix.cpp
+index 54a1b0a..daaf4f5 100644
+--- a/src/Prefix.cpp
++++ b/src/Prefix.cpp
+@@ -180,7 +180,11 @@ namespace Prefix {
+ 
+ 		// player bonus slots
+ 		constexpr RE::ActorValue kAV[] = { RE::ActorValue::kDamageResist, RE::ActorValue::kMagicka, RE::ActorValue::kHealth,
+-			RE::ActorValue::kStamina, RE::ActorValue::kMagickaRateMult, RE::ActorValue::kHealRateMult, RE::ActorValue::kStaminaRateMult };
++			RE::ActorValue::kStamina, RE::ActorValue::kMagickaRateMult, RE::ActorValue::kFavorPointsBonus, RE::ActorValue::kStaminaRateMult };
++		// Dec 6 (user: no health regen anywhere - Vital still said +45% health regen): slot 5 is now AV 89 = healing received
++		// (FLIP - No Regen.esp's hidden perk: healing spells / potions x (1 + AV89 %), cap +75%), like the regen enchantments.
++		// Saves from before (PAPL version 1) had it on HealRateMult: that part is taken back once, in the first Recalc.
++		float g_oldHealRate = 0.0f;
+ 		constexpr std::size_t kSlots = std::size(kAV);
+ 		std::array<float, kSlots> g_applied{};
+ 		std::array<float, 2> g_spd{};  // Dec 6: our part of WeaponSpeedMult (right) / LeftWeaponSpeedMultiply (left)
+@@ -492,6 +496,7 @@ namespace Prefix {
+ 				if (std::abs(d) > 0.0001f) av->RestoreActorValue(RE::ACTOR_VALUE_MODIFIER::kTemporary, kAV[i], d);  // vfunc 06 = adds to that modifier
+ 			}
+ 			g_applied = want;
++			if (g_oldHealRate != 0.0f) { av->RestoreActorValue(RE::ACTOR_VALUE_MODIFIER::kTemporary, RE::ActorValue::kHealRateMult, -g_oldHealRate); g_oldHealRate = 0.0f; }
+ 			for (std::size_t i = 0; i < school.size(); ++i) {
+ 				const float d = school[i] - g_school[i];
+ 				if (std::abs(d) > 0.0001f) av->RestoreActorValue(RE::ACTOR_VALUE_MODIFIER::kTemporary, kSchoolAV[i], d);
+@@ -841,7 +846,7 @@ namespace Prefix {
+ 				add(m->hp, "health", false);
+ 				add(m->st, "stamina", false);
+ 				add(m->mreg, "magicka regen", true);
+-				add(m->hreg, "health regen", true);
++				add(m->hreg, "healing received", true);
+ 				add(m->sreg, "stamina regen", true);
+ 			} else {
+ 				add(m->dmg, "damage", true);
+@@ -1098,7 +1103,7 @@ namespace Prefix {
+ 		constexpr std::uint32_t kRecord = 'PAPL';
+ 
+ 		void Save(SKSE::SerializationInterface* a_intfc) {
+-			if (a_intfc->OpenRecord(kRecord, 1)) a_intfc->WriteRecordData(g_applied.data(), sizeof(g_applied));
++			if (a_intfc->OpenRecord(kRecord, 2)) a_intfc->WriteRecordData(g_applied.data(), sizeof(g_applied));
+ 			if (a_intfc->OpenRecord('PAPS', 1)) a_intfc->WriteRecordData(g_school.data(), sizeof(g_school));  // staff school slots
+ 			if (a_intfc->OpenRecord('PASP', 1)) a_intfc->WriteRecordData(g_spd.data(), sizeof(g_spd));        // weapon speed
+ 			FlipSave::Save(a_intfc);  // same cosave id, record 'STOK'
+@@ -1112,7 +1117,10 @@ namespace Prefix {
+ 		void Load(SKSE::SerializationInterface* a_intfc) {
+ 			std::uint32_t type, version, length;
+ 			while (a_intfc->GetNextRecordInfo(type, version, length))
+-				if (type == kRecord && length == sizeof(g_applied)) a_intfc->ReadRecordData(g_applied.data(), sizeof(g_applied));
++				if (type == kRecord && length == sizeof(g_applied)) {
++					a_intfc->ReadRecordData(g_applied.data(), sizeof(g_applied));
++					if (version < 2) { g_oldHealRate = g_applied[5]; g_applied[5] = 0.0f; }
++				}
+ 				else if (type == 'PAPS' && length == sizeof(g_school)) a_intfc->ReadRecordData(g_school.data(), sizeof(g_school));
+ 				else if (type == 'PASP' && length == sizeof(g_spd)) a_intfc->ReadRecordData(g_spd.data(), sizeof(g_spd));
+ 				else if (type == 'STOK') FlipSave::Load(a_intfc, version, length);
+@@ -1123,7 +1131,7 @@ namespace Prefix {
+ 				else if (type == 'FAVS') FlipFav::Load(a_intfc, length);
+ 		}
+ 
+-		void Revert(SKSE::SerializationInterface*) { g_applied = {}; g_school = {}; g_spd = {}; FlipSave::Revert(); FlipTorch::Revert(); FlipLoot::Revert(); FlipPace::Revert(); FlipOutfit::Revert(); FlipFav::Revert(); }
++		void Revert(SKSE::SerializationInterface*) { g_applied = {}; g_oldHealRate = 0.0f; g_school = {}; g_spd = {}; FlipSave::Revert(); FlipTorch::Revert(); FlipLoot::Revert(); FlipPace::Revert(); FlipOutfit::Revert(); FlipFav::Revert(); }
+ 	}
+ 
+ 	bool Enabled() { return g_enabled; }

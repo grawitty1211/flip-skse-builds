@@ -1,0 +1,455 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index 9ca823e..e668e93 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -4,6 +4,7 @@
+ #include "SimpleIni.h"
+ #include <algorithm>
+ #include <array>
++#include <cstring>
+ #include <atomic>
+ #include <cctype>
+ #include <chrono>
+@@ -976,6 +977,11 @@ namespace FlipFav {
+ // it), and the black itself is held back (instance strength ~0) until the lids are 90% shut. Only while the eyelids
+ // widget drew a visible frame in the last ~0.6 s (_root.FLIP_LidsT); else the vanilla black.
+ // =====================================================================================================================
++namespace FlipBlur {  // below; FlipLids' image space hooks hand it the blur effects
++	void OnTrigger(RE::TESImageSpaceModifier* a_imod, RE::ImageSpaceModifierInstanceForm* a_inst);
++	void OnStop(RE::TESImageSpaceModifier* a_imod);
++}
++
+ namespace FlipLids {
+ 	namespace {
+ 		using TriggerFn = RE::ImageSpaceModifierInstanceForm* (*)(RE::TESImageSpaceModifier*, float, RE::NiAVObject*);
+@@ -1049,6 +1055,7 @@ namespace FlipLids {
+ 		}
+ 		RE::ImageSpaceModifierInstanceForm* MyTrigger(RE::TESImageSpaceModifier* a_imod, float a_strength, RE::NiAVObject* a_target) {
+ 			auto* inst = g_trigger(a_imod, a_strength, a_target);
++			if (inst && a_imod && !a_target) FlipBlur::OnTrigger(a_imod, inst);
+ 			if (inst && a_imod && !a_target && g_alive.load()) {
+ 				std::lock_guard lk(g_lock);
+ 				if (Get(a_imod).black) {
+@@ -1060,6 +1067,7 @@ namespace FlipLids {
+ 			return inst;
+ 		}
+ 		void MyStop(RE::TESImageSpaceModifier* a_imod) {
++			FlipBlur::OnStop(a_imod);
+ 			{
+ 				std::lock_guard lk(g_lock);
+ 				std::erase_if(g_live, [&](const Live& l) { return l.imod == a_imod; });
+@@ -1679,3 +1687,390 @@ extern "C" DLLEXPORT float FLIP_Cold_Tick()
+ 	const float depth = wh - pc->GetPositionZ();
+ 	return depth > 0.0f && depth < 1000.0f ? depth : 0.0f;
+ }
++
++// ===================================================================================================== FlipBlur
++// FLIP Dec 6 (user: the blur looks bad and frame generation / the upscaler smear it - draw it after the upscaler, before
++// the UI, as a proper Gaussian blur; try it once, switch back if it doesn't work). Native.ini [Blur] Enabled (0 = the
++// game's own blur as before), RadiusPixels (3: blur size in pixels per unit of an image space's blur radius, at 1080p).
++//  - Image space effects started by scripts (FlipLids' hooks: the tired blur pulses, the wake-up blur, other Papyrus
++//    ImageSpaceModifier.Apply) that carry a blur radius (BNAM) or radial blur (RNAM): their curves are copied once and
++//    the effect's own keys set to 0, so the game no longer blurs the low-resolution frame; the rest of the effect (tint,
++//    fade...) stays. Effects the game starts by itself (spells, Survival's cold pulses) keep their own blur.
++//  - Every frame with blur on, right before the game draws the menus / HUD (AE 36555 +0x371, the call of the UI render
++//    82084 - after the upscaler and the game's post-processing): the frame is copied, scaled to half size, blurred with
++//    a separable Gaussian (radius from the live curves x their strength), and mixed back over the frame (radial blur adds
++//    more towards the edges). Shaders compiled at load with d3dcompiler_47.dll. No blur = nothing drawn.
++namespace FlipBlur {
++	namespace {
++		namespace W = REX::W32;
++		bool g_on = false;
++		float g_px = 3.0f;
++		struct Curve {
++			bool anim = true, any = false;
++			float dur = 1.f;
++			std::array<float, 21> b{}, r{};
++		};
++		struct Live {
++			RE::NiPointer<RE::ImageSpaceModifierInstanceForm> inst;
++			RE::TESImageSpaceModifier* imod;
++		};
++		std::mutex g_lock;
++		std::unordered_map<RE::FormID, Curve> g_curves;
++		std::vector<Live> g_live;
++		int g_logged = 0;
++
++		bool Take(RE::NiFloatInterpolator* a_ip, float a_dur, std::array<float, 21>& a_out) {
++			auto* fd = a_ip ? a_ip->floatData.get() : nullptr;
++			if (!fd || !fd->keys || fd->numKeys == 0 || fd->keySize < 8) return false;
++			auto* base = reinterpret_cast<std::uint8_t*>(fd->keys);
++			const auto key = [&](std::uint32_t i) { return reinterpret_cast<float*>(base + std::size_t(i) * fd->keySize); };
++			float tmax = 0.f, vmax = 0.f;
++			for (std::uint32_t i = 0; i < fd->numKeys; ++i) {
++				tmax = (std::max)(tmax, key(i)[0]);
++				vmax = (std::max)(vmax, std::abs(key(i)[1]));
++			}
++			if (vmax < 0.001f) return false;
++			const float sc = tmax > 1.01f ? a_dur : 1.f;
++			for (int j = 0; j <= 20; ++j) {
++				const float x = j / 20.f * sc;
++				float v = key(fd->numKeys - 1)[1];
++				if (x <= key(0)[0]) v = key(0)[1];
++				else
++					for (std::uint32_t i = 1; i < fd->numKeys; ++i) {
++						const float *k0 = key(i - 1), *k1 = key(i);
++						if (x <= k1[0]) {
++							const float u = k1[0] > k0[0] ? (x - k0[0]) / (k1[0] - k0[0]) : 1.f;
++							v = k0[1] + (k1[1] - k0[1]) * u;
++							break;
++						}
++					}
++				a_out[j] = (std::max)(0.f, v);
++			}
++			for (std::uint32_t i = 0; i < fd->numKeys; ++i) key(i)[1] = 0.f;  // the game's blur off for this effect
++			return true;
++		}
++		float At(const std::array<float, 21>& a, float x) {
++			const float f = std::clamp(x, 0.f, 1.f) * 20.f;
++			const int i = (std::min)(int(f), 19);
++			return a[i] + (a[i + 1] - a[i]) * (f - i);
++		}
++		void Amount(float& a_blur, float& a_radial) {
++			a_blur = a_radial = 0.f;
++			std::lock_guard lk(g_lock);
++			for (auto it = g_live.begin(); it != g_live.end();) {
++				auto* inst = it->inst.get();
++				const auto c = g_curves.find(it->imod->formID);
++				if (!inst || inst->GetRefCount() <= 1 || c == g_curves.end() || (c->second.anim && inst->age > c->second.dur + 0.05f)) {
++					it = g_live.erase(it);
++					continue;
++				}
++				const float x = c->second.anim ? inst->age / c->second.dur : 0.f;
++				a_blur += At(c->second.b, x) * inst->strength;
++				a_radial += At(c->second.r, x) * inst->strength;
++				++it;
++			}
++		}
++
++		// ------------------------------------------------------------------ GPU
++		constexpr const char* kHLSL = R"(
++Texture2D T0 : register(t0);
++Texture2D T1 : register(t1);
++SamplerState S : register(s0);
++cbuffer C : register(b0) { float4 P; float4 Q; };
++struct V { float4 p : SV_Position; float2 uv : TEXCOORD0; };
++V vs(uint id : SV_VertexID) { V o; float2 uv = float2((id << 1) & 2, id & 2); o.uv = uv; o.p = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1); return o; }
++float4 down(V i) : SV_Target { return T0.Sample(S, i.uv); }
++float4 gauss(float2 uv, float2 d) {
++	float4 c = T0.Sample(S, uv) * 0.2270270270;
++	c += (T0.Sample(S, uv + d * 1.3846153846) + T0.Sample(S, uv - d * 1.3846153846)) * 0.3162162162;
++	c += (T0.Sample(S, uv + d * 3.2307692308) + T0.Sample(S, uv - d * 3.2307692308)) * 0.0702702703;
++	return c;
++}
++float4 bh(V i) : SV_Target { return gauss(i.uv, float2(P.x * P.z, 0)); }
++float4 bv(V i) : SV_Target { return gauss(i.uv, float2(0, P.y * P.z)); }
++float4 comp(V i) : SV_Target {
++	float4 a = T0.Sample(S, i.uv);
++	float3 b = T1.Sample(S, i.uv).rgb;
++	float2 c = (i.uv - 0.5) * float2(Q.y, 1);
++	float w = saturate(P.w + Q.x * dot(c, c) * 4.0);
++	return float4(lerp(a.rgb, b, w), a.a);
++}
++)";
++		using CompileFn = W::HRESULT (*)(const void*, std::size_t, const char*, const void*, void*, const char*, const char*, std::uint32_t, std::uint32_t, W::ID3DBlob**, W::ID3DBlob**);
++		struct GPU {
++			bool tried = false, ok = false;
++			W::ID3D11Device* dev = nullptr;
++			W::ID3D11DeviceContext* ctx = nullptr;
++			W::ID3D11VertexShader* vs = nullptr;
++			W::ID3D11PixelShader *down = nullptr, *bh = nullptr, *bv = nullptr, *comp = nullptr;
++			W::ID3D11SamplerState* smp = nullptr;
++			W::ID3D11Buffer* cb = nullptr;
++			W::ID3D11Texture2D* copy = nullptr;
++			W::ID3D11ShaderResourceView* copySRV = nullptr;
++			W::ID3D11Texture2D* half[2]{};
++			W::ID3D11ShaderResourceView* halfSRV[2]{};
++			W::ID3D11RenderTargetView* halfRTV[2]{};
++			std::uint32_t w = 0, h = 0, fmt = 0;
++		} g;
++		template <class T>
++		void Drop(T*& a_p) {
++			if (a_p) a_p->Release();
++			a_p = nullptr;
++		}
++		W::ID3DBlob* Compile(CompileFn a_fn, const char* a_entry, const char* a_target) {
++			W::ID3DBlob *code = nullptr, *err = nullptr;
++			const auto hr = a_fn(kHLSL, std::strlen(kHLSL), "FlipBlur", nullptr, nullptr, a_entry, a_target, 1u << 15, 0, &code, &err);
++			if (hr < 0 || !code) {
++				logger::warn("FlipBlur: shader {} failed: {}", a_entry, err ? static_cast<const char*>(err->GetBufferPointer()) : "?");
++				Drop(err);
++				Drop(code);
++				return nullptr;
++			}
++			Drop(err);
++			return code;
++		}
++		bool Setup() {
++			g.tried = true;
++			g.dev = RE::BSGraphics::Renderer::GetDevice();
++			if (!g.dev) return false;
++			g.dev->GetImmediateContext(&g.ctx);
++			auto mod = W::LoadLibraryA("d3dcompiler_47.dll");
++			auto fn = mod ? reinterpret_cast<CompileFn>(W::GetProcAddress(mod, "D3DCompile")) : nullptr;
++			if (!g.ctx || !fn) {
++				logger::warn("FlipBlur: no device context or d3dcompiler_47.dll: off");
++				return false;
++			}
++			W::ID3DBlob* b = Compile(fn, "vs", "vs_5_0");
++			if (!b || g.dev->CreateVertexShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &g.vs) < 0) { Drop(b); return false; }
++			Drop(b);
++			const std::pair<const char*, W::ID3D11PixelShader**> ps[] = { { "down", &g.down }, { "bh", &g.bh }, { "bv", &g.bv }, { "comp", &g.comp } };
++			for (auto& [e, out] : ps) {
++				b = Compile(fn, e, "ps_5_0");
++				if (!b || g.dev->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, out) < 0) { Drop(b); return false; }
++				Drop(b);
++			}
++			W::D3D11_SAMPLER_DESC sd{};
++			sd.filter = W::D3D11_FILTER_MIN_MAG_MIP_LINEAR;
++			sd.addressU = sd.addressV = sd.addressW = W::D3D11_TEXTURE_ADDRESS_CLAMP;
++			sd.maxAnisotropy = 1;
++			sd.comparisonFunc = W::D3D11_COMPARISON_NEVER;
++			sd.maxLOD = 3.4e38f;
++			W::D3D11_BUFFER_DESC bd{};
++			bd.byteWidth = 32;
++			bd.usage = W::D3D11_USAGE_DYNAMIC;
++			bd.bindFlags = W::D3D11_BIND_CONSTANT_BUFFER;
++			bd.cpuAccessFlags = W::D3D11_CPU_ACCESS_WRITE;
++			if (g.dev->CreateSamplerState(&sd, &g.smp) < 0 || g.dev->CreateBuffer(&bd, nullptr, &g.cb) < 0) return false;
++			logger::info("FlipBlur: shaders ready");
++			return true;
++		}
++		std::uint32_t Typed(std::uint32_t f) {
++			switch (f) {
++			case 27: return 28;  // R8G8B8A8 typeless -> unorm
++			case 90: return 87;  // B8G8R8A8
++			case 92: return 88;  // B8G8R8X8
++			case 23: return 24;  // R10G10B10A2
++			case 9: return 10;   // R16G16B16A16 -> float
++			default: return f;
++			}
++		}
++		bool Size(std::uint32_t a_w, std::uint32_t a_h, std::uint32_t a_fmt) {
++			if (g.copy && g.w == a_w && g.h == a_h && g.fmt == a_fmt) return true;
++			Drop(g.copySRV);
++			Drop(g.copy);
++			for (int i = 0; i < 2; ++i) { Drop(g.halfSRV[i]); Drop(g.halfRTV[i]); Drop(g.half[i]); }
++			W::D3D11_TEXTURE2D_DESC d{};
++			d.width = a_w;
++			d.height = a_h;
++			d.mipLevels = d.arraySize = 1;
++			d.format = static_cast<W::DXGI_FORMAT>(Typed(a_fmt));
++			d.sampleDesc.count = 1;
++			d.usage = W::D3D11_USAGE_DEFAULT;
++			d.bindFlags = W::D3D11_BIND_SHADER_RESOURCE;
++			if (g.dev->CreateTexture2D(&d, nullptr, &g.copy) < 0 || g.dev->CreateShaderResourceView(g.copy, nullptr, &g.copySRV) < 0) return false;
++			d.width = (a_w + 1) / 2;
++			d.height = (a_h + 1) / 2;
++			d.format = static_cast<W::DXGI_FORMAT>(10);  // R16G16B16A16_FLOAT
++			d.bindFlags = W::D3D11_BIND_SHADER_RESOURCE | W::D3D11_BIND_RENDER_TARGET;
++			for (int i = 0; i < 2; ++i)
++				if (g.dev->CreateTexture2D(&d, nullptr, &g.half[i]) < 0 || g.dev->CreateShaderResourceView(g.half[i], nullptr, &g.halfSRV[i]) < 0 ||
++					g.dev->CreateRenderTargetView(g.half[i], nullptr, &g.halfRTV[i]) < 0)
++					return false;
++			g.w = a_w;
++			g.h = a_h;
++			g.fmt = a_fmt;
++			logger::info("FlipBlur: frame {}x{} format {}", a_w, a_h, a_fmt);
++			return true;
++		}
++
++		void Draw(float a_blur, float a_radial) {
++			if (!g.tried) g.ok = Setup();
++			if (!g.ok) return;
++			auto* c = g.ctx;
++			// the game's state, put back after
++			W::ID3D11RenderTargetView* rtv[8]{};
++			W::ID3D11DepthStencilView* dsv = nullptr;
++			c->OMGetRenderTargets(8, rtv, &dsv);
++			W::D3D11_VIEWPORT vp[16]{};
++			std::uint32_t nvp = 16;
++			c->RSGetViewports(&nvp, vp);
++			W::ID3D11VertexShader* vs = nullptr;
++			W::ID3D11PixelShader* ps = nullptr;
++			W::ID3D11GeometryShader* gs = nullptr;
++			c->VSGetShader(&vs, nullptr, nullptr);
++			c->PSGetShader(&ps, nullptr, nullptr);
++			c->GSGetShader(&gs, nullptr, nullptr);
++			W::ID3D11InputLayout* il = nullptr;
++			c->IAGetInputLayout(&il);
++			W::D3D11_PRIMITIVE_TOPOLOGY topo{};
++			c->IAGetPrimitiveTopology(&topo);
++			W::ID3D11RasterizerState* rs = nullptr;
++			c->RSGetState(&rs);
++			W::ID3D11BlendState* bs = nullptr;
++			float bf[4]{};
++			std::uint32_t mask = 0;
++			c->OMGetBlendState(&bs, bf, &mask);
++			W::ID3D11DepthStencilState* dss = nullptr;
++			std::uint32_t sref = 0;
++			c->OMGetDepthStencilState(&dss, &sref);
++			W::ID3D11ShaderResourceView* srv[2]{};
++			c->PSGetShaderResources(0, 2, srv);
++			W::ID3D11SamplerState* smp = nullptr;
++			c->PSGetSamplers(0, 1, &smp);
++			W::ID3D11Buffer* cb = nullptr;
++			c->PSGetConstantBuffers(0, 1, &cb);
++
++			// the frame: what the game has bound now (the frame the UI goes onto)
++			W::ID3D11RenderTargetView* out = rtv[0];
++			W::ID3D11Resource* res = nullptr;
++			W::D3D11_RENDER_TARGET_VIEW_DESC od{};
++			if (out) {
++				out->GetDesc(&od);
++				out->GetResource(&res);
++			}
++			W::D3D11_TEXTURE2D_DESC td{};
++			bool go = res && od.viewDimension == W::D3D11_RTV_DIMENSION_TEXTURE2D;
++			if (go) {
++				static_cast<W::ID3D11Texture2D*>(res)->GetDesc(&td);
++				go = td.sampleDesc.count == 1 && td.width > 16 && td.height > 16 && Size(td.width, td.height, static_cast<std::uint32_t>(td.format));
++			}
++			if (g_logged < 3) {
++				++g_logged;
++				logger::info("FlipBlur: blur {:.2f} radial {:.2f} on {}x{} (format {}, target {}): {}", a_blur, a_radial, td.width, td.height,
++					static_cast<std::uint32_t>(td.format), out ? "bound" : "none", go ? "drawn" : "skipped");
++			}
++			if (go) {
++				c->CopyResource(g.copy, res);
++				const float hw = float((td.width + 1) / 2), hh = float((td.height + 1) / 2);
++				const float sigma = a_blur * g_px * (float(td.height) / 1080.f) * 0.5f;  // half-size pixels
++				float spacing = std::clamp(sigma / 1.8f, 0.5f, 8.f);
++				const int passes = spacing > 3.f ? 2 : 1;
++				if (passes == 2) spacing /= 1.41421356f;
++				W::D3D11_MAPPED_SUBRESOURCE m{};
++				if (c->Map(g.cb, 0, W::D3D11_MAP_WRITE_DISCARD, 0, &m) >= 0) {
++					const float d[8] = { 1.f / hw, 1.f / hh, spacing, std::clamp(a_blur / 0.6f, 0.f, 1.f), a_radial, float(td.width) / float(td.height), 0.f, 0.f };
++					std::memcpy(m.data, d, sizeof(d));
++					c->Unmap(g.cb, 0);
++				}
++				c->IASetInputLayout(nullptr);
++				c->IASetPrimitiveTopology(W::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++				c->VSSetShader(g.vs, nullptr, 0);
++				c->GSSetShader(nullptr, nullptr, 0);
++				c->RSSetState(nullptr);
++				c->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
++				c->OMSetDepthStencilState(nullptr, 0);
++				c->PSSetSamplers(0, 1, &g.smp);
++				c->PSSetConstantBuffers(0, 1, &g.cb);
++				const W::D3D11_VIEWPORT vh{ 0.f, 0.f, hw, hh, 0.f, 1.f }, vf{ 0.f, 0.f, float(td.width), float(td.height), 0.f, 1.f };
++				auto pass = [&](W::ID3D11RenderTargetView* a_rt, W::ID3D11ShaderResourceView* a_s0, W::ID3D11ShaderResourceView* a_s1, W::ID3D11PixelShader* a_ps, const W::D3D11_VIEWPORT& a_vp) {
++					W::ID3D11ShaderResourceView* none[2]{};
++					c->PSSetShaderResources(0, 2, none);
++					c->OMSetRenderTargets(1, &a_rt, nullptr);
++					c->RSSetViewports(1, &a_vp);
++					W::ID3D11ShaderResourceView* in[2]{ a_s0, a_s1 };
++					c->PSSetShaderResources(0, 2, in);
++					c->PSSetShader(a_ps, nullptr, 0);
++					c->Draw(3, 0);
++				};
++				pass(g.halfRTV[0], g.copySRV, nullptr, g.down, vh);
++				for (int i = 0; i < passes; ++i) {
++					pass(g.halfRTV[1], g.halfSRV[0], nullptr, g.bh, vh);
++					pass(g.halfRTV[0], g.halfSRV[1], nullptr, g.bv, vh);
++				}
++				pass(out, g.copySRV, g.halfSRV[0], g.comp, vf);
++				W::ID3D11ShaderResourceView* none[2]{};
++				c->PSSetShaderResources(0, 2, none);
++			}
++			// put the game's state back
++			c->OMSetRenderTargets(8, rtv, dsv);
++			if (nvp) c->RSSetViewports(nvp, vp);
++			c->VSSetShader(vs, nullptr, 0);
++			c->PSSetShader(ps, nullptr, 0);
++			c->GSSetShader(gs, nullptr, 0);
++			c->IASetInputLayout(il);
++			c->IASetPrimitiveTopology(topo);
++			c->RSSetState(rs);
++			c->OMSetBlendState(bs, bf, mask);
++			c->OMSetDepthStencilState(dss, sref);
++			c->PSSetShaderResources(0, 2, srv);
++			c->PSSetSamplers(0, 1, &smp);
++			c->PSSetConstantBuffers(0, 1, &cb);
++			for (auto*& r : rtv) Drop(r);
++			Drop(dsv); Drop(vs); Drop(ps); Drop(gs); Drop(il); Drop(rs); Drop(bs); Drop(dss);
++			Drop(srv[0]); Drop(srv[1]); Drop(smp); Drop(cb); Drop(res);
++		}
++
++		using UiFn = std::uintptr_t (*)(void*);
++		UiFn g_ui = nullptr;
++		std::uintptr_t MyUI(void* a_ui) {
++			float b = 0.f, r = 0.f;
++			Amount(b, r);
++			if (b > 0.01f || r > 0.01f) Draw(b, r);
++			return g_ui(a_ui);
++		}
++	}
++
++	void OnTrigger(RE::TESImageSpaceModifier* a_imod, RE::ImageSpaceModifierInstanceForm* a_inst) {
++		if (!g_on || !a_imod || !a_inst) return;
++		std::lock_guard lk(g_lock);
++		auto it = g_curves.find(a_imod->formID);
++		if (it == g_curves.end()) {
++			Curve c;
++			c.anim = a_imod->data.animatable;
++			c.dur = a_imod->data.duration > 0.01f ? a_imod->data.duration : 1.f;
++			const bool b = Take(a_imod->blurRadius.get(), c.dur, c.b);
++			const bool r = Take(a_imod->radialBlur.strength.get(), c.dur, c.r);
++			c.any = b || r;
++			if (c.any)
++				logger::info("FlipBlur: image space {:08X} '{}': its blur drawn by us now (blur {} radial {}, peak {:.2f} / {:.2f})", a_imod->formID,
++					a_imod->GetFormEditorID(), b, r, *std::max_element(c.b.begin(), c.b.end()), *std::max_element(c.r.begin(), c.r.end()));
++			it = g_curves.emplace(a_imod->formID, c).first;
++		}
++		if (!it->second.any) return;
++		std::erase_if(g_live, [&](const Live& l) { return l.imod == a_imod; });
++		g_live.push_back({ RE::NiPointer<RE::ImageSpaceModifierInstanceForm>(a_inst), a_imod });
++	}
++	void OnStop(RE::TESImageSpaceModifier* a_imod) {
++		if (!g_on) return;
++		std::lock_guard lk(g_lock);
++		std::erase_if(g_live, [&](const Live& l) { return l.imod == a_imod; });
++	}
++	void Init() {
++		g_on = IniOn("Blur") && REL::Module::IsAE();
++		if (!g_on) return;
++		CSimpleIniA ini;
++		ini.SetUnicode();
++		if (ini.LoadFile("Data/SKSE/Plugins/EquipmentDurability/Native.ini") >= 0)
++			g_px = static_cast<float>(ini.GetDoubleValue("Blur", "RadiusPixels", 3.0));
++		const auto site = REL::ID(36555).address() + 0x371, ui = REL::ID(82084).address();
++		const auto* p = reinterpret_cast<const std::uint8_t*>(site);
++		if (p[0] != 0xE8 || site + 5 + *reinterpret_cast<const std::int32_t*>(p + 1) != ui) {
++			logger::warn("FlipBlur: the UI render call is not where expected: off");
++			g_on = false;
++			return;
++		}
++		g_ui = reinterpret_cast<UiFn>(ui);
++		SKSE::GetTrampoline().write_call<5>(site, MyUI);
++		logger::info("FlipBlur: on - script image space blur drawn after the upscaler, before the UI ({} px per blur unit)", g_px);
++	}
++}
+diff --git a/src/FlipNative.h b/src/FlipNative.h
+index 106b478..8543b8a 100644
+--- a/src/FlipNative.h
++++ b/src/FlipNative.h
+@@ -47,3 +47,7 @@ namespace FlipRepair {
+ namespace FlipCold {
+ 	void Init();
+ }
++// FLIP Dec 6 (user: draw the blur after the upscaler, before the UI). Native.ini [Blur] Enabled / RadiusPixels.
++namespace FlipBlur {
++	void Init();
++}
+diff --git a/src/main.cpp b/src/main.cpp
+index 76aa671..d68800b 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -40,6 +40,7 @@ static void SKSEMessageHandler(SKSE::MessagingInterface::Message* message)
+ 		FlipLids::Init();
+ 		FlipRepair::Init();
+ 		FlipCold::Init();
++		FlipBlur::Init();
+ 		PlayerGraphEventHook::Install();
+ 		// Account for other plugins hat might add new temper recipes
+ 		SKSE::GetTaskInterface()->AddTask([] { Utility::GetSingleton()->CacheTemperRecipes(); });

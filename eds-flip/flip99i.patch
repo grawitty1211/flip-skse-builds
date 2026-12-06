@@ -1,0 +1,160 @@
+diff --git a/src/Prefix.cpp b/src/Prefix.cpp
+index 23e16d0..6d655e3 100644
+--- a/src/Prefix.cpp
++++ b/src/Prefix.cpp
+@@ -4,6 +4,7 @@
+ #include <cstring>
+ #include <tuple>
+ #include <chrono>
++#include <cmath>
+ #include <format>
+ #include <random>
+ #include <span>
+@@ -25,6 +26,7 @@ namespace Prefix {
+ 			float armor, mag, hp, st, mreg, hreg, sreg;   // wearables: flat armor / magicka / health / stamina, % regen
+ 			float cost, power;                            // staves: % cheaper / % stronger spells of the staff's school
+ 			float size;                                   // melee: % reach and % model size (Dec 5)
++			float cdmg;                                   // bows / crossbows: % more crit damage (crit = x1.5 + this, Dec 6)
+ 		};
+ 
+ 		constexpr float kNoneWeight = 20.0f;
+@@ -54,6 +56,26 @@ namespace Prefix {
+ 			{ .name = "Dangerous", .weight = 5, .dmg = 5, .spec = 2, .size = 5 },
+ 		};
+ 
++		// Dec 6 (user: size and stagger make no sense on bows; give them Terraria-strong crit chance and crit damage
++		// instead, same names). Crit = x(1.5 + cdmg / 100): Mythic 25% chance for x2.5.
++		constexpr Mod kBow[] = {
++			{ .name = "Damaged", .weight = 6, .dmg = -15 },
++			{ .name = "Shoddy", .weight = 6, .dmg = -10, .cdmg = -20 },
++			{ .name = "Weak", .weight = 6, .dmg = -6, .cdmg = -10 },
++			{ .name = "Dull", .weight = 5, .dmg = -4, .cdmg = -25 },
++			{ .name = "Hurtful", .weight = 8, .dmg = 8 },
++			{ .name = "Keen", .weight = 8, .spec = 8 },
++			{ .name = "Strong", .weight = 8, .cdmg = 30 },
++			{ .name = "Savage", .weight = 7, .dmg = 8, .cdmg = 25 },
++			{ .name = "Zealous", .weight = 6, .spec = 12 },
++			{ .name = "Forceful", .weight = 6, .dmg = 5, .cdmg = 40 },
++			{ .name = "Masterful", .weight = 4, .dmg = 10, .spec = 10, .cdmg = 30 },
++			{ .name = "Deadly", .weight = 3, .dmg = 12, .spec = 14, .cdmg = 40 },
++			{ .name = "Demonic", .weight = 2, .dmg = 15, .spec = 12, .cdmg = 50 },
++			{ .name = "Godly", .weight = 1.5f, .dmg = 15, .spec = 18, .cdmg = 60 },
++			{ .name = "Mythic", .weight = 1, .dmg = 18, .spec = 25, .cdmg = 100 },
++		};
++
+ 		constexpr Mod kWear[] = {
+ 			{ "Worn", 6, 0, 0, 0, -4 },
+ 			{ "Frail", 5, 0, 0, 0, 0, 0, -10 },
+@@ -103,6 +125,11 @@ namespace Prefix {
+ 		bool g_nearBench = false;
+ 		float g_armorScale = 0.12f;
+ 		float g_armorCap = 80.0f;
++		// Dec 6 (user): your own reforges (and what you forge) lean on your Smithing: at 15 about 57% bad rolls, at 50 the
++		// plain odds, at 100 about 9% Godly / Mythic and 13% bad. Weight x exp(Bias x t x q): t = (Smithing - 50) / 50
++		// (-1 .. 1.2), q = how good the prefix is (-2 .. 3, from its numbers). Gear found or worn by others: plain odds.
++		float g_bias = 0.6f;
++		float g_rollSkill = -1.0f;  // >= 0 while the player's crafting rolls are being made
+ 
+ 		enum class Kind { kNone, kBlade, kBlunt, kRanged, kWear, kStaff };
+ 
+@@ -139,9 +166,19 @@ namespace Prefix {
+ 		std::span<const Mod> TableOf(Kind k) {
+ 			if (k == Kind::kWear) return kWear;
+ 			if (k == Kind::kStaff) return kStaff;
++			if (k == Kind::kRanged) return kBow;
+ 			return kWeapon;
+ 		}
+ 
++		// how good a prefix is, roughly -2 (Terrible) .. 3 (Mythic / Exalted / Mythical)
++		float Quality(Kind k, const Mod& m) {
++			float q;
++			if (k == Kind::kWear) q = (m.armor * 1.5f + 0.3f * (m.mag + m.hp + m.st) + 0.1f * (m.mreg + m.hreg + m.sreg)) / 8.0f;
++			else if (k == Kind::kStaff) q = (0.3f * (m.mag + m.mreg) + m.cost + m.power) / 8.0f;
++			else q = (m.dmg + 2.0f * m.spec + 0.5f * m.stag + 0.4f * m.size + 0.15f * m.cdmg) / 12.0f;
++			return std::clamp(q, -2.0f, 3.0f);
++		}
++
+ 		RE::ExtraTextDisplayData* Text(RE::ExtraDataList* l) { return l ? l->GetByType<RE::ExtraTextDisplayData>() : nullptr; }
+ 
+ 		bool IsCustom(const RE::ExtraTextDisplayData* x) {
+@@ -211,19 +248,25 @@ namespace Prefix {
+ 				l->Add(new RE::ExtraTextDisplayData(name.c_str()));
+ 		}
+ 
+-		const Mod* Pick(Kind k, bool a_allowNone, const Mod* a_avoid) {
++		const Mod* Pick(Kind k, bool a_allowNone, const Mod* a_avoid, float a_skill = -1.0f) {
+ 			auto table = TableOf(k);
+ 			float total = a_allowNone ? kNoneWeight : 0.0f;
+ 			auto skip = [&](const Mod& m) { return &m == a_avoid || (k == Kind::kRanged && m.size != 0.0f); };  // bows: no size
++			const float t = a_skill >= 0.0f ? std::clamp((a_skill - 50.0f) / 50.0f, -1.0f, 1.2f) : 0.0f;
++			auto weight = [&](const Mod& m) { return t != 0.0f ? m.weight * std::exp(g_bias * t * Quality(k, m)) : m.weight; };
+ 			for (auto& m : table)
+-				if (!skip(m)) total += m.weight;
++				if (!skip(m)) total += weight(m);
+ 			float r = std::uniform_real_distribution<float>(0.0f, total)(Rng());
+ 			for (auto& m : table) {
+ 				if (skip(m)) continue;
+-				if ((r -= m.weight) < 0.0f) return &m;
++				if ((r -= weight(m)) < 0.0f) return &m;
+ 			}
+ 			return a_allowNone ? nullptr : &table[0];
+ 		}
++		float Smithing() {
++			auto* pc = RE::PlayerCharacter::GetSingleton();
++			return pc ? pc->AsActorValueOwner()->GetActorValue(RE::ActorValue::kSmithing) : 50.0f;
++		}
+ 
+ 		// --- stacks ------------------------------------------------------------------
+ 		RE::ExtraDataList* ConstructList(void* a_this) {
+@@ -372,7 +415,7 @@ namespace Prefix {
+ 						if (k == Kind::kBlunt)
+ 							pen = m->spec * 4.0f / 100.0f;
+ 						else if (m->spec > 0.0f && !a_hit->flags.any(RE::HitData::Flag::kPredictDamage) && Chance(m->spec / 100.0f)) {
+-							mult *= 1.5f;
++							mult *= (std::max)(1.0f, 1.5f + m->cdmg / 100.0f);
+ 							a_hit->flags.set(RE::HitData::Flag::kCritical);
+ 						}
+ 					}
+@@ -583,6 +626,7 @@ namespace Prefix {
+ 				add(k == Kind::kBlunt ? m->spec * 4.0f : m->spec, k == Kind::kBlunt ? "armor pierce" : "crit chance", true);
+ 				add(m->stag, "stagger", true);
+ 				add(m->size, "size and reach", true);
++				add(m->cdmg, "crit damage", true);
+ 			}
+ 			return s;
+ 		}
+@@ -681,7 +725,7 @@ namespace Prefix {
+ 				return;
+ 			}
+ 			pc->RemoveItem(gem, 1, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
+-			const Mod* m = Pick(k, false, ModOf(k, list));
++			const Mod* m = Pick(k, false, ModOf(k, list), Smithing());
+ 			SetMod(obj, list, k, m);
+ 			Note(std::format("{}: {}", m->name, Describe(k, m)));
+ 			// Dec 5 (user: crafting should sound like it): the forge's improve sounds
+@@ -873,6 +917,7 @@ namespace Prefix {
+ 		if (ini.LoadFile("Data/SKSE/Plugins/EquipmentDurability/Prefixes.ini") >= 0) {
+ 			g_enabled = ini.GetBoolValue("Prefixes", "Enabled", true);
+ 			g_key = static_cast<std::uint32_t>(ini.GetLongValue("Prefixes", "ReforgeKey", 34));
++			g_bias = static_cast<float>(ini.GetDoubleValue("Prefixes", "SmithingBias", 0.6));
+ 		}
+ 		if (auto* gmst = RE::GameSettingCollection::GetSingleton()) {
+ 			if (auto* s = gmst->GetSetting("fArmorScalingFactor")) g_armorScale = s->GetFloat();
+@@ -941,11 +986,16 @@ namespace Prefix {
+ 		if (!g_enabled || !a_obj || !a_list) return;
+ 		const Kind k = KindOf(a_obj);
+ 		if (k == Kind::kNone || Rolled(a_list) || a_list->HasQuestObjectAlias()) return;
+-		SetMod(a_obj, a_list, k, Pick(k, true, nullptr));
++		SetMod(a_obj, a_list, k, Pick(k, true, nullptr, g_rollSkill));
+ 	}
+ 
+ 	void RollInventory(RE::TESObjectREFR* a_ref, RE::TESBoundObject* a_only) {
+ 		if (!g_enabled || !a_ref) return;
++		// Dec 6: what you make at a forge (Crafting Menu open, landing in your pack) rolls by your Smithing too
++		struct SkillScope {
++			explicit SkillScope(float v) { g_rollSkill = v; }
++			~SkillScope() { g_rollSkill = -1.0f; }
++		} scope(a_ref->IsPlayerRef() && RE::UI::GetSingleton()->IsMenuOpen(RE::CraftingMenu::MENU_NAME) ? Smithing() : -1.0f);
+ 		auto* changes = a_ref->GetInventoryChanges();
+ 		if (!changes || !changes->entryList) return;
+ 		bool changed = false;

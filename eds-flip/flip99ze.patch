@@ -1,0 +1,22 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index b88b95d..72146c7 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -2703,15 +2703,8 @@ namespace FlipFPDir {
+ 			static void thunk(RE::BSAnimationGraphChannel* a_this, bool a_arg) {
+ 				func(a_this, a_arg);
+ 				auto* pc = PC();
+-				static std::atomic<int> s_diag{ 0 };
+-				if (const int n = s_diag.fetch_add(1); n < 6 || n == 2000) {
+-					float f;
+-					std::memcpy(&f, &a_this->value, 4);
+-					const auto* q = reinterpret_cast<const std::uintptr_t*>(reinterpret_cast<const std::uint8_t*>(a_this) + 0x20);
+-					logger::info("FPDirection: poll #{} channel {:X} value {:.3f} +20 {:X} +28 {:X} player {:X}", n, reinterpret_cast<std::uintptr_t>(a_this), f, q[0], q[1],
+-						reinterpret_cast<std::uintptr_t>(pc));
+-				}
+-				if (!pc || *reinterpret_cast<void**>(reinterpret_cast<std::uint8_t*>(a_this) + 0x20) != static_cast<void*>(pc)) return;
++				// Dec 7: the channel's actor is at +0x28 (+0x20 holds something else - the poll log showed the player there)
++				if (!pc || *reinterpret_cast<void**>(reinterpret_cast<std::uint8_t*>(a_this) + 0x28) != static_cast<void*>(pc)) return;
+ 				auto* cam = RE::PlayerCamera::GetSingleton();
+ 				static std::mutex m;  // the first and third person graphs may be updated on different threads
+ 				std::lock_guard lk(m);

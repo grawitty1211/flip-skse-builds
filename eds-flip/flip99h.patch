@@ -1,0 +1,124 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index dc47c92..33839b5 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -892,7 +892,7 @@ namespace FlipFav {
+ 					const auto& ue = b->QUserEvent();
+ 					auto* ui = RE::UI::GetSingleton();
+ 					static int s_seen = 0;
+-					if (s_seen < 40 && (ui->IsMenuOpen("InventoryMenu") || ui->IsMenuOpen("ContainerMenu") || ui->IsMenuOpen("BarterMenu"))) {
++					if (s_seen < 40 && b->GetDevice() != RE::INPUT_DEVICE::kMouse && (ui->IsMenuOpen("InventoryMenu") || ui->IsMenuOpen("ContainerMenu") || ui->IsMenuOpen("BarterMenu"))) {
+ 						++s_seen;  // Dec 6: which name does the favorite key carry in item menus?
+ 						logger::info("FlipFav: key {} in an item menu -> '{}'", b->GetIDCode(), ue.c_str() ? ue.c_str() : "");
+ 					}
+@@ -1275,14 +1275,30 @@ namespace FlipRepair {
+ 				if (!g_here || !menu || !menu->uiMovie) return;
+ 				RE::GFxValue fn;
+ 				const bool ready = menu->uiMovie->GetVariable(&fn, "_root.FLIP_Refresh") && !fn.IsUndefined();
+-				if (!ready && a_tries < 90) { PushWhenReady(a_tries + 1); return; }
+-				Push();
+-				if (g_logged < 40) logger::info("FlipRepair: list sent after {} frame(s), menu script {}", a_tries, ready ? "ready" : "NOT ready");
+-				if (a_tries >= 0)
+-					std::thread([] {
+-						std::this_thread::sleep_for(std::chrono::milliseconds(600));
+-						SKSE::GetTaskInterface()->AddTask([] { if (g_here && Menu()) Push(); });
++				// Dec 6 (log: 90 tries ran in the same millisecond - a task added from a task runs in the same frame):
++				// wait 50 ms between tries, up to 4 s
++				if (!ready && a_tries < 80) {
++					std::thread([a_tries] {
++						std::this_thread::sleep_for(std::chrono::milliseconds(50));
++						PushWhenReady(a_tries + 1);
+ 					}).detach();
++					return;
++				}
++				Push();
++				if (g_logged < 40) logger::info("FlipRepair: list sent after {} ms, menu script {}", a_tries * 50, ready ? "ready" : "NOT ready");
++				std::thread([] {
++					std::this_thread::sleep_for(std::chrono::milliseconds(600));
++					SKSE::GetTaskInterface()->AddTask([] {
++						auto m = Menu();
++						if (!g_here || !m || !m->uiMovie) return;
++						Push();
++						RE::GFxValue d, f;
++						m->uiMovie->GetVariable(&d, "_root.FLIP_Dbg");
++						const bool has = m->uiMovie->GetVariable(&f, "_root.FLIP_Refresh") && !f.IsUndefined();
++						if (g_logged < 40) logger::info("FlipRepair: sent again, script {}, swf says '{}'", has ? "ready" : "NOT ready",
++							d.IsString() ? d.GetString() : "(nothing)");
++					});
++				}).detach();
+ 			});
+ 		}
+ 
+diff --git a/src/FlipTorch.cpp b/src/FlipTorch.cpp
+index d5fa90d..2599cc0 100644
+--- a/src/FlipTorch.cpp
++++ b/src/FlipTorch.cpp
+@@ -2,6 +2,9 @@
+ #include "SimpleIni.h"
+ #include <algorithm>
+ #include <chrono>
++#include <format>
++#include <string>
++#include <thread>
+ 
+ // A torch burns Seconds (240) in all, counted only while it is in your left hand and the game runs (menus pause it).
+ // What is left is kept when you put it away, drop it or save (cosave 'TRCH'). WarnAt (30) s left: "Your torch is
+@@ -42,6 +45,38 @@ namespace FlipTorch {
+ 		}
+ 	}
+ 
++	// Dec 6 (user: no torch bar by the enchantment bar): 1.5 s after the bar is first shown, say what the HUD has
++	void Probe() {
++		static int s_n = 0;
++		if (s_n++ >= 6) return;
++		std::thread([] {
++			std::this_thread::sleep_for(std::chrono::milliseconds(1500));
++			SKSE::GetTaskInterface()->AddUITask([] {
++				auto* ui = RE::UI::GetSingleton();
++				auto hud = ui ? ui->GetMenu(RE::HUDMenu::MENU_NAME) : nullptr;
++				if (!hud || !hud->uiMovie) return;
++				std::string out;
++				for (const char* p : { "LeftChargeMeterAnim._visible", "LeftChargeMeterAnim._alpha", "LeftChargeMeterAnim._currentframe",
++						 "LeftChargeMeterAnim._x", "LeftChargeMeterAnim._y", "leftChargeVisible", "ChargeMeters._visible", "ChargeMeters._alpha",
++						 "ChargeMeterHolder._visible", "BottomLeftLockInstance._visible", "RightChargeMeterAnim._visible",
++						 "RightChargeMeterAnim._currentframe", "LeftChargeMeter.Percent", "LeftChargeMeter.CurrentPercent" }) {
++					RE::GFxValue v;
++					std::string path = std::string("_root.HUDMovieBaseInstance.") + p;
++					std::string val = "?";
++					if (hud->uiMovie->GetVariable(&v, path.c_str())) {
++						if (v.IsBool()) val = v.GetBool() ? "true" : "false";
++						else if (v.IsNumber()) val = std::format("{:.1f}", v.GetNumber());
++						else if (v.IsString()) val = v.GetString();
++						else if (v.IsUndefined()) val = "undef";
++						else val = "obj";
++					}
++					out += std::format(" {}={}", p, val);
++				}
++				logger::info("FlipTorch: HUD{}", out);
++			});
++		}).detach();
++	}
++
+ 	void Init() {
+ 		CSimpleIniA ini;
+ 		ini.SetUnicode();
+@@ -65,6 +100,11 @@ namespace FlipTorch {
+ 		auto* pc = RE::PlayerCharacter::GetSingleton();
+ 		auto* held = pc ? pc->GetEquippedObject(true) : nullptr;
+ 		auto* torch = held && held->Is(RE::FormType::Light) ? held->As<RE::TESBoundObject>() : nullptr;
++		// Dec 6 (user: holding the compass said "your torch is burning low"): the Plain Compass is a held light too
++		if (torch) {
++			auto* file = torch->GetFile(0);
++			if (file && file->GetFilename() == "PlainCompass.esp") torch = nullptr;
++		}
+ 		if (!torch) {
+ 			if (g_shown) {
+ 				g_shown = false;
+@@ -88,6 +128,7 @@ namespace FlipTorch {
+ 			RE::DebugNotification("Your torch is burning low");
+ 		}
+ 		if (g_bar && (!g_shown || now - g_barAt > 0.25)) {
++			if (!g_shown) Probe();
+ 			g_shown = true;
+ 			g_barAt = now;
+ 			Bar(true, 100.0 * std::clamp(g_left / g_total, 0.0f, 1.0f));

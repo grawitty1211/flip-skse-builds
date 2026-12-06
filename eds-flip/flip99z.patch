@@ -1,0 +1,42 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index 286f135..1cb61e9 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -1553,18 +1553,34 @@ namespace FlipCold {
+ 			NoPassiveHeal(pc);
+ 			auto* tes = RE::TES::GetSingleton();
+ 			auto* st = pc->AsActorState();
+-			if (!tes || !g_warmList || pc->IsInCombat() || pc->IsRunning() || st->IsSprinting() || st->IsSwimming()) return;
++			// Dec 6 (user: standing warm by a Lux Orbis brazier, no healing): Actor::IsRunning() is the run / walk MODE, true
++			// while standing still with always-run on, so the heal never ran. Now only running on your feet stops it.
++			const auto& s1 = st->actorState1;
++			const bool moving = s1.movingForward || s1.movingBack || s1.movingLeft || s1.movingRight;
++			if (!tes || !g_warmList || pc->IsInCombat() || (moving && !s1.walking) || st->IsSprinting() || st->IsSwimming()) return;
+ 			bool fire = false;
++			RE::FormID seen = 0;
+ 			tes->ForEachReferenceInRange(pc, 400.0f, [&](RE::TESObjectREFR* r) {
+ 				auto* base = r && !r->IsDisabled() && r->Is3DLoaded() ? r->GetBaseObject() : nullptr;
+ 				if (!base || !g_warmList->HasForm(base)) return RE::BSContainer::ForEachResult::kContinue;
+ 				if (auto* l = base->As<RE::TESObjectLIGH>(); l && l->CanBeCarried()) return RE::BSContainer::ForEachResult::kContinue;
+ 				fire = true;
++				seen = base->GetFormID();
+ 				return RE::BSContainer::ForEachResult::kStop;
+ 			});
++			static RE::FormID s_last = 0xFFFFFFFF;
++			static int s_logs = 0;
++			if (seen != s_last && s_logs < 40) {
++				s_logs++;
++				if (seen) logger::info("FlipCold: by a fire ({:08X}): healing 1% a second", seen);
++				else logger::info("FlipCold: no fire within reach");
++			}
++			s_last = seen;
+ 			if (!fire) return;
+-			const float maxhp = av->GetPermanentActorValue(RE::ActorValue::kHealth), cur = av->GetActorValue(RE::ActorValue::kHealth);
+-			if (cur < maxhp) av->RestoreActorValue(RE::ACTOR_VALUE_MODIFIER::kDamage, RE::ActorValue::kHealth, (std::min)(maxhp - cur, 0.01f * maxhp));
++			// what you are missing is the damage itself (not "below base max": buffs such as a Hearty prefix raise the max as a
++			// temporary modifier, and the old check never healed while the wound was smaller than the buff)
++			const float dmg = -pc->GetActorValueModifier(RE::ACTOR_VALUE_MODIFIER::kDamage, RE::ActorValue::kHealth);
++			if (dmg > 0.0f) av->RestoreActorValue(RE::ACTOR_VALUE_MODIFIER::kDamage, RE::ActorValue::kHealth, (std::min)(dmg, 0.01f * MaxAV(pc, RE::ActorValue::kHealth)));
+ 		}
+ 		double g_wAt = -10.0;
+ 		float g_wCache = 0.0f;

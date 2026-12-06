@@ -1,0 +1,129 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index f0ce30c..f7c9d31 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -2424,6 +2424,7 @@ namespace FlipWeaponLock {
+ 		double g_changed = -10.0, g_since = -1.0;
+ 		std::uint32_t g_ws = 0;
+ 		int g_logs = 0, g_spans = 0;
++		int g_pending = -1, g_defLogs = 0;  // -1 none, 0 sheathe, 1 draw: asked by a script while a draw / sheathe played
+ 
+ 		void Note(const char* a_what) {
+ 			if (g_logs < 10) {
+@@ -2441,6 +2442,28 @@ namespace FlipWeaponLock {
+ 			}
+ 			static inline REL::Relocation<decltype(thunk)> func;
+ 		};
++		// Dec 7 (user: eating, doors and other actions that put the weapon away mid-draw replayed the draw): a script / the
++		// game asking to sheathe while the draw still plays (or to draw while the sheathe plays) is held and done once,
++		// right after the animation ends. Asking for what is already happening does nothing.
++		struct DrawHook {
++			static void thunk(RE::Actor* a_this, bool a_draw) {
++				if (g_on && g_busy && a_this && a_this == PC()) {
++					const auto ws = static_cast<std::uint32_t>(a_this->AsActorState()->GetWeaponState());
++					const bool goingOut = ws == 1 || ws == 2 || ws == 3;
++					if (a_draw != goingOut) {
++						g_pending = a_draw ? 1 : 0;
++						if (g_defLogs < 10) {
++							g_defLogs++;
++							logger::info("WeaponLock: {} asked mid-animation (state {}): done once it ends", a_draw ? "draw" : "sheathe", ws);
++						}
++					}
++					return;
++				}
++				if (a_this && a_this == PC()) g_pending = -1;
++				func(a_this, a_draw);
++			}
++			static inline REL::Relocation<decltype(thunk)> func;
++		};
+ 		struct HotkeyHook {
+ 			static bool thunk(RE::MenuEventHandler* a_this, RE::InputEvent* a_ev) {
+ 				if (g_busy && a_ev)
+@@ -2481,6 +2504,11 @@ namespace FlipWeaponLock {
+ 			}
+ 			g_since = -1.0;
+ 			g_busy = false;
++			if (g_pending >= 0) {
++				const int p = g_pending;
++				g_pending = -1;
++				if ((p == 0 && ws == 3) || (p == 1 && ws == 0)) DrawHook::func(pc, p == 1);
++			}
+ 			return;
+ 		}
+ 		if (g_since < 0.0) g_since = now;
+@@ -2498,6 +2526,7 @@ namespace FlipWeaponLock {
+ 		}
+ 		ReadyHook::func = REL::Relocation<std::uintptr_t>{ RE::VTABLE_ReadyWeaponHandler[0] }.write_vfunc(0x1, ReadyHook::thunk);
+ 		HotkeyHook::func = REL::Relocation<std::uintptr_t>{ RE::VTABLE_FavoritesHandler[0] }.write_vfunc(0x1, HotkeyHook::thunk);
++		DrawHook::func = REL::Relocation<std::uintptr_t>{ RE::VTABLE_PlayerCharacter[0] }.write_vfunc(0xA6, DrawHook::thunk);
+ 		logger::info("WeaponLock: on - Ready Weapon and hotkeys wait for draw / sheathe (tail {:.2f} s, max {:.1f} s)", g_tail, g_max);
+ 	}
+ }
+@@ -2674,6 +2703,14 @@ namespace FlipFPDir {
+ 			static void thunk(RE::BSAnimationGraphChannel* a_this, bool a_arg) {
+ 				func(a_this, a_arg);
+ 				auto* pc = PC();
++				static std::atomic<int> s_diag{ 0 };
++				if (const int n = s_diag.fetch_add(1); n < 6 || n == 2000) {
++					float f;
++					std::memcpy(&f, &a_this->value, 4);
++					const auto* q = reinterpret_cast<const std::uintptr_t*>(reinterpret_cast<const std::uint8_t*>(a_this) + 0x20);
++					logger::info("FPDirection: poll #{} channel {:X} value {:.3f} +20 {:X} +28 {:X} player {:X}", n, reinterpret_cast<std::uintptr_t>(a_this), f, q[0], q[1],
++						reinterpret_cast<std::uintptr_t>(pc));
++				}
+ 				if (!pc || *reinterpret_cast<void**>(reinterpret_cast<std::uint8_t*>(a_this) + 0x20) != static_cast<void*>(pc)) return;
+ 				auto* cam = RE::PlayerCamera::GetSingleton();
+ 				static std::mutex m;  // the first and third person graphs may be updated on different threads
+@@ -2717,3 +2754,20 @@ namespace FlipFPDir {
+ 		logger::info("FPDirection: on - first person movement direction eases over {:.2f} s", g_tau);
+ 	}
+ }
++
++// =====================================================================================================================
++// Dec 7 (user: a book opened the moment F was pressed, before putting the weapon away and the reach animation): Immersive
++// Interactions' "well timed" option (global AR_welltimed) makes the take / read wait for the animation; set on every load.
++// Native.ini [IIWellTimed].
++// =====================================================================================================================
++namespace FlipII {
++	void OnGameLoaded() {
++		if (!IniOn("IIWellTimed")) return;
++		SKSE::GetTaskInterface()->AddTask([] {
++			auto* g = Lookup<RE::TESGlobal>(0xDF44B, "ImmersiveInteractions.esp");
++			if (!g) return;
++			if (g->value != 1.0f) logger::info("FlipII: Immersive Interactions well timed was {} -> 1", g->value);
++			g->value = 1.0f;
++		});
++	}
++}
+diff --git a/src/FlipNative.h b/src/FlipNative.h
+index 77e71a3..b86c4ff 100644
+--- a/src/FlipNative.h
++++ b/src/FlipNative.h
+@@ -75,3 +75,7 @@ namespace FlipSnapWatch {
+ namespace FlipFPDir {
+ 	void Init();
+ }
++// FLIP Dec 7: Immersive Interactions' well timed takes (books open after the reach). Native.ini [IIWellTimed].
++namespace FlipII {
++	void OnGameLoaded();
++}
+diff --git a/src/main.cpp b/src/main.cpp
+index e3e2a80..bcbdbd9 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -57,6 +57,7 @@ static void SKSEMessageHandler(SKSE::MessagingInterface::Message* message)
+ 		FlipPace::OnGameLoaded();
+ 		FlipOutfit::OnGameLoaded();
+ 		FlipFav::OnGameLoaded();
++		FlipII::OnGameLoaded();
+ 		break;
+ 	case SKSE::MessagingInterface::kSaveGame:
+ 		FlipSave::OnSaved();
+@@ -69,6 +70,7 @@ static void SKSEMessageHandler(SKSE::MessagingInterface::Message* message)
+ 		FlipPace::OnGameLoaded();
+ 		FlipOutfit::OnGameLoaded();
+ 		FlipFav::OnGameLoaded();
++		FlipII::OnGameLoaded();
+ 		break;
+ 	}
+ }

@@ -1,0 +1,53 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index 72146c7..80189b9 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -2679,6 +2679,7 @@ namespace FlipFPDir {
+ 	namespace {
+ 		bool g_on = false;
+ 		float g_tau = 0.15f;
++		bool g_lock = false;  // Dec 7: [FPDirection] LockForward - first person arms always play the forward run / walk
+ 		struct St {
+ 			const void* ch = nullptr;
+ 			float v = 0.0f;
+@@ -2718,17 +2719,26 @@ namespace FlipFPDir {
+ 				const bool moving = s1.movingForward || s1.movingBack || s1.movingLeft || s1.movingRight;
+ 				const bool was = s.moving;
+ 				s.moving = moving;
+-				if (!std::isfinite(raw) || !cam || !cam->IsInFirstPerson() || !moving || !was || !(dt > 0.0f && dt < 0.5f)) {
++				if (!std::isfinite(raw) || !cam || !cam->IsInFirstPerson()) {
+ 					s.v = raw;
+ 					return;
+ 				}
+-				float d = raw - s.v;
++				// LockForward (Dec 7, user: the arms still snap between the direction poses even when the direction eases and
++				// with no body shown): in first person, outside attacks, the arms keep the forward run / walk whatever way
++				// you move (only the arms show in first person; first person directional power attacks are off here).
++				const float target = g_lock && pc->AsActorState()->GetAttackState() == RE::ATTACK_STATE_ENUM::kNone ? 0.0f : raw;
++				if (!moving || !was || !(dt > 0.0f && dt < 0.5f)) {
++					s.v = target;
++					std::memcpy(&a_this->value, &s.v, 4);
++					return;
++				}
++				float d = target - s.v;
+ 				d -= std::round(d);  // the short way round
+ 				s.v += d * (1.0f - std::exp(-dt / g_tau));
+ 				s.v -= std::floor(s.v);
+ 				if (g_logs < 6 && std::fabs(d) > 0.1f) {
+ 					g_logs++;
+-					logger::info("FPDirection: direction jumped {:.2f} -> {:.2f}, easing (now {:.2f})", raw - d, raw, s.v);
++					logger::info("FPDirection: direction {:.2f} (game {:.2f}) -> {:.2f}", s.v, raw, target);
+ 				}
+ 				std::memcpy(&a_this->value, &s.v, 4);
+ 			}
+@@ -2743,8 +2753,9 @@ namespace FlipFPDir {
+ 		ini.SetUnicode();
+ 		if (ini.LoadFile("Data/SKSE/Plugins/EquipmentDurability/Native.ini") >= 0)
+ 			g_tau = (std::max)(0.01f, static_cast<float>(ini.GetDoubleValue("FPDirection", "Seconds", 0.15)));
++		if (ini.LoadFile("Data/SKSE/Plugins/EquipmentDurability/Native.ini") >= 0) g_lock = ini.GetBoolValue("FPDirection", "LockForward", false);
+ 		PollHook::func = REL::Relocation<std::uintptr_t>{ RE::VTABLE_BSTAnimationGraphDataChannel_Actor_float_ActorDirectionChannel_[0] }.write_vfunc(0x1, PollHook::thunk);
+-		logger::info("FPDirection: on - first person movement direction eases over {:.2f} s", g_tau);
++		logger::info("FPDirection: on - first person movement direction eases over {:.2f} s{}", g_tau, g_lock ? ", arms locked to forward" : "");
+ 	}
+ }
+ 

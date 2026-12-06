@@ -1,0 +1,34 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index 33839b5..a8c738a 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -1272,9 +1272,14 @@ namespace FlipRepair {
+ 		void PushWhenReady(int a_tries) {
+ 			SKSE::GetTaskInterface()->AddTask([a_tries] {
+ 				auto menu = Menu();
+-				if (!g_here || !menu || !menu->uiMovie) return;
++				if (!g_here || !menu || !menu->uiMovie) {
++					static int s_n = 0;  // Dec 6: the last test logged nothing after "listed" - say why it stopped
++					if (s_n++ < 10) logger::info("FlipRepair: stopped sending (try {}): here {} menu {} movie {}", a_tries, g_here, menu.get() != nullptr, menu.get() && menu->uiMovie.get());
++					return;
++				}
+ 				RE::GFxValue fn;
+ 				const bool ready = menu->uiMovie->GetVariable(&fn, "_root.FLIP_Refresh") && !fn.IsUndefined();
++				if (a_tries == 0 && g_logged < 40) logger::info("FlipRepair: first try, menu script {}", ready ? "ready" : "not ready yet");
+ 				// Dec 6 (log: 90 tries ran in the same millisecond - a task added from a task runs in the same frame):
+ 				// wait 50 ms between tries, up to 4 s
+ 				if (!ready && a_tries < 80) {
+@@ -1368,6 +1373,13 @@ namespace FlipRepair {
+ 				return Ctl::kContinue;
+ 			}
+ 			Ctl ProcessEvent(const SKSE::ModCallbackEvent* e, RE::BSTEventSource<SKSE::ModCallbackEvent>*) override {
++				// Dec 6: the menu script says it is up (sent once per menu from its list code): send the list now
++				if (e && e->eventName == "FLIP_CM_Ready") {
++					static int s_n = 0;
++					if (s_n++ < 20) logger::info("FlipRepair: menu script is up ('{}'), maintenance here: {}", e->strArg.c_str(), g_here);
++					SKSE::GetTaskInterface()->AddTask([] { if (g_here && Menu()) Push(); });
++					return Ctl::kContinue;
++				}
+ 				if (!e || e->eventName != "FLIP_Repair") return Ctl::kContinue;
+ 				const auto i = static_cast<std::size_t>(std::strtoul(e->strArg.c_str(), nullptr, 10));
+ 				SKSE::GetTaskInterface()->AddTask([i] { Repair(i); });

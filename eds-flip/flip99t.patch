@@ -1,0 +1,314 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index a783da1..9ca823e 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -1474,3 +1474,208 @@ namespace FlipRepair {
+ 		logger::info("FlipRepair: maintenance at campfires (all gear), workbenches (armour) and sharpening wheels (weapons) on");
+ 	}
+ }
++
++// ===================================================================================================== FlipCold
++// FLIP Dec 6 (user: Skyrim should be hard to survive in - only real fire warms you; heavy armour that covers more skin is
++// warmer, hide / leather average, light armour poor, Daedric the only set that keeps all cold out, Dragonbone close;
++// cloaks less, scarves a bit more; frost resistance only a quarter as good; a torch or a fire spell in hand 1/3 of a
++// campfire, a healing spell 1/6, fire-enchanted weapons count; ale and soups warm you).
++// Survival Mode Improved asks FLIP_Steadfast.dll for your warmth and FLIP_Steadfast asks this plugin (exports below).
++// Native.ini [Cold] Enabled.
++//  - Warmth from what you wear (Survival's cap 200 = cold can't rise at all, with SMI's fMaxWarmthRatingBonus 1.0):
++//    coverage body 52% / head 18% / hands 15% / feet 15% x material: Daedric 1.0, Dragonplate .85, Ebony / Nordic /
++//    Stalhrim heavy .75, Orcish .7, Dwarven .65, other heavy .62, iron .55, Dragonscale .6, hide / leather / studded /
++//    fur .5, Stalhrim light .45, other light .35, warm clothes .45, clothes .25 (Survival's "warm" tag at least .5, its
++//    "cold" tag x.6). A cloak / cape adds 8% of its material, a scarf 12% (at least fur's). The game's own warmth value
++//    (cloak / ring enchantments) counts half, frost resistance a quarter (100% = +50). Rain / snow cut it (Steadfast).
++//  - Heat from your hands as a share of a campfire: torch (left hand; FlipTorch burns it out) 1/3, a fire spell held
++//    out 1/3, a drawn fire-enchanted weapon 1/3, a healing spell 1/6; ale (any Alcohol* drink) or a soup / stew: 1/6
++//    for an hour after (a soup without Survival's hot-food effect also takes a medium step of cold off at once).
++//    Total at most 2/3. Heat both slows the cold (that share of the climb is gone) and takes it off: share x Survival's
++//    small restore per game minute (a campfire takes the full restore). HoursToNumb (0.55) is written to Survival's
++//    Survival_ColdTargetGameHoursToNumb: how fast cold reaches the ambient level (was 0.9 = slower).
++namespace FlipCold {
++	namespace {
++		bool g_on = false;
++		float g_numbHours = 0.55f;
++		RE::TESGlobal *g_cold = nullptr, *g_small = nullptr, *g_medium = nullptr, *g_cap = nullptr, *g_numb = nullptr;
++		RE::EffectSetting* g_hotFood = nullptr;
++		float g_bellyUntil = -1.0f, g_lastMin = -1.0f, g_heat = 0.0f;
++		double g_wAt = -10.0;
++		float g_wCache = 0.0f;
++		std::unordered_map<RE::FormID, float> g_mat;
++		int g_logged = 0;
++
++		bool Named(std::string_view a_name, std::initializer_list<const char*> a_words) {
++			std::string n(a_name);
++			std::transform(n.begin(), n.end(), n.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
++			for (auto* w : a_words)
++				if (n.find(w) != std::string::npos) return true;
++			return false;
++		}
++
++		float Material(RE::TESObjectARMO* a) {
++			if (auto it = g_mat.find(a->GetFormID()); it != g_mat.end()) return it->second;
++			auto kw = [a](const char* k) { return a->HasKeywordString(k); };
++			const bool fur = Named(a->GetName(), { "fur", "pelt", "bear", "wolf" });
++			float m;
++			if (kw("ArmorMaterialDaedric")) m = 1.0f;
++			else if (kw("ArmorMaterialDragonplate")) m = 0.85f;
++			else if (kw("ArmorMaterialDragonscale")) m = 0.6f;
++			else if (a->IsHeavyArmor()) {
++				if (kw("ArmorMaterialEbony") || kw("DLC2ArmorMaterialStalhrimHeavy") || kw("DLC2ArmorMaterialNordicHeavy")) m = 0.75f;
++				else if (kw("ArmorMaterialOrcish")) m = 0.7f;
++				else if (kw("ArmorMaterialDwarven")) m = 0.65f;
++				else if (kw("ArmorMaterialIron") || kw("ArmorMaterialIronBanded")) m = 0.55f;
++				else m = 0.62f;
++			} else if (a->IsLightArmor()) {
++				if (kw("ArmorMaterialHide") || kw("ArmorMaterialLeather") || kw("ArmorMaterialStudded") || fur) m = 0.5f;
++				else if (kw("DLC2ArmorMaterialStalhrimLight")) m = 0.45f;
++				else m = 0.35f;
++			} else
++				m = fur ? 0.45f : 0.25f;
++			if (kw("Survival_ArmorWarm")) m = (std::max)(m, 0.5f);
++			if (kw("Survival_ArmorCold")) m *= 0.6f;
++			g_mat[a->GetFormID()] = m;
++			return m;
++		}
++
++		float Worn(RE::Actor* a) {
++			using S = RE::BGSBipedObjectForm::BipedObjectSlot;
++			float best[4] = {}, cloak = 0.0f, scarf = 0.0f;
++			auto inv = a->GetInventory([](RE::TESBoundObject& o) { return o.IsArmor(); });
++			for (auto& [obj, data] : inv) {
++				auto& [count, entry] = data;
++				auto* ar = obj ? obj->As<RE::TESObjectARMO>() : nullptr;
++				if (count <= 0 || !entry || !ar || !entry->IsWorn()) continue;
++				const float m = Material(ar);
++				bool main = false;
++				auto take = [&](int i) { best[i] = (std::max)(best[i], m); main = true; };
++				if (ar->HasPartOf(S::kBody)) take(0);
++				if (ar->HasPartOf(S::kHead) || ar->HasPartOf(S::kHair)) take(1);
++				if (ar->HasPartOf(S::kHands)) take(2);
++				if (ar->HasPartOf(S::kFeet)) take(3);
++				if (main || ar->HasPartOf(S::kShield)) continue;
++				const std::string_view n = ar->GetName();
++				if (Named(n, { "scarf", "gaiter", "muffler", "shawl", "cowl" })) scarf = (std::max)(scarf, (std::max)(m, 0.5f));
++				else if (Named(n, { "cloak", "cape", "pelt", "mantle", "poncho" })) cloak = (std::max)(cloak, m);
++			}
++			return 200.0f * (0.52f * best[0] + 0.18f * best[1] + 0.15f * best[2] + 0.15f * best[3] + 0.08f * cloak + 0.12f * scarf);
++		}
++
++		bool Fire(RE::MagicItem* mi) {
++			if (!mi) return false;
++			for (auto* e : mi->effects)
++				if (e && e->baseEffect && (e->baseEffect->data.resistVariable == RE::ActorValue::kResistFire || e->baseEffect->HasKeywordString("MagicDamageFire")))
++					return true;
++			return false;
++		}
++		bool Heal(RE::MagicItem* mi) {
++			if (!mi) return false;
++			for (auto* e : mi->effects)
++				if (e && e->baseEffect && !e->baseEffect->IsDetrimental() && e->baseEffect->data.primaryAV == RE::ActorValue::kHealth &&
++					e->baseEffect->data.archetype == RE::EffectArchetypes::ArchetypeID::kValueModifier)
++					return true;
++			return false;
++		}
++		float Hand(RE::Actor* a, bool left) {
++			auto* o = a->GetEquippedObject(left);
++			if (!o) return 0.0f;
++			if (o->Is(RE::FormType::Light)) return left ? 1.0f / 3.0f : 0.0f;
++			if (!a->AsActorState()->IsWeaponDrawn()) return 0.0f;
++			if (auto* sp = o->As<RE::SpellItem>()) return Fire(sp) ? 1.0f / 3.0f : (Heal(sp) ? 1.0f / 6.0f : 0.0f);
++			if (auto* w = o->As<RE::TESObjectWEAP>()) {
++				auto* e = a->GetEquippedEntryData(left);
++				RE::MagicItem* en = e ? e->GetEnchantment() : nullptr;
++				if (!en) en = w->formEnchanting;
++				return Fire(en) ? 1.0f / 3.0f : 0.0f;
++			}
++			return 0.0f;
++		}
++
++		struct EatSink : RE::BSTEventSink<RE::TESEquipEvent> {
++			static EatSink* Get() { static EatSink x; return &x; }
++			Ctl ProcessEvent(const RE::TESEquipEvent* e, RE::BSTEventSource<RE::TESEquipEvent>*) override {
++				if (!e || !e->equipped || !e->actor || !e->actor->IsPlayerRef()) return Ctl::kContinue;
++				auto* al = RE::TESForm::LookupByID<RE::AlchemyItem>(e->baseObject);
++				if (!al || !al->IsFood()) return Ctl::kContinue;
++				const bool drink = al->HasKeywordString("AlcoholMead") || al->HasKeywordString("AlcoholWine") || al->HasKeywordString("AlcoholGrain") ||
++				                   al->HasKeywordString("AlcoholSpirit") || al->HasKeywordString("AlcoholRectifiedSpirit");
++				const bool soup = Named(al->GetName(), { "soup", "stew", "broth", "chowder" });
++				if (!drink && !soup) return Ctl::kContinue;
++				bool hot = false;
++				for (auto* x : al->effects)
++					if (x && g_hotFood && x->baseEffect == g_hotFood) hot = true;
++				SKSE::GetTaskInterface()->AddTask([soup, hot] {
++					auto* cal = RE::Calendar::GetSingleton();
++					if (cal) g_bellyUntil = cal->GetHoursPassed() * 60.0f + 60.0f;
++					if (soup && !hot && g_cold && g_medium) g_cold->value = (std::max)(0.0f, g_cold->value - g_medium->value);
++					RE::DebugNotification(soup ? "The warm food heats you up." : "The drink warms your belly.");
++				});
++				return Ctl::kContinue;
++			}
++		};
++	}
++
++	void Init() {
++		g_on = IniOn("Cold");
++		if (!g_on) return;
++		CSimpleIniA ini;
++		ini.SetUnicode();
++		if (ini.LoadFile("Data/SKSE/Plugins/EquipmentDurability/Native.ini") >= 0)
++			g_numbHours = static_cast<float>(ini.GetDoubleValue("Cold", "HoursToNumb", 0.55));
++		RE::ScriptEventSourceHolder::GetSingleton()->AddEventSink<RE::TESEquipEvent>(EatSink::Get());
++		logger::info("FlipCold: on (warmth by coverage and material, heat from torches / fire / healing in hand, ale and soup), hours to numb {}", g_numbHours);
++		constexpr std::string_view sm = "ccQDRSSE001-SurvivalMode.esl";
++		g_cold = Lookup<RE::TESGlobal>(0x81B, sm);
++		g_small = Lookup<RE::TESGlobal>(0x819, sm);
++		g_medium = Lookup<RE::TESGlobal>(0x818, sm);
++		g_cap = Lookup<RE::TESGlobal>(0x8E8, sm);
++		g_numb = Lookup<RE::TESGlobal>(0x813, sm);
++		g_hotFood = Lookup<RE::EffectSetting>(0x2EE5, "Update.esm");
++		logger::info("FlipCold: Survival globals cold {} small {} medium {} cap {} numb {}, hot food {}", g_cold != nullptr, g_small ? g_small->value : -1.0f,
++			g_medium ? g_medium->value : -1.0f, g_cap ? g_cap->value : -1.0f, g_numb ? g_numb->value : -1.0f, g_hotFood != nullptr);
++	}
++}
++
++// Steadfast -> here (plain C calls; Steadfast falls back to the game's warmth when these are missing).
++// Warmth for Survival Mode Improved: your gear (x the weather share Steadfast passes, 0..1) plus the heat from your hands
++// as a share of what is left up to the cap.
++extern "C" DLLEXPORT float FLIP_Cold_Warmth(RE::Actor* a_actor, float a_weather, float a_game)
++{
++	using namespace FlipCold;
++	if (!g_on || !a_actor || !a_actor->IsPlayerRef()) return a_game * a_weather;
++	const double now = Now();
++	if (now - g_wAt > 1.0) {  // SMI's widget asks too; once a second is plenty
++		auto* av = a_actor->AsActorValueOwner();
++		const float rf = std::clamp(av->GetActorValue(RE::ActorValue::kResistFrost), 0.0f, 100.0f);
++		g_wCache = Worn(a_actor) + 0.5f * av->GetActorValue(static_cast<RE::ActorValue>(76)) + 0.5f * rf;
++		g_wAt = now;
++		if (g_logged < 20) { g_logged++; logger::info("FlipCold: warmth {:.0f} (game {:.0f}), frost resist {:.0f}, weather x{:.2f}, heat {:.2f}", g_wCache, a_game, rf, a_weather, g_heat); }
++	}
++	const float cap = g_cap && g_cap->value > 0.0f ? g_cap->value : 200.0f, w = g_wCache * a_weather;
++	return w < cap ? w + g_heat * (cap - w) : w;
++}
++// Once a second from Survival Mode Improved's cold update (outdoors and in): heat from your hands takes cold off.
++// Returns how deep you stand in water (game units, 0 = dry).
++extern "C" DLLEXPORT float FLIP_Cold_Tick()
++{
++	using namespace FlipCold;
++	auto* pc = PC();
++	if (!g_on || !pc) return 0.0f;
++	if (g_numb && g_numbHours > 0.05f) g_numb->value = g_numbHours;
++	auto* cal = RE::Calendar::GetSingleton();
++	const float nowMin = cal ? cal->GetHoursPassed() * 60.0f : -1.0f;
++	float h = Hand(pc, true) + Hand(pc, false) + (nowMin >= 0.0f && nowMin < g_bellyUntil ? 1.0f / 6.0f : 0.0f);
++	h = (std::min)(h, 2.0f / 3.0f);
++	if (g_lastMin >= 0.0f && nowMin >= 0.0f && h > 0.0f && g_cold && g_small) {
++		const float dm = std::clamp(nowMin - g_lastMin, 0.0f, 10.0f);
++		g_cold->value = (std::max)(0.0f, g_cold->value - h * g_small->value * dm);
++	}
++	if (h != g_heat && g_logged < 40) { g_logged++; logger::info("FlipCold: heat from your hands {:.2f} of a campfire", h); }
++	g_lastMin = nowMin;
++	g_heat = h;
++	const float wh = pc->loadedData ? pc->loadedData->relevantWaterHeight : -RE::NI_INFINITY;
++	const float depth = wh - pc->GetPositionZ();
++	return depth > 0.0f && depth < 1000.0f ? depth : 0.0f;
++}
+diff --git a/src/FlipNative.h b/src/FlipNative.h
+index f6eeada..106b478 100644
+--- a/src/FlipNative.h
++++ b/src/FlipNative.h
+@@ -42,3 +42,8 @@ namespace FlipLids {
+ namespace FlipRepair {
+ 	void Init();
+ }
++// FLIP Dec 6 (user: survival should be hard; only fire warms you; armour warmth by coverage and material). Native.ini
++// [Cold] Enabled / HoursToNumb. Exports FLIP_Cold_Warmth / FLIP_Cold_Tick for FLIP_Steadfast.dll.
++namespace FlipCold {
++	void Init();
++}
+diff --git a/src/Prefix.cpp b/src/Prefix.cpp
+index d9be9ff..54a1b0a 100644
+--- a/src/Prefix.cpp
++++ b/src/Prefix.cpp
+@@ -608,13 +608,21 @@ namespace Prefix {
+ 			return std::clamp(b, 0.0f, 1.0f);
+ 		}
+ 
++		void Feel(double amt, double blow, float dmg, RE::Actor* agg, const char* what);
++
+ 		void PlayerHit(RE::HitData* a_hit, RE::Actor* a_target) {
+ 			if (!a_hit || !a_target || !a_target->IsPlayerRef() || a_hit->flags.any(RE::HitData::Flag::kPredictDamage)) return;
+ 			const float dmg = a_hit->totalDamage;
+ 			auto agg = a_hit->aggressor.get();
+ 			const float maxhp = (std::max)(1.0f, a_target->AsActorValueOwner()->GetPermanentActorValue(RE::ActorValue::kHealth));
+-			const double amt = dmg / maxhp;
+-			const double blow = Blow(a_hit, agg.get());
++			Feel(dmg / maxhp, Blow(a_hit, agg.get()), dmg, agg.get(), "Hit");
++		}
++
++		// Dec 6 (user: a firebolt should jolt the view like a hit; concentration spells, cold, hunger, freezing water and
++		// other damage over time should not): Camera Life now takes blows only from here (its own health hook keeps falls).
++		// Weapon / arrow hits come through PlayerHit; this adds fire-and-forget spells and staves cast at you by someone
++		// else (aimed / target delivery, harmful): a medium blow, +0.25 for a strong one (magnitude 50+).
++		void Feel(double amt, double blow, float dmg, RE::Actor* agg, const char* what) {
+ 			SKSE::GetTaskInterface()->AddUITask([amt, blow] {
+ 				static double seq = 0.0;
+ 				auto hud = RE::UI::GetSingleton()->GetMenu(RE::HUDMenu::MENU_NAME);
+@@ -629,11 +637,37 @@ namespace Prefix {
+ 				auto m = REX::W32::GetModuleHandleA("FLIP_CameraLife.dll");
+ 				return m ? reinterpret_cast<HitFn>(REX::W32::GetProcAddress(m, "FLIP_CL_Hit")) : nullptr;
+ 			}();
+-			if (fn) fn(dmg, agg.get());
++			if (fn) fn(dmg, agg);
+ 			static int s_n = 0;
+-			if (s_n++ < 20) logger::info("Hit on you: {:.1f} damage ({:.0f}% of max health), blow {:.2f}, Camera Life {}", dmg, amt * 100.0, blow, fn ? "told" : "not found");
++			if (s_n++ < 30) logger::info("{} on you: {:.1f} damage ({:.0f}% of max health), blow {:.2f}, Camera Life {}", what, dmg, amt * 100.0, blow, fn ? "told" : "not found");
+ 		}
+ 
++		struct SpellHitSink : RE::BSTEventSink<RE::TESHitEvent> {
++			static SpellHitSink* Get() { static SpellHitSink x; return &x; }
++			RE::BSEventNotifyControl ProcessEvent(const RE::TESHitEvent* e, RE::BSTEventSource<RE::TESHitEvent>*) override {
++				constexpr auto go = RE::BSEventNotifyControl::kContinue;
++				if (!e || !e->target || !e->target->IsPlayerRef() || !e->cause || e->cause->IsPlayerRef()) return go;
++				auto* src = RE::TESForm::LookupByID(e->source);
++				RE::MagicItem* mi = src ? src->As<RE::MagicItem>() : nullptr;
++				if (!mi && src)
++					if (auto* w = src->As<RE::TESObjectWEAP>(); w && w->IsStaff()) mi = w->formEnchanting;
++				if (!mi || mi->GetCastingType() != RE::MagicSystem::CastingType::kFireAndForget) return go;
++				const auto dl = mi->GetDelivery();
++				if (dl == RE::MagicSystem::Delivery::kSelf || dl == RE::MagicSystem::Delivery::kTouch) return go;
++				auto* eff = mi->GetCostliestEffectItem();
++				if (!eff || !eff->baseEffect || !eff->baseEffect->IsDetrimental()) return go;
++				static double last = 0.0;
++				const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
++				if (now - last < 0.15) return go;  // one spell, several effects
++				last = now;
++				auto* you = RE::PlayerCharacter::GetSingleton();
++				const float dmg = (std::max)(1.0f, eff->GetMagnitude());
++				const float maxhp = (std::max)(1.0f, you->AsActorValueOwner()->GetPermanentActorValue(RE::ActorValue::kHealth));
++				Feel(dmg / maxhp, dmg >= 50.0f ? 0.6 : 0.35, dmg, e->cause->As<RE::Actor>(), "Spell");
++				return go;
++			}
++		};
++
+ 		// HitData::Populate call sites (AE 1.6.1170, checked in the exe: all five call the same function)
+ 		template <std::size_t I>
+ 		struct PopulateHook {
+@@ -1122,6 +1156,7 @@ namespace Prefix {
+ 
+ 		// equip sink always runs so turning prefixes off removes old bonuses
+ 		RE::ScriptEventSourceHolder::GetSingleton()->AddEventSink<RE::TESEquipEvent>(Sinks::Get());
++		RE::ScriptEventSourceHolder::GetSingleton()->AddEventSink<RE::TESHitEvent>(SpellHitSink::Get());
+ 		if (!g_enabled) return;
+ 
+ 		RE::ScriptEventSourceHolder::GetSingleton()->AddEventSink<RE::TESContainerChangedEvent>(Sinks::Get());
+diff --git a/src/main.cpp b/src/main.cpp
+index 44e7774..76aa671 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -39,6 +39,7 @@ static void SKSEMessageHandler(SKSE::MessagingInterface::Message* message)
+ 		FlipFav::Init();
+ 		FlipLids::Init();
+ 		FlipRepair::Init();
++		FlipCold::Init();
+ 		PlayerGraphEventHook::Install();
+ 		// Account for other plugins hat might add new temper recipes
+ 		SKSE::GetTaskInterface()->AddTask([] { Utility::GetSingleton()->CacheTemperRecipes(); });

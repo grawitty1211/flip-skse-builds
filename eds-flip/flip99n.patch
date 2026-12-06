@@ -1,0 +1,38 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index a8c738a..d2fd5ab 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -1068,10 +1068,33 @@ namespace FlipLids {
+ 			const auto* p = reinterpret_cast<const std::uint8_t*>(a_site);
+ 			return p[0] == a_op && a_site + 5 + *reinterpret_cast<const std::int32_t*>(p + 1) == a_target;
+ 		}
++
++		// Dec 6 (user: the eyelids draw over the inventory, crafting and other menus): any of these open -> HUD
++		// _root.FLIP_MenuUp = true and eyelids.swf v15 hides the lids until they close
++		class MenuSink : public RE::BSTEventSink<RE::MenuOpenCloseEvent>
++		{
++		public:
++			static MenuSink* Get() { static MenuSink s; return &s; }
++			RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent*, RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override {
++				SKSE::GetTaskInterface()->AddUITask([] {
++					auto* ui = RE::UI::GetSingleton();
++					bool up = false;
++					for (const char* n : { "InventoryMenu", "ContainerMenu", "BarterMenu", "GiftMenu", "MagicMenu", "Crafting Menu",
++							 "Book Menu", "Journal Menu", "MapMenu", "Lockpicking Menu", "Training Menu", "Sleep/Wait Menu",
++							 "StatsMenu", "LevelUp Menu", "TweenMenu", "Console", "FavoritesMenu", "MessageBoxMenu",
++							 "CustomMenu", "Loading Menu", "Main Menu", "RaceSex Menu", "Tutorial Menu" })
++						if (ui->IsMenuOpen(n)) { up = true; break; }
++					auto hud = ui->GetMenu(RE::HUDMenu::MENU_NAME);
++					if (hud && hud->uiMovie) hud->uiMovie->SetVariable("_root.FLIP_MenuUp", RE::GFxValue(up));
++				});
++				return RE::BSEventNotifyControl::kContinue;
++			}
++		};
+ 	}
+ 
+ 	void Init() {
+ 		g_on = IniOn("Lids") && REL::Module::IsAE();
++		RE::UI::GetSingleton()->AddEventSink<RE::MenuOpenCloseEvent>(MenuSink::Get());  // the lids hide under menus either way
+ 		if (!g_on) return;
+ 		const auto trig = REL::ID(18570).address(), stop = REL::ID(18573).address();
+ 		const auto apply = REL::ID(55936).address() + 0x9, popStop = REL::ID(55938).address() + 0xC,

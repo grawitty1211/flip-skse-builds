@@ -1,0 +1,290 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index 602982e..4890364 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -16,7 +16,9 @@
+ #include <mutex>
+ #include <optional>
+ #include <thread>
++#include <random>
+ #include <unordered_map>
++#include <unordered_set>
+ 
+ namespace {
+ 	using Ctl = RE::BSEventNotifyControl;
+@@ -2147,3 +2149,236 @@ float4 comp(V i) : SV_Target {
+ 		logger::info("FlipBlur: on - script image space blur drawn after the upscaler, before the UI ({} px per blur unit)", g_px);
+ 	}
+ }
++
++// =====================================================================================================================
++// FLIP Dec 6 (user): perk guide books (FLIP - Craft Guides: Alchemy / Enchanting, FLIP - Skill Guides: Speech / Wayfarer)
++// also come from quests and jobs, ON TOP of the usual reward: 20% when a quest is completed (alchemy quests - ingredients,
++// potions, apothecaries - give an Alchemy guide; soul gem / enchanting quests an Enchanting guide; every other quest a
++// Speech or Wayfarer guide), 20% when an AJO job is paid (FLIP_RewardRoll mod event: Alchemist -> Alchemy, Court Wizard ->
++// Enchanting, the rest Speech / Wayfarer). Never a book whose lessons you know or that you carry; books you can read next
++// (their earlier lesson known) come up four times as often. A guide that arrives by script or from the Satchel Loot box
++// (tokens, guts) while you know it or already carry one is traded for another of the same tree.
++// Native.ini [Guides] Enabled / QuestPercent / JobPercent; book data FLIP_Guides.json (built by make_guides_json.py).
++// =====================================================================================================================
++namespace FlipGuides {
++	namespace {
++		struct Guide {
++			RE::TESObjectBOOK*       book = nullptr;
++			int                      tree = 0;
++			int                      tier = 1;
++			std::vector<RE::BGSPerk*> perks, reqs;
++		};
++		constexpr const char* kTree[] = { "Alchemy", "Enchanting", "Speech", "Wayfarer" };
++		bool g_on = false;
++		float g_questPct = 20.0f, g_jobPct = 20.0f;
++		std::vector<Guide> g_guides;
++		std::unordered_map<RE::FormID, std::size_t> g_byBook;
++		std::unordered_set<RE::FormID> g_paid;  // completed quests already rolled (this play session)
++		RE::FormID g_box = 0;
++		std::mt19937 g_rng{ std::random_device{}() };
++		std::mutex g_mx;
++		std::vector<std::pair<RE::FormID, double>> g_due;
++		std::atomic_bool g_worker{ false };
++
++		std::int32_t Held(RE::PlayerCharacter* pc, RE::TESBoundObject* a_obj) {
++			auto counts = pc->GetInventoryCounts([a_obj](RE::TESBoundObject& o) { return &o == a_obj; });
++			auto it = counts.find(a_obj);
++			return it == counts.end() ? 0 : it->second;
++		}
++		bool Known(RE::PlayerCharacter* pc, const Guide& g) {
++			for (auto* p : g.perks)
++				if (p && !pc->HasPerk(p)) return false;
++			return true;
++		}
++		bool Ready(RE::PlayerCharacter* pc, const Guide& g) {
++			for (auto* p : g.reqs)
++				if (p && !pc->HasPerk(p)) return false;
++			return true;
++		}
++		const Guide* Pick(RE::PlayerCharacter* pc, unsigned a_trees, const RE::TESObjectBOOK* a_not = nullptr) {
++			std::vector<const Guide*> pool;
++			std::vector<double> w;
++			for (auto& g : g_guides) {
++				if (!(a_trees & (1u << g.tree)) || g.book == a_not || Known(pc, g) || Held(pc, g.book) > 0) continue;
++				pool.push_back(&g);
++				w.push_back(Ready(pc, g) ? 4.0 : 1.0);
++			}
++			if (pool.empty()) return nullptr;
++			std::discrete_distribution<std::size_t> d(w.begin(), w.end());
++			return pool[d(g_rng)];
++		}
++		void Give(const Guide* g, std::string_view a_why) {
++			auto* pc = PC();
++			if (!pc || !g) return;
++			pc->AddObjectToContainer(g->book, nullptr, 1, nullptr);
++			const auto msg = std::format("{}: {}", a_why, g->book->GetName());
++			RE::DebugNotification(msg.c_str());
++			logger::info("FlipGuides: {} ({})", msg, kTree[g->tree]);
++		}
++		unsigned Mask(int a_cat) { return a_cat == 0 ? 1u : a_cat == 1 ? 2u : 12u; }
++		void Roll(int a_cat, float a_pct, std::string_view a_why, std::string_view a_from) {
++			auto* pc = PC();
++			if (!pc) return;
++			const float r = std::uniform_real_distribution<float>(0.0f, 100.0f)(g_rng);
++			logger::info("FlipGuides: {} -> {} pool, roll {:.1f} (under {:.0f} gives a guide)", a_from, a_cat == 0 ? "alchemy" : a_cat == 1 ? "enchanting" : "speech / wayfarer", r, a_pct);
++			if (r >= a_pct) return;
++			if (auto* g = Pick(pc, Mask(a_cat)))
++				Give(g, a_why);
++			else
++				logger::info("FlipGuides: nothing left to learn in that pool");
++		}
++		bool Has(const std::string& s, std::initializer_list<const char*> a_words) {
++			for (auto* w : a_words)
++				if (s.find(w) != std::string::npos) return true;
++			return false;
++		}
++		int Category(RE::TESQuest* q) {
++			const char* ed = q->GetFormEditorID();
++			std::string s = std::string(ed ? ed : "") + " " + q->GetName();
++			std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
++			if (Has(s, { "ingr", "alchem", "potion", "apothec", "herb", "poison" })) return 0;
++			if (Has(s, { "soulgem", "soul gem", "enchant" })) return 1;
++			return 2;
++		}
++		bool Journal(RE::TESQuest* q) {
++			const char* name = q ? q->GetName() : nullptr;
++			return name && *name && !q->objectives.empty();
++		}
++		void Check(RE::FormID a_id) {
++			auto* q = RE::TESForm::LookupByID<RE::TESQuest>(a_id);
++			if (!q) return;
++			if (!q->IsCompleted()) {
++				g_paid.erase(a_id);  // running (again): its next completion counts
++				return;
++			}
++			if (!g_paid.insert(a_id).second) return;
++			if (q->data.flags.any(RE::QuestFlag::kFailed)) return;  // a failed quest pays nothing extra
++			Roll(Category(q), g_questPct, "Among the rewards", q->GetName());
++		}
++		void Worker() {
++			for (;;) {
++				std::this_thread::sleep_for(std::chrono::milliseconds(500));
++				std::vector<RE::FormID> ready;
++				{
++					std::lock_guard l(g_mx);
++					const double now = Now();
++					for (auto it = g_due.begin(); it != g_due.end();) {
++						if (it->second <= now) {
++							ready.push_back(it->first);
++							it = g_due.erase(it);
++						} else
++							++it;
++					}
++				}
++				for (auto id : ready) SKSE::GetTaskInterface()->AddTask([id] { Check(id); });
++			}
++		}
++		struct QuestSink : RE::BSTEventSink<RE::TESQuestStageEvent> {
++			static QuestSink* Get() {
++				static QuestSink s;
++				return &s;
++			}
++			Ctl ProcessEvent(const RE::TESQuestStageEvent* e, RE::BSTEventSource<RE::TESQuestStageEvent>*) override {
++				if (!e) return Ctl::kContinue;
++				if (!Journal(RE::TESForm::LookupByID<RE::TESQuest>(e->formID))) return Ctl::kContinue;  // only quests your journal shows
++				{
++					std::lock_guard l(g_mx);
++					g_due.emplace_back(e->formID, Now() + 2.5);  // the completing stage and its reward scripts run first
++				}
++				if (!g_worker.exchange(true)) std::thread(Worker).detach();
++				return Ctl::kContinue;
++			}
++		};
++		struct JobSink : RE::BSTEventSink<SKSE::ModCallbackEvent> {
++			static JobSink* Get() {
++				static JobSink s;
++				return &s;
++			}
++			Ctl ProcessEvent(const SKSE::ModCallbackEvent* e, RE::BSTEventSource<SKSE::ModCallbackEvent>*) override {
++				if (!e || e->eventName != "FLIP_RewardRoll") return Ctl::kContinue;
++				std::string job = e->strArg.c_str();
++				const int cat = job == "Alchemist" ? 0 : job == "Court Wizard" ? 1 : 2;
++				SKSE::GetTaskInterface()->AddTask([cat, job] { Roll(cat, g_jobPct, "Your employer adds a book", job); });
++				return Ctl::kContinue;
++			}
++		};
++		void Dedupe(std::size_t i) {
++			auto* pc = PC();
++			if (!pc) return;
++			const Guide& g = g_guides[i];
++			if (!Known(pc, g) && Held(pc, g.book) <= 1) return;
++			const Guide* n = Pick(pc, 1u << g.tree, g.book);
++			if (!n) n = Pick(pc, g.tree < 2 ? 3u : 12u, g.book);
++			if (!n) return;
++			pc->RemoveItem(g.book, 1, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
++			pc->AddObjectToContainer(n->book, nullptr, 1, nullptr);
++			const auto msg = std::format("{} you had already: {} instead", g.book->GetName(), n->book->GetName());
++			RE::DebugNotification(msg.c_str());
++			logger::info("FlipGuides: {}", msg);
++		}
++		struct BoxSink : RE::BSTEventSink<RE::TESContainerChangedEvent> {
++			static BoxSink* Get() {
++				static BoxSink s;
++				return &s;
++			}
++			Ctl ProcessEvent(const RE::TESContainerChangedEvent* e, RE::BSTEventSource<RE::TESContainerChangedEvent>*) override {
++				if (!e || e->newContainer != 0x14 || e->itemCount <= 0) return Ctl::kContinue;
++				const auto it = g_byBook.find(e->baseObj);
++				if (it == g_byBook.end()) return Ctl::kContinue;
++				bool rolled = e->oldContainer == 0 && !e->reference;  // a script's AddItem (quests, jobs, our own picks)
++				if (!rolled && e->oldContainer && g_box) {             // the Satchel Loot box (tokens, guts)
++					auto* r = RE::TESForm::LookupByID<RE::TESObjectREFR>(e->oldContainer);
++					auto* b = r ? r->GetBaseObject() : nullptr;
++					rolled = b && b->GetFormID() == g_box;
++				}
++				if (!rolled) return Ctl::kContinue;
++				const std::size_t i = it->second;
++				SKSE::GetTaskInterface()->AddTask([i] { Dedupe(i); });
++				return Ctl::kContinue;
++			}
++		};
++	}
++
++	void Revert() { g_paid.clear(); }
++
++	void Init() {
++		g_on = IniOn("Guides");
++		if (!g_on) return;
++		CSimpleIniA ini;
++		ini.SetUnicode();
++		if (ini.LoadFile("Data/SKSE/Plugins/EquipmentDurability/Native.ini") >= 0) {
++			g_questPct = static_cast<float>(ini.GetDoubleValue("Guides", "QuestPercent", 20.0));
++			g_jobPct = static_cast<float>(ini.GetDoubleValue("Guides", "JobPercent", 20.0));
++		}
++		std::ifstream in("Data/SKSE/Plugins/EquipmentDurability/FLIP_Guides.json");
++		auto j = nlohmann::json::parse(in, nullptr, false);
++		int missing = 0;
++		if (j.is_array()) {
++			for (auto& x : j) {
++				Guide g;
++				g.book = Lookup<RE::TESObjectBOOK>(x.value("form", 0u), x.value("plugin", std::string()));
++				g.tree = std::clamp(x.value("tree", 0), 0, 3);
++				g.tier = x.value("tier", 1);
++				for (auto& p : x["perks"]) g.perks.push_back(Lookup<RE::BGSPerk>(p[1].get<std::uint32_t>(), p[0].get<std::string>()));
++				for (auto& p : x["reqs"]) g.reqs.push_back(Lookup<RE::BGSPerk>(p[1].get<std::uint32_t>(), p[0].get<std::string>()));
++				if (!g.book || g.perks.empty() || std::ranges::any_of(g.perks, [](auto* p) { return !p; })) {
++					missing++;
++					continue;
++				}
++				g_byBook[g.book->GetFormID()] = g_guides.size();
++				g_guides.push_back(std::move(g));
++			}
++		}
++		if (auto* dh = RE::TESDataHandler::GetSingleton()) {
++			if (auto* f = dh->LookupForm(0x805, "ClearedGround - Satchel Loot.esp")) g_box = f->GetFormID();
++		}
++		auto* src = RE::ScriptEventSourceHolder::GetSingleton();
++		src->AddEventSink<RE::TESQuestStageEvent>(QuestSink::Get());
++		src->AddEventSink<RE::TESContainerChangedEvent>(BoxSink::Get());
++		SKSE::GetModCallbackEventSource()->AddEventSink(JobSink::Get());
++		int per[4] = {};
++		for (auto& g : g_guides) per[g.tree]++;
++		logger::info("FlipGuides: on - {} guides (alchemy {}, enchanting {}, speech {}, wayfarer {}; {} not loaded), quests {}%, jobs {}%, satchel box {:08X}",
++			g_guides.size(), per[0], per[1], per[2], per[3], missing, g_questPct, g_jobPct, g_box);
++	}
++}
+diff --git a/src/FlipNative.h b/src/FlipNative.h
+index 8543b8a..5fe1afe 100644
+--- a/src/FlipNative.h
++++ b/src/FlipNative.h
+@@ -51,3 +51,9 @@ namespace FlipCold {
+ namespace FlipBlur {
+ 	void Init();
+ }
++// FLIP Dec 6 (user: perk guide books from quests and jobs too, 20% on top of the usual reward; never a book you know or
++// carry). Native.ini [Guides] Enabled / QuestPercent / JobPercent; FLIP_Guides.json.
++namespace FlipGuides {
++	void Init();
++	void Revert();
++}
+diff --git a/src/Prefix.cpp b/src/Prefix.cpp
+index daaf4f5..2afbe24 100644
+--- a/src/Prefix.cpp
++++ b/src/Prefix.cpp
+@@ -1131,7 +1131,7 @@ namespace Prefix {
+ 				else if (type == 'FAVS') FlipFav::Load(a_intfc, length);
+ 		}
+ 
+-		void Revert(SKSE::SerializationInterface*) { g_applied = {}; g_oldHealRate = 0.0f; g_school = {}; g_spd = {}; FlipSave::Revert(); FlipTorch::Revert(); FlipLoot::Revert(); FlipPace::Revert(); FlipOutfit::Revert(); FlipFav::Revert(); }
++		void Revert(SKSE::SerializationInterface*) { g_applied = {}; g_oldHealRate = 0.0f; g_school = {}; g_spd = {}; FlipSave::Revert(); FlipTorch::Revert(); FlipLoot::Revert(); FlipPace::Revert(); FlipOutfit::Revert(); FlipFav::Revert(); FlipGuides::Revert(); }
+ 	}
+ 
+ 	bool Enabled() { return g_enabled; }
+diff --git a/src/main.cpp b/src/main.cpp
+index d68800b..05f83e0 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -41,6 +41,7 @@ static void SKSEMessageHandler(SKSE::MessagingInterface::Message* message)
+ 		FlipRepair::Init();
+ 		FlipCold::Init();
+ 		FlipBlur::Init();
++		FlipGuides::Init();
+ 		PlayerGraphEventHook::Install();
+ 		// Account for other plugins hat might add new temper recipes
+ 		SKSE::GetTaskInterface()->AddTask([] { Utility::GetSingleton()->CacheTemperRecipes(); });

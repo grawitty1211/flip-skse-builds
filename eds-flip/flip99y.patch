@@ -1,0 +1,55 @@
+diff --git a/src/Events.cpp b/src/Events.cpp
+index e7e52d6..449cd55 100644
+--- a/src/Events.cpp
++++ b/src/Events.cpp
+@@ -566,6 +566,7 @@ static std::int32_t OnUpdate() {
+ 		FlipPace::Tick();
+ 		FlipOutfit::Tick();
+ 		FlipLids::Tick();
++		FlipCold::Tick();
+ 		Prefix::Tick();
+ 
+ 		// Run the dynamic system every second
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index 4890364..286f135 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -1682,6 +1682,18 @@ namespace FlipCold {
+ 		};
+ 	}
+ 
++	// Dec 6 (user: once you are warm the campfire stops healing): Survival's cold update - which called CampHeal through
++	// FLIP_Cold_Tick - stops running once there is no cold left, so the heal check now runs on its own, once a second
++	// of play, from EDS's frame update (one 400-unit look around for a fire; nothing else).
++	void Tick() {
++		if (!g_on) return;
++		static double last = 0.0;
++		const double now = Now();
++		if (now - last < 1.0) return;
++		last = now;
++		if (auto* pc = PC()) CampHeal(pc);
++	}
++
+ 	void Init() {
+ 		g_on = IniOn("Cold");
+ 		if (!g_on) return;
+@@ -1745,7 +1757,6 @@ extern "C" DLLEXPORT float FLIP_Cold_Tick()
+ 	using namespace FlipCold;
+ 	auto* pc = PC();
+ 	if (!g_on || !pc) return 0.0f;
+-	CampHeal(pc);
+ 	if (g_numb && g_numbHours > 0.05f) g_numb->value = g_numbHours;
+ 	auto* cal = RE::Calendar::GetSingleton();
+ 	const float nowMin = cal ? cal->GetHoursPassed() * 60.0f : -1.0f;
+diff --git a/src/FlipNative.h b/src/FlipNative.h
+index 5fe1afe..b36f191 100644
+--- a/src/FlipNative.h
++++ b/src/FlipNative.h
+@@ -46,6 +46,7 @@ namespace FlipRepair {
+ // [Cold] Enabled / HoursToNumb. Exports FLIP_Cold_Warmth / FLIP_Cold_Tick for FLIP_Steadfast.dll.
+ namespace FlipCold {
+ 	void Init();
++	void Tick();
+ }
+ // FLIP Dec 6 (user: draw the blur after the upscaler, before the UI). Native.ini [Blur] Enabled / RadiusPixels.
+ namespace FlipBlur {

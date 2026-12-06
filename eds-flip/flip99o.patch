@@ -1,0 +1,61 @@
+diff --git a/src/Prefix.cpp b/src/Prefix.cpp
+index e4214df..e6ad2fd 100644
+--- a/src/Prefix.cpp
++++ b/src/Prefix.cpp
+@@ -557,16 +557,46 @@ namespace Prefix {
+ 		// Dec 6 (user: no eyelid flinch, the head barely moves on hits; Camera Life's HandleHealthDamage hook never fired - not
+ 		// one "hit:" line with LogHits=1): every hit on you, from these hit hooks, goes to the eyelids (HUD _root.FLIP_HitAmt
+ 		// = damage / max health, _root.FLIP_HitSeq counts) and to Camera Life (its export FLIP_CL_Hit(damage, attacker)).
++		// Dec 6 (user: the flinch barely shows; daggers, fists and small weapons should close the lids to ~10% of the
++		// screen, heavy weapons up to 60%): how heavy the blow is, 0 (fists, daggers) .. 1 (battleaxes, warhammers,
++		// giants), from the weapon that hit; beasts by their size; power attacks +0.25. Sent as _root.FLIP_HitBlow.
++		float Blow(const RE::HitData* a_hit, RE::Actor* a_agg) {
++			float b = 0.0f;
++			if (auto* w = a_hit->weapon) {
++				switch (w->GetWeaponType()) {
++				case RE::WEAPON_TYPE::kOneHandSword: b = 0.3f; break;
++				case RE::WEAPON_TYPE::kOneHandAxe:
++				case RE::WEAPON_TYPE::kOneHandMace: b = 0.45f; break;
++				case RE::WEAPON_TYPE::kTwoHandSword: b = 0.8f; break;
++				case RE::WEAPON_TYPE::kTwoHandAxe: b = 1.0f; break;  // battleaxes and warhammers
++				case RE::WEAPON_TYPE::kBow:
++				case RE::WEAPON_TYPE::kCrossbow: b = 0.25f; break;
++				case RE::WEAPON_TYPE::kStaff: b = 0.2f; break;
++				default: break;  // fists, daggers
++				}
++			}
++			if (a_agg && !a_agg->HasKeywordString("ActorTypeNPC")) {
++				auto* race = a_agg->GetRace();
++				constexpr float kSize[] = { 0.05f, 0.3f, 0.7f, 1.0f };  // small .. extra large
++				const auto sz = race ? static_cast<std::uint32_t>(race->data.raceSize.get()) : 1u;
++				b = (std::max)(b, kSize[sz < 4 ? sz : 1]);
++			}
++			if (a_hit->flags.any(RE::HitData::Flag::kPowerAttack)) b += 0.25f;
++			return std::clamp(b, 0.0f, 1.0f);
++		}
++
+ 		void PlayerHit(RE::HitData* a_hit, RE::Actor* a_target) {
+ 			if (!a_hit || !a_target || !a_target->IsPlayerRef() || a_hit->flags.any(RE::HitData::Flag::kPredictDamage)) return;
+ 			const float dmg = a_hit->totalDamage;
+ 			auto agg = a_hit->aggressor.get();
+ 			const float maxhp = (std::max)(1.0f, a_target->AsActorValueOwner()->GetPermanentActorValue(RE::ActorValue::kHealth));
+ 			const double amt = dmg / maxhp;
+-			SKSE::GetTaskInterface()->AddUITask([amt] {
++			const double blow = Blow(a_hit, agg.get());
++			SKSE::GetTaskInterface()->AddUITask([amt, blow] {
+ 				static double seq = 0.0;
+ 				auto hud = RE::UI::GetSingleton()->GetMenu(RE::HUDMenu::MENU_NAME);
+ 				if (!hud || !hud->uiMovie) return;
++				hud->uiMovie->SetVariable("_root.FLIP_HitBlow", RE::GFxValue(blow));
+ 				hud->uiMovie->SetVariable("_root.FLIP_HitAmt", RE::GFxValue(amt));
+ 				seq += 1.0;
+ 				hud->uiMovie->SetVariable("_root.FLIP_HitSeq", RE::GFxValue(seq));
+@@ -578,7 +608,7 @@ namespace Prefix {
+ 			}();
+ 			if (fn) fn(dmg, agg.get());
+ 			static int s_n = 0;
+-			if (s_n++ < 20) logger::info("Hit on you: {:.1f} damage ({:.0f}% of max health), Camera Life {}", dmg, amt * 100.0, fn ? "told" : "not found");
++			if (s_n++ < 20) logger::info("Hit on you: {:.1f} damage ({:.0f}% of max health), blow {:.2f}, Camera Life {}", dmg, amt * 100.0, blow, fn ? "told" : "not found");
+ 		}
+ 
+ 		// HitData::Populate call sites (AE 1.6.1170, checked in the exe: all five call the same function)

@@ -1,0 +1,30 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index 20578f7..e26a7e3 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -1077,10 +1077,13 @@ namespace FlipLids {
+ 		// it above the HUD and the lids stay visible underneath (eyelids.swf v17 only holds its blinks then).
+ 		// _root.FLIP_MenuUp = one of them is open; _root.FLIP_MenuHide = a full-screen one (book, map, lock, skills,
+ 		// loading, main menu...) - the lids hide for those as before.
++		// Dec 6, later (user: the lids still vanish in message boxes - camp "What do you do?" - and states like it): every
++		// in-game menu now goes over the lids; they hide only where there is no game to see (loading, main menu, race menu).
+ 		constexpr const char* kUnder[] = { "InventoryMenu", "ContainerMenu", "BarterMenu", "GiftMenu", "MagicMenu", "Crafting Menu",
+-			"FavoritesMenu", "Training Menu", "Sleep/Wait Menu", "TweenMenu", "Journal Menu", "LevelUp Menu" };
+-		constexpr const char* kHide[] = { "Book Menu", "MapMenu", "Lockpicking Menu", "StatsMenu", "Console", "MessageBoxMenu",
+-			"CustomMenu", "Loading Menu", "Main Menu", "RaceSex Menu", "Tutorial Menu" };
++			"FavoritesMenu", "Training Menu", "Sleep/Wait Menu", "TweenMenu", "Journal Menu", "LevelUp Menu", "MessageBoxMenu",
++			"Tutorial Menu", "Quantity Menu", "Dialogue Menu", "Lockpicking Menu", "Book Menu", "MapMenu", "StatsMenu", "Console",
++			"CustomMenu" };
++		constexpr const char* kHide[] = { "Loading Menu", "Main Menu", "RaceSex Menu" };
+ 		RE::UI::Create_t* g_make[std::size(kUnder)]{};
+ 		template <std::size_t I>
+ 		RE::IMenu* MakeOver() {
+@@ -1108,7 +1111,7 @@ namespace FlipLids {
+ 			static MenuSink* Get() { static MenuSink s; return &s; }
+ 			RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent* a_ev, RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override {
+ 				static int s_n = 0;
+-				if (a_ev && a_ev->opening && s_n < 12) {
++				if (a_ev && a_ev->opening && s_n < 30) {
+ 					++s_n;
+ 					auto m = RE::UI::GetSingleton()->GetMenu(a_ev->menuName);
+ 					logger::info("FlipLids: '{}' opened at depth {}", a_ev->menuName.c_str(), m ? static_cast<int>(m->depthPriority) : -99);

@@ -1,0 +1,113 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index 2c55df0..f0ce30c 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -2637,3 +2637,83 @@ namespace FlipSnapWatch {
+ 		if (g_on) logger::info("SnapWatch: on (logs jumps of body turn / view / camera spot / hand; 150 lines a session)");
+ 	}
+ }
++
++// =====================================================================================================================
++// First person direction ease (Dec 7). With the keyboard the movement direction jumps (W -> W+A is 0 -> 7/8 of a turn in
++// one frame), the first person movement blend jumps with it, and the arms snap to the new animation's pose (strong with
++// the first person animation packs, whose strafe / diagonal arms differ from forward). The game hands that value to the
++// animation graph through an ActorDirectionChannel; after it is polled, the player's value (0..1 = a full turn) is moved
++// toward the new one along the short way round, Seconds being the time constant. Only in first person, only while you
++// keep moving (starting from standing still takes the new direction at once).
++// =====================================================================================================================
++namespace FlipFPDir {
++	namespace {
++		bool g_on = false;
++		float g_tau = 0.15f;
++		struct St {
++			const void* ch = nullptr;
++			float v = 0.0f;
++			double t = 0.0;
++			bool moving = false;
++		};
++		std::array<St, 4> g_st{};
++		int g_logs = 0;
++
++		St& Slot(const void* a_ch) {
++			for (auto& s : g_st)
++				if (s.ch == a_ch) return s;
++			for (auto& s : g_st)
++				if (!s.ch) {
++					s.ch = a_ch;
++					return s;
++				}
++			g_st[3] = St{ a_ch };
++			return g_st[3];
++		}
++		struct PollHook {
++			static void thunk(RE::BSAnimationGraphChannel* a_this, bool a_arg) {
++				func(a_this, a_arg);
++				auto* pc = PC();
++				if (!pc || *reinterpret_cast<void**>(reinterpret_cast<std::uint8_t*>(a_this) + 0x20) != static_cast<void*>(pc)) return;
++				auto* cam = RE::PlayerCamera::GetSingleton();
++				static std::mutex m;  // the first and third person graphs may be updated on different threads
++				std::lock_guard lk(m);
++				auto& s = Slot(a_this);
++				float raw;
++				std::memcpy(&raw, &a_this->value, 4);
++				const double now = Now();
++				const float dt = static_cast<float>(now - s.t);
++				s.t = now;
++				const auto& s1 = pc->AsActorState()->actorState1;
++				const bool moving = s1.movingForward || s1.movingBack || s1.movingLeft || s1.movingRight;
++				const bool was = s.moving;
++				s.moving = moving;
++				if (!std::isfinite(raw) || !cam || !cam->IsInFirstPerson() || !moving || !was || !(dt > 0.0f && dt < 0.5f)) {
++					s.v = raw;
++					return;
++				}
++				float d = raw - s.v;
++				d -= std::round(d);  // the short way round
++				s.v += d * (1.0f - std::exp(-dt / g_tau));
++				s.v -= std::floor(s.v);
++				if (g_logs < 6 && std::fabs(d) > 0.1f) {
++					g_logs++;
++					logger::info("FPDirection: direction jumped {:.2f} -> {:.2f}, easing (now {:.2f})", raw - d, raw, s.v);
++				}
++				std::memcpy(&a_this->value, &s.v, 4);
++			}
++			static inline REL::Relocation<decltype(thunk)> func;
++		};
++	}
++
++	void Init() {
++		g_on = IniOn("FPDirection");
++		if (!g_on) return;
++		CSimpleIniA ini;
++		ini.SetUnicode();
++		if (ini.LoadFile("Data/SKSE/Plugins/EquipmentDurability/Native.ini") >= 0)
++			g_tau = (std::max)(0.01f, static_cast<float>(ini.GetDoubleValue("FPDirection", "Seconds", 0.15)));
++		PollHook::func = REL::Relocation<std::uintptr_t>{ RE::VTABLE_BSTAnimationGraphDataChannel_Actor_float_ActorDirectionChannel_[0] }.write_vfunc(0x1, PollHook::thunk);
++		logger::info("FPDirection: on - first person movement direction eases over {:.2f} s", g_tau);
++	}
++}
+diff --git a/src/FlipNative.h b/src/FlipNative.h
+index 18fa54e..77e71a3 100644
+--- a/src/FlipNative.h
++++ b/src/FlipNative.h
+@@ -70,3 +70,8 @@ namespace FlipSnapWatch {
+ 	void Init();
+ 	void Tick();
+ }
++// FLIP Dec 7 (user: first person arms snap whenever the movement keys change direction): the player's "Direction"
++// animation value eases to the new direction in first person instead of jumping. Native.ini [FPDirection].
++namespace FlipFPDir {
++	void Init();
++}
+diff --git a/src/main.cpp b/src/main.cpp
+index 5a2b6b5..e3e2a80 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -44,6 +44,7 @@ static void SKSEMessageHandler(SKSE::MessagingInterface::Message* message)
+ 		FlipGuides::Init();
+ 		FlipWeaponLock::Init();
+ 		FlipSnapWatch::Init();
++		FlipFPDir::Init();
+ 		PlayerGraphEventHook::Install();
+ 		// Account for other plugins hat might add new temper recipes
+ 		SKSE::GetTaskInterface()->AddTask([] { Utility::GetSingleton()->CacheTemperRecipes(); });

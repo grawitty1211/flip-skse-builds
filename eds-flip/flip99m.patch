@@ -1,0 +1,53 @@
+diff --git a/src/Prefix.cpp b/src/Prefix.cpp
+index 8067936..e4214df 100644
+--- a/src/Prefix.cpp
++++ b/src/Prefix.cpp
+@@ -554,12 +554,40 @@ namespace Prefix {
+ 			a_hit->totalDamage *= mult;
+ 		}
+ 
++		// Dec 6 (user: no eyelid flinch, the head barely moves on hits; Camera Life's HandleHealthDamage hook never fired - not
++		// one "hit:" line with LogHits=1): every hit on you, from these hit hooks, goes to the eyelids (HUD _root.FLIP_HitAmt
++		// = damage / max health, _root.FLIP_HitSeq counts) and to Camera Life (its export FLIP_CL_Hit(damage, attacker)).
++		void PlayerHit(RE::HitData* a_hit, RE::Actor* a_target) {
++			if (!a_hit || !a_target || !a_target->IsPlayerRef() || a_hit->flags.any(RE::HitData::Flag::kPredictDamage)) return;
++			const float dmg = a_hit->totalDamage;
++			auto agg = a_hit->aggressor.get();
++			const float maxhp = (std::max)(1.0f, a_target->AsActorValueOwner()->GetPermanentActorValue(RE::ActorValue::kHealth));
++			const double amt = dmg / maxhp;
++			SKSE::GetTaskInterface()->AddUITask([amt] {
++				static double seq = 0.0;
++				auto hud = RE::UI::GetSingleton()->GetMenu(RE::HUDMenu::MENU_NAME);
++				if (!hud || !hud->uiMovie) return;
++				hud->uiMovie->SetVariable("_root.FLIP_HitAmt", RE::GFxValue(amt));
++				seq += 1.0;
++				hud->uiMovie->SetVariable("_root.FLIP_HitSeq", RE::GFxValue(seq));
++			});
++			using HitFn = void (*)(float, void*);
++			static HitFn fn = [] {
++				auto m = REX::W32::GetModuleHandleA("FLIP_CameraLife.dll");
++				return m ? reinterpret_cast<HitFn>(REX::W32::GetProcAddress(m, "FLIP_CL_Hit")) : nullptr;
++			}();
++			if (fn) fn(dmg, agg.get());
++			static int s_n = 0;
++			if (s_n++ < 20) logger::info("Hit on you: {:.1f} damage ({:.0f}% of max health), Camera Life {}", dmg, amt * 100.0, fn ? "told" : "not found");
++		}
++
+ 		// HitData::Populate call sites (AE 1.6.1170, checked in the exe: all five call the same function)
+ 		template <std::size_t I>
+ 		struct PopulateHook {
+ 			static void thunk(RE::HitData* a_hit, RE::Actor* a_aggressor, RE::Actor* a_target, RE::InventoryEntryData* a_weapon, bool a_left) {
+ 				func(a_hit, a_aggressor, a_target, a_weapon, a_left);
+ 				OnHit(a_hit, a_target, a_weapon, a_left);  // callers write the 5th arg (isLeftHand) at [rsp+20]
++				PlayerHit(a_hit, a_target);
+ 			}
+ 			static inline REL::Relocation<decltype(thunk)> func;
+ 
+@@ -583,6 +611,7 @@ namespace Prefix {
+ 				auto aggressor = a_hit->aggressor.get();
+ 				auto target = a_hit->target.get();
+ 				if (aggressor && target) OnHit(a_hit, target.get(), aggressor->GetEquippedEntryData(false), false);
++				if (target) PlayerHit(a_hit, target.get());
+ 			}
+ 			static inline REL::Relocation<decltype(thunk)> func;
+ 

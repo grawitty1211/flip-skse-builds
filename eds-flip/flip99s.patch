@@ -1,0 +1,89 @@
+diff --git a/src/Prefix.cpp b/src/Prefix.cpp
+index e6ad2fd..d9be9ff 100644
+--- a/src/Prefix.cpp
++++ b/src/Prefix.cpp
+@@ -311,6 +311,27 @@ namespace Prefix {
+ 			return nullptr;
+ 		}
+ 
++		// Dec 6 (user: +4 armor on hide boots is nothing in LoreRim - the bonuses should be in LoreRim's numbers, not
++		// Terraria's): the tables keep Terraria's sizes (and the Smithing bias reads those), what the prefix GIVES is
++		// scaled to Requiem's enchantments (Requiem.esp REQ_Ench_*: armor rating 50 / 70 .. 150, health / magicka / stamina
++		// 20 .. 70, health regen 20 .. 100 %, magicka regen 80 .. 200 %, stamina regen 20 .. 50 %, weapon skill 5 .. 30 %):
++		// Warding +16 -> +100 armor, Hard +4 -> +25, Hearty +15 -> +30 health, Mystic +15 -> +60 % magicka regen,
++		// Legendary +15 -> +30 % damage. Penalties: flat ones scale the same, % ones stay as they are.
++		constexpr float kArmorX = 6.25f, kPoolX = 2.0f, kMRegX = 4.0f, kHRegX = 3.0f, kSRegX = 2.5f, kDmgX = 2.0f;
++		Mod Lore(const Mod& a) {
++			Mod r = a;
++			auto up = [](float v, float x) { return v > 0.0f ? v * x : v; };
++			r.armor = a.armor * kArmorX;
++			r.mag = a.mag * kPoolX;
++			r.hp = a.hp * kPoolX;
++			r.st = a.st * kPoolX;
++			r.mreg = up(a.mreg, kMRegX);
++			r.hreg = up(a.hreg, kHRegX);
++			r.sreg = up(a.sreg, kSRegX);
++			r.dmg = up(a.dmg, kDmgX);
++			return r;
++		}
++
+ 		// ponytail: a base name that itself starts with a prefix word ("Hard ...") reads as that prefix
+ 		const Mod* ModOf(Kind k, RE::ExtraDataList* l) {
+ 			auto* x = Text(l);
+@@ -443,7 +464,8 @@ namespace Prefix {
+ 			want[0] += StackArmor();
+ 			if (g_enabled) {
+ 				ForEachWorn(pc, [&](RE::TESBoundObject*, RE::ExtraDataList* l) {
+-					if (auto* m = ModOf(Kind::kWear, l)) {
++					if (auto* m0 = ModOf(Kind::kWear, l)) {
++						const Mod lm = Lore(*m0), *m = &lm;
+ 						const float v[kSlots] = { m->armor, m->mag, m->hp, m->st, m->mreg, m->hreg, m->sreg };
+ 						for (std::size_t i = 0; i < kSlots; ++i) want[i] += v[i];
+ 					}
+@@ -454,7 +476,8 @@ namespace Prefix {
+ 				for (const bool left : { false, true }) {
+ 					auto* e = pc->GetEquippedEntryData(left);
+ 					if (!e || !e->object || KindOf(e->object) != Kind::kStaff) continue;
+-					if (auto* m = ModOf(Kind::kStaff, HandList(e, left))) {
++					if (auto* m0 = ModOf(Kind::kStaff, HandList(e, left))) {
++						const Mod lm = Lore(*m0), *m = &lm;
+ 						want[1] += m->mag;
+ 						want[4] += m->mreg;
+ 						if (const int sc = StaffSchool(e->object); sc >= 0) {
+@@ -515,7 +538,7 @@ namespace Prefix {
+ 				const Kind k = KindOf(a_weap->object);
+ 				if (k != Kind::kNone && k != Kind::kWear) {
+ 					if (auto* m = ModOf(k, HandList(a_weap, a_left))) {
+-						mult *= 1.0f + m->dmg / 100.0f;
++						mult *= 1.0f + Lore(*m).dmg / 100.0f;
+ 						a_hit->stagger *= (std::max)(0.0f, 1.0f + m->stag / 100.0f);
+ 						if (k == Kind::kBlunt)
+ 							pen = m->spec * 4.0f / 100.0f;
+@@ -531,7 +554,7 @@ namespace Prefix {
+ 			float bonus = 0.0f;
+ 			if (!a_target->IsPlayerRef())
+ 				ForEachWorn(a_target, [&](RE::TESBoundObject*, RE::ExtraDataList* l) {
+-					if (auto* m = ModOf(Kind::kWear, l)) bonus += m->armor;
++					if (auto* m = ModOf(Kind::kWear, l)) bonus += Lore(*m).armor;
+ 				});
+ 
+ 			if (pen > 0.0f || bonus != 0.0f) {
+@@ -765,7 +788,8 @@ namespace Prefix {
+ 			return best;
+ 		}
+ 
+-		std::string Describe(Kind k, const Mod* m) {
++		std::string Describe(Kind k, const Mod* a_m) {
++			const Mod lm = Lore(*a_m), *m = &lm;   // the numbers you get
+ 			std::string s;
+ 			auto add = [&](float v, const char* what, bool pct) {
+ 				if (v == 0.0f) return;
+@@ -816,7 +840,7 @@ namespace Prefix {
+ 			static float thunk(RE::PlayerCharacter* a_pc, RE::InventoryEntryData* a_e) {
+ 				float d = func(a_pc, a_e);
+ 				Kind k = Kind::kNone;
+-				if (const auto* m = ModOfEntry(a_e, &k); m && k != Kind::kWear && m->dmg != 0.0f) d *= 1.0f + m->dmg / 100.0f;
++				if (const auto* m = ModOfEntry(a_e, &k); m && k != Kind::kWear && m->dmg != 0.0f) d *= 1.0f + Lore(*m).dmg / 100.0f;
+ 				return d;
+ 			}
+ 			static inline REL::Relocation<decltype(thunk)> func;

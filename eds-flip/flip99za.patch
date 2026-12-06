@@ -1,0 +1,282 @@
+diff --git a/src/Events.cpp b/src/Events.cpp
+index 449cd55..76a8f80 100644
+--- a/src/Events.cpp
++++ b/src/Events.cpp
+@@ -567,6 +567,8 @@ static std::int32_t OnUpdate() {
+ 		FlipOutfit::Tick();
+ 		FlipLids::Tick();
+ 		FlipCold::Tick();
++		FlipWeaponLock::Tick();
++		FlipSnapWatch::Tick();
+ 		Prefix::Tick();
+ 
+ 		// Run the dynamic system every second
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index 1cb61e9..2c55df0 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -2409,3 +2409,231 @@ namespace FlipGuides {
+ 			g_guides.size(), per[0], per[1], per[2], per[3], missing, g_questPct, g_jobPct, g_box);
+ 	}
+ }
++
++// =====================================================================================================================
++// Weapon lock (Dec 6). Pressing draw / sheathe again while the weapon was still coming out or going away queued another
++// one (the game turns the press into "want to sheathe / draw" and plays it after), locking you in the animation. While
++// the weapon state is between (want to draw, drawing, want to sheathe, sheathing), the behaviour's IsEquipping /
++// IsUnequipping are set, or TailSeconds after the state changed, the Ready Weapon key and hotkeys 1-8 do nothing.
++// Never longer than MaxLockSeconds in one go (a stuck animation variable cannot lock you out).
++// =====================================================================================================================
++namespace FlipWeaponLock {
++	namespace {
++		bool g_on = false, g_busy = false;
++		float g_tail = 0.1f, g_max = 3.0f;
++		double g_changed = -10.0, g_since = -1.0;
++		std::uint32_t g_ws = 0;
++		int g_logs = 0, g_spans = 0;
++
++		void Note(const char* a_what) {
++			if (g_logs < 10) {
++				g_logs++;
++				logger::info("WeaponLock: {} ignored (draw / sheathe still playing)", a_what);
++			}
++		}
++		struct ReadyHook {
++			static bool thunk(RE::PlayerInputHandler* a_this, RE::InputEvent* a_ev) {
++				if (g_busy && a_ev && a_ev->GetEventType() == RE::INPUT_EVENT_TYPE::kButton) {
++					if (auto* b = a_ev->AsButtonEvent(); b && b->IsDown()) Note("Ready Weapon");
++					return false;
++				}
++				return func(a_this, a_ev);
++			}
++			static inline REL::Relocation<decltype(thunk)> func;
++		};
++		struct HotkeyHook {
++			static bool thunk(RE::MenuEventHandler* a_this, RE::InputEvent* a_ev) {
++				if (g_busy && a_ev)
++					if (auto* b = a_ev->AsButtonEvent())
++						if (auto* ue = RE::UserEvents::GetSingleton()) {
++							const auto& n = b->QUserEvent();
++							if (n == ue->hotkey1 || n == ue->hotkey2 || n == ue->hotkey3 || n == ue->hotkey4 || n == ue->hotkey5 ||
++								n == ue->hotkey6 || n == ue->hotkey7 || n == ue->hotkey8) {
++								if (b->IsDown()) Note("hotkey");
++								return false;
++							}
++						}
++				return func(a_this, a_ev);
++			}
++			static inline REL::Relocation<decltype(thunk)> func;
++		};
++	}
++
++	void Tick() {
++		if (!g_on) return;
++		auto* pc = PC();
++		if (!pc) return;
++		const double now = Now();
++		const auto ws = static_cast<std::uint32_t>(pc->AsActorState()->GetWeaponState());
++		if (ws != g_ws) {
++			g_ws = ws;
++			g_changed = now;
++		}
++		static const RE::BSFixedString isEq("IsEquipping"), isUneq("IsUnequipping");
++		bool eq = false, uneq = false;
++		pc->GetGraphVariableBool(isEq, eq);
++		pc->GetGraphVariableBool(isUneq, uneq);
++		const bool busy = (ws != 0 && ws != 3) || eq || uneq || now - g_changed < g_tail;
++		if (!busy) {
++			if (g_since >= 0.0 && g_spans < 8) {
++				g_spans++;
++				logger::info("WeaponLock: {} took {:.2f} s", ws == 3 ? "draw" : "sheathe", now - g_since);
++			}
++			g_since = -1.0;
++			g_busy = false;
++			return;
++		}
++		if (g_since < 0.0) g_since = now;
++		g_busy = now - g_since < g_max;
++	}
++
++	void Init() {
++		g_on = IniOn("WeaponLock");
++		if (!g_on) return;
++		CSimpleIniA ini;
++		ini.SetUnicode();
++		if (ini.LoadFile("Data/SKSE/Plugins/EquipmentDurability/Native.ini") >= 0) {
++			g_tail = static_cast<float>(ini.GetDoubleValue("WeaponLock", "TailSeconds", 0.1));
++			g_max = static_cast<float>(ini.GetDoubleValue("WeaponLock", "MaxLockSeconds", 3.0));
++		}
++		ReadyHook::func = REL::Relocation<std::uintptr_t>{ RE::VTABLE_ReadyWeaponHandler[0] }.write_vfunc(0x1, ReadyHook::thunk);
++		HotkeyHook::func = REL::Relocation<std::uintptr_t>{ RE::VTABLE_FavoritesHandler[0] }.write_vfunc(0x1, HotkeyHook::thunk);
++		logger::info("WeaponLock: on - Ready Weapon and hotkeys wait for draw / sheathe (tail {:.2f} s, max {:.1f} s)", g_tail, g_max);
++	}
++}
++
++// =====================================================================================================================
++// Snap watch (Dec 6, probe). Each frame: how far the body turned (angles), how far the view turned against the body,
++// how far the camera spot moved against the body, how far the right hand moved in the view. A frame where one of them
++// is over its floor and over 3x its recent average is logged with the next two frames and what you were doing, so a
++// "2 frame snap" shows which part jumped: body (turning), view / camera spot (camera mods), hand only (an animation).
++// Camera state changes are logged too. 150 lines a session at most.
++// =====================================================================================================================
++namespace FlipSnapWatch {
++	namespace {
++		using M = RE::NiMatrix3;
++		bool g_on = false, g_have = false;
++		float g_yaw = 0.0f, g_pitch = 0.0f, g_ema[4] = {};
++		M g_off;
++		RE::NiPoint3 g_cam, g_hand;
++		std::uint32_t g_camId = 99;
++		RE::NiAVObject* g_skel = nullptr;
++		double g_last = 0.0, g_start = 0.0, g_quiet = 0.0;
++		int g_follow = 0, g_lines = 0;
++		std::string g_tag;
++
++		M Mul(const M& a, const M& b) {
++			M r;
++			for (int i = 0; i < 3; i++)
++				for (int j = 0; j < 3; j++) r.entry[i][j] = a.entry[i][0] * b.entry[0][j] + a.entry[i][1] * b.entry[1][j] + a.entry[i][2] * b.entry[2][j];
++			return r;
++		}
++		M Tr(const M& a) {
++			M r;
++			for (int i = 0; i < 3; i++)
++				for (int j = 0; j < 3; j++) r.entry[i][j] = a.entry[j][i];
++			return r;
++		}
++		RE::NiPoint3 TMul(const M& a, const RE::NiPoint3& v) {  // a^T v: a world offset in a node's own axes
++			return { a.entry[0][0] * v.x + a.entry[1][0] * v.y + a.entry[2][0] * v.z, a.entry[0][1] * v.x + a.entry[1][1] * v.y + a.entry[2][1] * v.z,
++				a.entry[0][2] * v.x + a.entry[1][2] * v.y + a.entry[2][2] * v.z };
++		}
++		float Ang(const M& a, const M& b) {  // degrees between two rotations
++			const M r = Mul(Tr(a), b);
++			return std::acos(std::clamp((r.entry[0][0] + r.entry[1][1] + r.entry[2][2] - 1.0f) * 0.5f, -1.0f, 1.0f)) * 57.29578f;
++		}
++		float Wrap(float a) {
++			while (a > 3.14159265f) a -= 6.2831853f;
++			while (a < -3.14159265f) a += 6.2831853f;
++			return a;
++		}
++		void Line(const std::string& s) {
++			if (g_lines >= 150) return;
++			g_lines++;
++			logger::info("SnapWatch {}", s);
++		}
++	}
++
++	void Tick() {
++		if (!g_on || g_lines >= 150) return;
++		auto* pc = PC();
++		auto* cam = RE::PlayerCamera::GetSingleton();
++		if (!pc || !cam || !cam->cameraRoot || !cam->currentState) {
++			g_have = false;
++			return;
++		}
++		const bool fp = cam->IsInFirstPerson();
++		auto* body = pc->Get3D(false);
++		auto* skel = pc->Get3D(fp);
++		static const RE::BSFixedString handName("NPC R Hand [RHnd]");
++		auto* hand = skel ? skel->GetObjectByName(handName) : nullptr;
++		if (!body || !hand) {
++			g_have = false;
++			return;
++		}
++		const double now = Now();
++		const float dt = static_cast<float>(now - g_last);
++		g_last = now;
++		const auto id = static_cast<std::uint32_t>(cam->currentState->id);
++		const auto& cw = cam->cameraRoot->world;
++		const auto& bw = body->world;
++		const float yaw = pc->data.angle.z, pitch = pc->data.angle.x;
++		const M off = Mul(Tr(bw.rotate), cw.rotate);
++		const RE::NiPoint3 camRel = TMul(bw.rotate, cw.translate - bw.translate);
++		const RE::NiPoint3 handV = TMul(cw.rotate, hand->world.translate - cw.translate);
++		if (g_have && id != g_camId) Line(std::format("camera state {} -> {} ({} person)", g_camId, id, fp ? "first" : "third"));
++		if (!g_have || id != g_camId || skel != g_skel || !(dt > 0.0f && dt < 0.25f)) {
++			if (!g_have) g_start = now;
++			g_have = true;
++			g_camId = id;
++			g_skel = skel;
++			g_yaw = yaw;
++			g_pitch = pitch;
++			g_off = off;
++			g_cam = camRel;
++			g_hand = handV;
++			g_follow = 0;
++			return;
++		}
++		const float d[4] = { std::hypot(Wrap(yaw - g_yaw), Wrap(pitch - g_pitch)) * 57.29578f, Ang(g_off, off), (camRel - g_cam).Length(), (handV - g_hand).Length() };
++		g_yaw = yaw;
++		g_pitch = pitch;
++		g_off = off;
++		g_cam = camRel;
++		g_hand = handV;
++		static constexpr float kFloor[4] = { 4.0f, 1.5f, 3.0f, 3.0f };
++		static constexpr const char* kName[4] = { "body turn", "view", "camera spot", "hand" };
++		std::string jumped;
++		for (int i = 0; i < 4; i++)
++			if (d[i] > kFloor[i] && d[i] > 3.0f * g_ema[i]) jumped += jumped.empty() ? kName[i] : std::string(" + ") + kName[i];
++		const float ema[4] = { g_ema[0], g_ema[1], g_ema[2], g_ema[3] };
++		for (int i = 0; i < 4; i++) g_ema[i] += (d[i] - g_ema[i]) * 0.25f;
++		if (now - g_start < 3.0) return;
++		if (!jumped.empty() && g_follow == 0 && now > g_quiet) {
++			g_follow = 3;
++			g_tag = "JUMP " + jumped;
++		} else if (g_follow > 0)
++			g_tag = std::format("  next frame{}", jumped.empty() ? "" : " (" + jumped + ")");
++		if (g_follow == 0) return;
++		const auto* st = pc->AsActorState();
++		const auto& s1 = st->actorState1;
++		std::string mv;
++		if (s1.movingForward) mv += 'F';
++		if (s1.movingBack) mv += 'B';
++		if (s1.movingLeft) mv += 'L';
++		if (s1.movingRight) mv += 'R';
++		mv += s1.sprinting ? " sprint" : s1.running ? " run" : s1.walking ? " walk" : "";
++		if (mv.empty()) mv = "still";
++		const auto* ctl = RE::PlayerControls::GetSingleton();
++		const float lx = ctl ? ctl->data.lookInputVec.x : 0.0f, ly = ctl ? ctl->data.lookInputVec.y : 0.0f;
++		Line(std::format("{}: body {:.1f} view {:.1f} deg, camera spot {:.1f} hand {:.1f} (usual {:.1f} / {:.1f} / {:.1f} / {:.1f}) | hand in view {:.0f} {:.0f} {:.0f} | look {:.2f} {:.2f} | weapon {} | {} | cam {} | {:.0f} ms",
++			g_tag, d[0], d[1], d[2], d[3], ema[0], ema[1], ema[2], ema[3], handV.x, handV.y, handV.z, lx, ly,
++			static_cast<std::uint32_t>(st->GetWeaponState()), mv, id, dt * 1000.0f));
++		if (--g_follow == 0) g_quiet = now + 0.25;
++	}
++
++	void Init() {
++		g_on = IniOn("SnapWatch");
++		if (g_on) logger::info("SnapWatch: on (logs jumps of body turn / view / camera spot / hand; 150 lines a session)");
++	}
++}
+diff --git a/src/FlipNative.h b/src/FlipNative.h
+index b36f191..18fa54e 100644
+--- a/src/FlipNative.h
++++ b/src/FlipNative.h
+@@ -58,3 +58,15 @@ namespace FlipGuides {
+ 	void Init();
+ 	void Revert();
+ }
++// FLIP Dec 6 (user: a second draw / sheathe press during the animation got queued and replayed it): Ready Weapon and
++// hotkeys 1-8 are ignored until the draw / sheathe animation is over. Native.ini [WeaponLock].
++namespace FlipWeaponLock {
++	void Init();
++	void Tick();
++}
++// FLIP Dec 6 (user: body / hands still snap for ~2 frames while moving): logs frames where the body turn, the view,
++// the camera spot or the hand jumps far more than the frames before. Native.ini [SnapWatch] Enabled (a probe; off later).
++namespace FlipSnapWatch {
++	void Init();
++	void Tick();
++}
+diff --git a/src/main.cpp b/src/main.cpp
+index 05f83e0..5a2b6b5 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -42,6 +42,8 @@ static void SKSEMessageHandler(SKSE::MessagingInterface::Message* message)
+ 		FlipCold::Init();
+ 		FlipBlur::Init();
+ 		FlipGuides::Init();
++		FlipWeaponLock::Init();
++		FlipSnapWatch::Init();
+ 		PlayerGraphEventHook::Install();
+ 		// Account for other plugins hat might add new temper recipes
+ 		SKSE::GetTaskInterface()->AddTask([] { Utility::GetSingleton()->CacheTemperRecipes(); });

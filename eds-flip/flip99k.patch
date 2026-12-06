@@ -1,0 +1,13 @@
+diff --git a/src/FlipLoot.cpp b/src/FlipLoot.cpp
+index 9ecd79b..95948b3 100644
+--- a/src/FlipLoot.cpp
++++ b/src/FlipLoot.cpp
+@@ -138,7 +138,7 @@ namespace FlipLoot {
+ 			c.containers = on("lootcontainers", true);
+ 			c.leaveWorn = on("leaveworn", true);
+ 			c.stopHeavy = on("stopwhenheavy", true);
+-			c.pack = on("battlepack", true);
++			c.pack = false;  // Dec 6 (user): no battle pack any more - fight loot waits in the spoils satchel anyway
+ 			c.notify = on("notify", false);
+ 			c.radius = fl("radius", 200.0f);
+ 			c.interval = fl("interval", 1.5f);

@@ -1,0 +1,125 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index f7c9d31..b88b95d 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -2771,3 +2771,96 @@ namespace FlipII {
+ 		});
+ 	}
+ }
++
++// =====================================================================================================================
++// One tool of a kind (Dec 7, user: a second fishing rod / pickaxe / woodcutter's axe must not be picked up until the one
++// you carry is thrown away; a different prefix is still the same tool). Picking one up from the world is refused with a
++// corner note; one taken out of a container (QuickLoot, chests, bodies) goes straight back into it. Bought ones (barter)
++// and ones a script gives are left alone. Kinds: Fishing CC rods (FormList ccBGSSSE001-Fish.esm 0x843), Worthwhile
++// Fishing's pickaxes (0x804) and woodcutting axes (0x805). Native.ini [OneTool].
++// =====================================================================================================================
++namespace FlipTools {
++	namespace {
++		struct Kind {
++			RE::BGSListForm* list = nullptr;
++			const char* name = "";
++		};
++		std::array<Kind, 3> g_kinds{};
++		bool g_on = false;
++
++		const Kind* KindOf(const RE::TESForm* a_obj) {
++			if (!a_obj) return nullptr;
++			for (auto& k : g_kinds)
++				if (k.list && k.list->HasForm(a_obj)) return &k;
++			return nullptr;
++		}
++		std::int32_t Carried(RE::PlayerCharacter* a_pc, const Kind* a_k) {
++			std::int32_t n = 0;
++			for (auto& [obj, cnt] : a_pc->GetInventoryCounts([&](RE::TESBoundObject& o) { return a_k->list->HasForm(&o); }))
++				n += cnt;
++			return n;
++		}
++		void Refuse(const Kind* a_k) {
++			RE::DebugNotification(std::format("You already have a {}. Throw that one away first.", a_k->name).c_str());
++		}
++		struct PickUpHook {
++			static void thunk(RE::Actor* a_this, RE::TESObjectREFR* a_obj, std::int32_t a_count, bool a_arg3, bool a_sound) {
++				auto* pc = PC();
++				if (g_on && a_this && a_this == pc && a_obj)
++					if (const auto* k = KindOf(a_obj->GetBaseObject()); k && Carried(pc, k) > 0) {
++						Refuse(k);
++						return;
++					}
++				func(a_this, a_obj, a_count, a_arg3, a_sound);
++			}
++			static inline REL::Relocation<decltype(thunk)> func;
++		};
++		class Sink : public RE::BSTEventSink<RE::TESContainerChangedEvent>
++		{
++		public:
++			static Sink* Get() {
++				static Sink s;
++				return &s;
++			}
++			Ctl ProcessEvent(const RE::TESContainerChangedEvent* e, RE::BSTEventSource<RE::TESContainerChangedEvent>*) override {
++				if (!e || e->newContainer != 0x14 || !e->oldContainer || e->itemCount <= 0) return Ctl::kContinue;
++				auto* obj = RE::TESForm::LookupByID(e->baseObj);
++				if (!KindOf(obj)) return Ctl::kContinue;
++				const RE::FormID from = e->oldContainer, base = e->baseObj;
++				const std::uint16_t uid = e->uniqueID;
++				const std::int32_t moved = e->itemCount;
++				SKSE::GetTaskInterface()->AddTask([from, base, uid, moved] {
++					auto* pc = PC();
++					auto* bound = RE::TESForm::LookupByID<RE::TESBoundObject>(base);
++					auto* src = RE::TESForm::LookupByID<RE::TESObjectREFR>(from);
++					const auto* k = KindOf(bound);
++					if (!pc || !bound || !src || !k || RE::UI::GetSingleton()->IsMenuOpen(RE::BarterMenu::MENU_NAME)) return;
++					const std::int32_t extra = (std::min)(moved, Carried(pc, k) - 1);
++					if (extra <= 0) return;
++					RE::ExtraDataList* xl = nullptr;  // the very copy that came in (its prefix), when the game tagged it
++					if (uid)
++						if (auto* ch = pc->GetInventoryChanges(); ch && ch->entryList)
++							for (auto* en : *ch->entryList)
++								if (en && en->object == bound && en->extraLists)
++									for (auto* l : *en->extraLists)
++										if (auto* u = l ? l->GetByType<RE::ExtraUniqueID>() : nullptr; u && u->uniqueID == uid) xl = l;
++					pc->RemoveItem(bound, extra, RE::ITEM_REMOVE_REASON::kStoreInContainer, xl, src);
++					Refuse(k);
++				});
++				return Ctl::kContinue;
++			}
++		};
++	}
++
++	void Init() {
++		g_on = IniOn("OneTool");
++		if (!g_on) return;
++		g_kinds[0] = { Lookup<RE::BGSListForm>(0x843, "ccBGSSSE001-Fish.esm"), "fishing rod" };
++		g_kinds[1] = { Lookup<RE::BGSListForm>(0x804, "WorthwhileFishing.esp"), "pickaxe" };
++		g_kinds[2] = { Lookup<RE::BGSListForm>(0x805, "WorthwhileFishing.esp"), "woodcutter's axe" };
++		PickUpHook::func = REL::Relocation<std::uintptr_t>{ RE::VTABLE_PlayerCharacter[0] }.write_vfunc(0xCC, PickUpHook::thunk);
++		RE::ScriptEventSourceHolder::GetSingleton()->AddEventSink<RE::TESContainerChangedEvent>(Sink::Get());
++		logger::info("FlipTools: on - one of each tool (rods {}, pickaxes {}, axes {})", g_kinds[0].list ? g_kinds[0].list->forms.size() : 0,
++			g_kinds[1].list ? g_kinds[1].list->forms.size() : 0, g_kinds[2].list ? g_kinds[2].list->forms.size() : 0);
++	}
++}
+diff --git a/src/FlipNative.h b/src/FlipNative.h
+index b86c4ff..e951bd2 100644
+--- a/src/FlipNative.h
++++ b/src/FlipNative.h
+@@ -79,3 +79,7 @@ namespace FlipFPDir {
+ namespace FlipII {
+ 	void OnGameLoaded();
+ }
++// FLIP Dec 7: one fishing rod / pickaxe / woodcutter's axe at a time, whatever its prefix. Native.ini [OneTool].
++namespace FlipTools {
++	void Init();
++}
+diff --git a/src/main.cpp b/src/main.cpp
+index bcbdbd9..035b3f8 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -45,6 +45,7 @@ static void SKSEMessageHandler(SKSE::MessagingInterface::Message* message)
+ 		FlipWeaponLock::Init();
+ 		FlipSnapWatch::Init();
+ 		FlipFPDir::Init();
++		FlipTools::Init();
+ 		PlayerGraphEventHook::Install();
+ 		// Account for other plugins hat might add new temper recipes
+ 		SKSE::GetTaskInterface()->AddTask([] { Utility::GetSingleton()->CacheTemperRecipes(); });

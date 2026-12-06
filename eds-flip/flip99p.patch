@@ -1,0 +1,86 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index d2fd5ab..20578f7 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -8,6 +8,7 @@
+ #include <cctype>
+ #include <chrono>
+ #include <format>
++#include <utility>
+ #include <fstream>
+ #include <functional>
+ #include <mutex>
+@@ -1071,21 +1072,58 @@ namespace FlipLids {
+ 
+ 		// Dec 6 (user: the eyelids draw over the inventory, crafting and other menus): any of these open -> HUD
+ 		// _root.FLIP_MenuUp = true and eyelids.swf v15 hides the lids until they close
++		// Dec 6, later (user: don't hide them - let the menu draw on top): the HUD, where the lids live, is drawn at depth
++		// 2 and these item menus at 0, under it. Their creators are wrapped so each one is made at depth 3: the game puts
++		// it above the HUD and the lids stay visible underneath (eyelids.swf v17 only holds its blinks then).
++		// _root.FLIP_MenuUp = one of them is open; _root.FLIP_MenuHide = a full-screen one (book, map, lock, skills,
++		// loading, main menu...) - the lids hide for those as before.
++		constexpr const char* kUnder[] = { "InventoryMenu", "ContainerMenu", "BarterMenu", "GiftMenu", "MagicMenu", "Crafting Menu",
++			"FavoritesMenu", "Training Menu", "Sleep/Wait Menu", "TweenMenu", "Journal Menu", "LevelUp Menu" };
++		constexpr const char* kHide[] = { "Book Menu", "MapMenu", "Lockpicking Menu", "StatsMenu", "Console", "MessageBoxMenu",
++			"CustomMenu", "Loading Menu", "Main Menu", "RaceSex Menu", "Tutorial Menu" };
++		RE::UI::Create_t* g_make[std::size(kUnder)]{};
++		template <std::size_t I>
++		RE::IMenu* MakeOver() {
++			auto* m = g_make[I] ? g_make[I]() : nullptr;
++			if (m && m->depthPriority < 3) m->depthPriority = 3;
++			return m;
++		}
++		template <std::size_t... I>
++		int WrapMenus(std::index_sequence<I...>) {
++			auto* ui = RE::UI::GetSingleton();
++			int n = 0;
++			auto one = [&](std::size_t i, RE::UI::Create_t* a_wrap) {
++				auto it = ui->menuMap.find(RE::BSFixedString(kUnder[i]));
++				if (it == ui->menuMap.end() || !it->second.create || g_make[i]) return;
++				g_make[i] = it->second.create;
++				it->second.create = a_wrap;
++				++n;
++			};
++			(one(I, &MakeOver<I>), ...);
++			return n;
++		}
+ 		class MenuSink : public RE::BSTEventSink<RE::MenuOpenCloseEvent>
+ 		{
+ 		public:
+ 			static MenuSink* Get() { static MenuSink s; return &s; }
+-			RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent*, RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override {
++			RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent* a_ev, RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override {
++				static int s_n = 0;
++				if (a_ev && a_ev->opening && s_n < 12) {
++					++s_n;
++					auto m = RE::UI::GetSingleton()->GetMenu(a_ev->menuName);
++					logger::info("FlipLids: '{}' opened at depth {}", a_ev->menuName.c_str(), m ? static_cast<int>(m->depthPriority) : -99);
++				}
+ 				SKSE::GetTaskInterface()->AddUITask([] {
+ 					auto* ui = RE::UI::GetSingleton();
+-					bool up = false;
+-					for (const char* n : { "InventoryMenu", "ContainerMenu", "BarterMenu", "GiftMenu", "MagicMenu", "Crafting Menu",
+-							 "Book Menu", "Journal Menu", "MapMenu", "Lockpicking Menu", "Training Menu", "Sleep/Wait Menu",
+-							 "StatsMenu", "LevelUp Menu", "TweenMenu", "Console", "FavoritesMenu", "MessageBoxMenu",
+-							 "CustomMenu", "Loading Menu", "Main Menu", "RaceSex Menu", "Tutorial Menu" })
++					bool up = false, hide = false;
++					for (const char* n : kUnder)
+ 						if (ui->IsMenuOpen(n)) { up = true; break; }
++					for (const char* n : kHide)
++						if (ui->IsMenuOpen(n)) { hide = true; break; }
+ 					auto hud = ui->GetMenu(RE::HUDMenu::MENU_NAME);
+-					if (hud && hud->uiMovie) hud->uiMovie->SetVariable("_root.FLIP_MenuUp", RE::GFxValue(up));
++					if (!hud || !hud->uiMovie) return;
++					hud->uiMovie->SetVariable("_root.FLIP_MenuUp", RE::GFxValue(up));
++					hud->uiMovie->SetVariable("_root.FLIP_MenuHide", RE::GFxValue(hide));
+ 				});
+ 				return RE::BSEventNotifyControl::kContinue;
+ 			}
+@@ -1095,6 +1133,7 @@ namespace FlipLids {
+ 	void Init() {
+ 		g_on = IniOn("Lids") && REL::Module::IsAE();
+ 		RE::UI::GetSingleton()->AddEventSink<RE::MenuOpenCloseEvent>(MenuSink::Get());  // the lids hide under menus either way
++		logger::info("FlipLids: {} item menus now drawn above the HUD (lids stay under them)", WrapMenus(std::make_index_sequence<std::size(kUnder)>{}));
+ 		if (!g_on) return;
+ 		const auto trig = REL::ID(18570).address(), stop = REL::ID(18573).address();
+ 		const auto apply = REL::ID(55936).address() + 0x9, popStop = REL::ID(55938).address() + 0xC,

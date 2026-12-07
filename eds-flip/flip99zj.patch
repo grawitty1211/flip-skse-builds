@@ -1,0 +1,127 @@
+diff --git a/src/FlipSave.cpp b/src/FlipSave.cpp
+index cd64ed6..60065a6 100644
+--- a/src/FlipSave.cpp
++++ b/src/FlipSave.cpp
+@@ -1,6 +1,7 @@
+ #include "FlipSave.h"
+ #include "FlipFind.h"
+ #include "SimpleIni.h"
++#include <algorithm>
+ #include <chrono>
+ #include <cmath>
+ #include <format>
+@@ -11,7 +12,7 @@
+ //   castle / guild / dwelling / city / town / habitation / settlement / barracks / jail, or inside a town).
+ // - Save Token: one save anywhere, 2 min (real time) after the last save of any kind, at most one held.
+ //   F5 waits until things are calm (up to 20 s) and then saves; the journal's Save works while you hold one.
+-// - Autosaves: area change (door / worldspace), a fight ending, a bed opening the sleep menu, a respawn (Respawn
++// - Autosaves: area change (door / worldspace), a fight ending, waking up in a bed (Dec 8: was the sleep menu opening), a respawn (Respawn
+ //   mod: 20 s after going down, somewhere else). Each waits for calm (up to 45 s), at most one per 20 s.
+ // - The token can't be dropped, sold or stored.
+ // Native: calm is checked every 0.3 s from the main loop (no Papyrus waits), times are steady-clock seconds that
+@@ -24,6 +25,10 @@ namespace FlipSave {
+ 
+ 		bool g_on = false;
+ 		RE::TESBoundObject* g_token = nullptr;
++		// Dec 8 (user: the save stutter lands while the eyes blink open after a door / waking up): autosaves wait this
++		// long after an area load / waking up (SaveTokens.ini AreaSeconds / WakeSeconds); the respawn save looks
++		// RespawnSeconds after going down (Inn Wake's sit-down, time skip and eyes opening come first).
++		double g_areaHold = 8.0, g_wakeHold = 8.0, g_respawnAt = 40.0;
+ 
+ 		double Now() {
+ 			using namespace std::chrono;
+@@ -89,6 +94,11 @@ namespace FlipSave {
+ 			auto* cm = RE::ControlMap::GetSingleton();
+ 			if (!pc || !ui || !cm) return false;
+ 			if (pc->IsInCombat() || pc->AsActorState()->IsBleedingOut() || pc->IsDead(false) || ui->GameIsPaused() || Now() < s.holdUntil) return false;
++			// Dec 8: Skyrim Souls keeps these menus unpaused: still no autosave (and its stutter) while one is open
++			for (const auto* m : { "InventoryMenu", "ContainerMenu", "BarterMenu", "GiftMenu", "MagicMenu", "FavoritesMenu", "MapMenu",
++					 "StatsMenu", "TweenMenu", "Book Menu", "Lockpicking Menu", "Sleep/Wait Menu", "LevelUp Menu", "Training Menu",
++					 "Console", "Dialogue Menu", "Crafting Menu", "MessageBoxMenu" })
++				if (ui->IsMenuOpen(m)) return false;
+ 			if (!cm->IsMovementControlsEnabled() || !cm->IsActivateControlsEnabled()) return false;
+ 			return pc->AsActorState()->GetKnockState() == RE::KNOCK_STATE_ENUM::kNormal && !pc->IsInKillMove();
+ 		}
+@@ -179,6 +189,7 @@ namespace FlipSave {
+ 			public RE::BSTEventSink<RE::TESCellFullyLoadedEvent>,
+ 			public RE::BSTEventSink<RE::TESContainerChangedEvent>,
+ 			public RE::BSTEventSink<RE::MenuOpenCloseEvent>,
++			public RE::BSTEventSink<RE::TESSleepStopEvent>,
+ 			public RE::BSTEventSink<RE::InputEvent*>
+ 		{
+ 		public:
+@@ -202,13 +213,22 @@ namespace FlipSave {
+ 						if (!pc) return;
+ 						const double now = Now();
+ 						s.relockAt = now + 17.0;   // Respawn turns saving back on after a bleedout
+-						s.holdUntil = now + 15.0;  // Respawn: down, fade, move, push-away ragdoll
+-						s.respawnAt = now + 20.0;
++						s.holdUntil = now + g_respawnAt - 2.0;  // Respawn: down, fade, move, push-away; Inn Wake: sit, time, eyes open
++						s.respawnAt = now + g_respawnAt;
+ 						s.downCell = pc->GetParentCell(); s.downWorld = pc->GetWorldspace();
+ 						s.downX = pc->GetPositionX(); s.downY = pc->GetPositionY();
+ 					});
+ 				return Ctl::kContinue;
+ 			}
++			// Dec 8 (user): the bed save was made the moment the sleep menu opened; now it comes once you are awake and your
++			// eyes are open (WakeSeconds after the sleep ends, then the usual calm wait)
++			Ctl ProcessEvent(const RE::TESSleepStopEvent*, RE::BSTEventSource<RE::TESSleepStopEvent>*) override {
++				SKSE::GetTaskInterface()->AddTask([] {
++					s.holdUntil = (std::max)(s.holdUntil, Now() + g_wakeHold);
++					AutoSave("woke up");
++				});
++				return Ctl::kContinue;
++			}
+ 			Ctl ProcessEvent(const RE::TESActorLocationChangeEvent* e, RE::BSTEventSource<RE::TESActorLocationChangeEvent>*) override {
+ 				if (e && e->actor && e->actor->IsPlayerRef())
+ 					SKSE::GetTaskInterface()->AddTask([] { s.safe = SafeHere(); ApplyLock(); });  // no save: walking past places outdoors
+@@ -223,7 +243,7 @@ namespace FlipSave {
+ 					const bool inside = c && c->IsInteriorCell();
+ 					const bool moved = inside != s.lastInterior || w != s.lastWorld || (inside && c != s.lastCell);
+ 					s.lastInterior = inside; s.lastWorld = w; s.lastCell = c;
+-					s.holdUntil = (std::max)(s.holdUntil, Now() + 2.0);
++					s.holdUntil = (std::max)(s.holdUntil, Now() + g_areaHold);
+ 					if (moved) { s.safe = SafeHere(); ApplyLock(); AutoSave("new area"); }
+ 				});
+ 				return Ctl::kContinue;
+@@ -246,12 +266,7 @@ namespace FlipSave {
+ 			}
+ 			Ctl ProcessEvent(const RE::MenuOpenCloseEvent* e, RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override {
+ 				if (!e) return Ctl::kContinue;
+-				if (e->menuName == RE::SleepWaitMenu::MENU_NAME && e->opening) {
+-					SKSE::GetTaskInterface()->AddTask([] {
+-						auto* pc = PC();
+-						if (pc && pc->AsActorState()->GetSitSleepState() != RE::SIT_SLEEP_STATE::kNormal && !s.pending) DoSave("autosave: bed");
+-					});
+-				} else if (e->menuName == RE::JournalMenu::MENU_NAME) {
++				if (e->menuName == RE::JournalMenu::MENU_NAME) {
+ 					const bool opening = e->opening;
+ 					SKSE::GetTaskInterface()->AddTask([opening] {
+ 						if (opening) {
+@@ -297,8 +312,12 @@ namespace FlipSave {
+ 	void Init() {
+ 		CSimpleIniA ini;
+ 		ini.SetUnicode();
+-		if (ini.LoadFile("Data/SKSE/Plugins/EquipmentDurability/SaveTokens.ini") >= 0)
++		if (ini.LoadFile("Data/SKSE/Plugins/EquipmentDurability/SaveTokens.ini") >= 0) {
+ 			g_on = ini.GetBoolValue("SaveTokens", "Enabled", false);
++			g_areaHold = std::clamp(ini.GetDoubleValue("SaveTokens", "AreaSeconds", 8.0), 0.0, 60.0);
++			g_wakeHold = std::clamp(ini.GetDoubleValue("SaveTokens", "WakeSeconds", 8.0), 0.0, 60.0);
++			g_respawnAt = std::clamp(ini.GetDoubleValue("SaveTokens", "RespawnSeconds", 40.0), 10.0, 120.0);
++		}
+ 		logger::info("Save Tokens (native): {}", g_on ? "on" : "off (the Papyrus version runs)");
+ 		if (g_on && !REL::Module::IsAE()) { logger::warn("Save Tokens: AE only, off"); g_on = false; }
+ 		if (!g_on) return;
+@@ -311,10 +330,11 @@ namespace FlipSave {
+ 		src->AddEventSink<RE::TESActorLocationChangeEvent>(Sinks::Get());
+ 		src->AddEventSink<RE::TESCellFullyLoadedEvent>(Sinks::Get());
+ 		src->AddEventSink<RE::TESContainerChangedEvent>(Sinks::Get());
++		src->AddEventSink<RE::TESSleepStopEvent>(Sinks::Get());
+ 		RE::UI::GetSingleton()->AddEventSink<RE::MenuOpenCloseEvent>(Sinks::Get());
+ 		RE::BSInputDeviceManager::GetSingleton()->AddEventSink(static_cast<RE::BSTEventSink<RE::InputEvent*>*>(Sinks::Get()));
+ 		QuickSaveHook::func = REL::Relocation<std::uintptr_t>{ RE::VTABLE_QuickSaveLoadHandler[0] }.write_vfunc(0x1, QuickSaveHook::thunk);
+-		logger::info("Save Tokens: the game's own quicksave is off; F5 goes through the token rules");
++		logger::info("Save Tokens: the game's own quicksave is off; F5 goes through the token rules; autosaves {:.0f} s after an area load / {:.0f} s after waking, respawn {:.0f} s", g_areaHold, g_wakeHold, g_respawnAt);
+ 	}
+ 
+ 	void OnGameLoaded() {

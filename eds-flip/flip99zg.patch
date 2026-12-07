@@ -1,0 +1,156 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index 80189b9..858a5ef 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -1570,9 +1570,13 @@ namespace FlipCold {
+ 			});
+ 			static RE::FormID s_last = 0xFFFFFFFF;
+ 			static int s_logs = 0;
++			// Dec 7 (user: the healing-received enchantment - and the Vital prefix, same AV 89 - should make fires heal more
++			// too, tripled at its strongest): 1% a second x (1 + 2 x AV89 / 75), so x2 at +37%, x3 at +75% (its cap).
++			const float boost = std::clamp(av->GetActorValue(RE::ActorValue::kFavorPointsBonus), 0.0f, 75.0f);
++			const float rate = 0.01f * (1.0f + 2.0f * boost / 75.0f);
+ 			if (seen != s_last && s_logs < 40) {
+ 				s_logs++;
+-				if (seen) logger::info("FlipCold: by a fire ({:08X}): healing 1% a second", seen);
++				if (seen) logger::info("FlipCold: by a fire ({:08X}): healing {:.1f}% a second (healing received +{:.0f}%)", seen, rate * 100.0f, boost);
+ 				else logger::info("FlipCold: no fire within reach");
+ 			}
+ 			s_last = seen;
+@@ -1580,7 +1584,7 @@ namespace FlipCold {
+ 			// what you are missing is the damage itself (not "below base max": buffs such as a Hearty prefix raise the max as a
+ 			// temporary modifier, and the old check never healed while the wound was smaller than the buff)
+ 			const float dmg = -pc->GetActorValueModifier(RE::ACTOR_VALUE_MODIFIER::kDamage, RE::ActorValue::kHealth);
+-			if (dmg > 0.0f) av->RestoreActorValue(RE::ACTOR_VALUE_MODIFIER::kDamage, RE::ActorValue::kHealth, (std::min)(dmg, 0.01f * MaxAV(pc, RE::ActorValue::kHealth)));
++			if (dmg > 0.0f) av->RestoreActorValue(RE::ACTOR_VALUE_MODIFIER::kDamage, RE::ActorValue::kHealth, (std::min)(dmg, rate * MaxAV(pc, RE::ActorValue::kHealth)));
+ 		}
+ 		double g_wAt = -10.0;
+ 		float g_wCache = 0.0f;
+diff --git a/src/FlipTorch.cpp b/src/FlipTorch.cpp
+index 2599cc0..61d50f8 100644
+--- a/src/FlipTorch.cpp
++++ b/src/FlipTorch.cpp
+@@ -15,11 +15,16 @@
+ // meter shows what is left of it (HUDMovieBaseInstance.SetChargeMeterPercent, every 0.25 s; the game itself only calls
+ // it when an enchantment's charge changes). Hidden again when the torch goes away (unless a weapon took its place: the
+ // game shows that one's own charge). Torch.ini Bar = 0 turns it off.
++// Dec 7 (user: the compass should wear out too, after 5 minutes of use): the Plain Compass (PlainCompass.esp, held in
++// the left hand like a torch) has its own count the same way: Torch.ini [Compass] Seconds (300), WarnAt (30); "Your
++// compass is wearing out", then it breaks (one is used up) and the next one starts fresh. No weather on it. Cosave 'CMPS'.
+ namespace FlipTorch {
+ 	namespace {
+ 		bool g_on = false;
+ 		float g_total = 240.0f, g_warn = 30.0f, g_rain = 1.5f, g_snow = 1.25f;
+ 		float g_left = -1.0f;  // seconds left on the torch you're burning; < 0 = a fresh one
++		bool g_cOn = true;
++		float g_cTotal = 300.0f, g_cWarn = 30.0f, g_cLeft = -1.0f;  // the compass in use
+ 		double g_last = 0;
+ 		bool g_bar = true, g_shown = false;
+ 		double g_barAt = 0;
+@@ -87,7 +92,11 @@ namespace FlipTorch {
+ 			g_rain = static_cast<float>(ini.GetDoubleValue("Torch", "RainMult", 1.5));
+ 			g_snow = static_cast<float>(ini.GetDoubleValue("Torch", "SnowMult", 1.25));
+ 			g_bar = ini.GetBoolValue("Torch", "Bar", true);
++			g_cOn = ini.GetBoolValue("Compass", "Enabled", true);
++			g_cTotal = static_cast<float>(ini.GetDoubleValue("Compass", "Seconds", 300.0));
++			g_cWarn = static_cast<float>(ini.GetDoubleValue("Compass", "WarnAt", 30.0));
+ 		}
++		if (g_cTotal < 1.0f) g_cTotal = 300.0f;
+ 		if (g_total < 1.0f) g_total = 240.0f;
+ 		logger::info("Torch burn (native): {} ({} s, warn at {} s)", g_on ? "on" : "off", g_total, g_warn);
+ 	}
+@@ -100,10 +109,13 @@ namespace FlipTorch {
+ 		auto* pc = RE::PlayerCharacter::GetSingleton();
+ 		auto* held = pc ? pc->GetEquippedObject(true) : nullptr;
+ 		auto* torch = held && held->Is(RE::FormType::Light) ? held->As<RE::TESBoundObject>() : nullptr;
+-		// Dec 6 (user: holding the compass said "your torch is burning low"): the Plain Compass is a held light too
++		// Dec 6 (user: holding the compass said "your torch is burning low"): the Plain Compass is a held light too.
++		// Dec 7: it wears out on its own count (g_cLeft), with its own messages.
++		bool compass = false;
+ 		if (torch) {
+ 			auto* file = torch->GetFile(0);
+-			if (file && file->GetFilename() == "PlainCompass.esp") torch = nullptr;
++			compass = file && file->GetFilename() == "PlainCompass.esp";
++			if (compass && !g_cOn) torch = nullptr;
+ 		}
+ 		if (!torch) {
+ 			if (g_shown) {
+@@ -113,30 +125,38 @@ namespace FlipTorch {
+ 			return;
+ 		}
+ 		if (dt <= 0.0 || dt > 0.5) return;  // the first frame after a pause / load: the gap doesn't count
+-		if (g_left <= 0.0f) g_left = g_total;
+-		const float before = g_left;
++		float& left = compass ? g_cLeft : g_left;
++		const float total = compass ? g_cTotal : g_total, warn = compass ? g_cWarn : g_warn;
++		if (left <= 0.0f) left = total;
++		const float before = left;
+ 		float mult = 1.0f;
+ 		auto* cell = pc->GetParentCell();
+ 		auto* sky = RE::Sky::GetSingleton();
+-		if (cell && !cell->IsInteriorCell() && sky) mult = sky->IsRaining() ? g_rain : sky->IsSnowing() ? g_snow : 1.0f;
+-		g_left -= static_cast<float>(dt) * mult;
+-		if (g_left <= 0.0f) {
+-			g_left = g_total;
++		if (!compass && cell && !cell->IsInteriorCell() && sky) mult = sky->IsRaining() ? g_rain : sky->IsSnowing() ? g_snow : 1.0f;
++		left -= static_cast<float>(dt) * mult;
++		if (left <= 0.0f) {
++			left = total;
+ 			pc->RemoveItem(torch, 1, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
+-			RE::DebugNotification("Your torch burned out");
+-		} else if (before > g_warn && g_left <= g_warn) {
+-			RE::DebugNotification("Your torch is burning low");
++			RE::DebugNotification(compass ? "Your compass broke" : "Your torch burned out");
++		} else if (before > warn && left <= warn) {
++			RE::DebugNotification(compass ? "Your compass is wearing out" : "Your torch is burning low");
+ 		}
+ 		if (g_bar && (!g_shown || now - g_barAt > 0.25)) {
+ 			if (!g_shown) Probe();
+ 			g_shown = true;
+ 			g_barAt = now;
+-			Bar(true, 100.0 * std::clamp(g_left / g_total, 0.0f, 1.0f));
++			Bar(true, 100.0 * std::clamp(left / total, 0.0f, 1.0f));
+ 		}
+ 	}
+ 
+ 	void Save(SKSE::SerializationInterface* a_intfc) {
+ 		if (g_on && a_intfc->OpenRecord('TRCH', 1)) a_intfc->WriteRecordData(&g_left, sizeof(g_left));
++		if (g_on && a_intfc->OpenRecord('CMPS', 1)) a_intfc->WriteRecordData(&g_cLeft, sizeof(g_cLeft));
++	}
++
++	void LoadCompass(SKSE::SerializationInterface* a_intfc, std::uint32_t a_length) {
++		float v = -1.0f;
++		if (a_length == sizeof(v) && a_intfc->ReadRecordData(&v, sizeof(v))) g_cLeft = v;
+ 	}
+ 
+ 	void Load(SKSE::SerializationInterface* a_intfc, std::uint32_t a_length) {
+@@ -144,5 +164,5 @@ namespace FlipTorch {
+ 		if (a_length == sizeof(v) && a_intfc->ReadRecordData(&v, sizeof(v))) g_left = v;
+ 	}
+ 
+-	void Revert() { g_left = -1.0f; }
++	void Revert() { g_left = -1.0f; g_cLeft = -1.0f; }
+ }
+diff --git a/src/FlipTorch.h b/src/FlipTorch.h
+index 64bb510..27bafb7 100644
+--- a/src/FlipTorch.h
++++ b/src/FlipTorch.h
+@@ -7,5 +7,6 @@ namespace FlipTorch {
+ 	void Tick();  // main thread, every unpaused frame
+ 	void Save(SKSE::SerializationInterface* a_intfc);
+ 	void Load(SKSE::SerializationInterface* a_intfc, std::uint32_t a_length);
++	void LoadCompass(SKSE::SerializationInterface* a_intfc, std::uint32_t a_length);  // Dec 7: record 'CMPS'
+ 	void Revert();
+ }
+diff --git a/src/Prefix.cpp b/src/Prefix.cpp
+index 2afbe24..7c92c6e 100644
+--- a/src/Prefix.cpp
++++ b/src/Prefix.cpp
+@@ -1125,6 +1125,7 @@ namespace Prefix {
+ 				else if (type == 'PASP' && length == sizeof(g_spd)) a_intfc->ReadRecordData(g_spd.data(), sizeof(g_spd));
+ 				else if (type == 'STOK') FlipSave::Load(a_intfc, version, length);
+ 				else if (type == 'TRCH') FlipTorch::Load(a_intfc, length);
++				else if (type == 'CMPS') FlipTorch::LoadCompass(a_intfc, length);
+ 				else if (type == 'ALPK') FlipLoot::Load(a_intfc, version, length);
+ 				else if (type == 'WPCE') FlipPace::Load(a_intfc, length);
+ 				else if (type == 'WUOS') FlipOutfit::Load(a_intfc, length);

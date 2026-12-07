@@ -1,0 +1,186 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index 858a5ef..edeb489 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -1009,6 +1009,83 @@ namespace FlipLids {
+ 		TriggerFn g_trigger = nullptr;
+ 		StopFn g_stop = nullptr;
+ 
++		// Dec 7 (user: after a door / loading screen the lids are already open and only a blur fades - the eyes should be
++		// shut when the level appears and flicker open as the black goes, then the blur fades and the lids go back to
++		// normal; same for sleeping / waiting / resting at a campfire - see them close as the timer starts - with some
++		// randomness so it's never the same twice): a closure track (time, closure 0..1) on top of the fades.
++		//  - Loading Menu opens: shut. It closes: held shut until the Fader Menu's black is gone (<= 3 s), then 0.2-0.6 s
++		//    more, then a random wake: a fast crack open (18-38%), sinks back nearly shut, maybe a second wider try that
++		//    droops again, then a slow 0.6-1.2 s open. The widget sends FLIP_EyesShut at the first crack -> wake blur.
++		//  - Sleep/Wait menu: once game time runs fast (waiting / sleeping) the lids fall shut over 0.8-1.4 s with a small
++		//    catch and stay shut; when the menu closes, the same random wake after 0.2-0.5 s.
++		//  - Fader Menu fades (Game.FadeOutGame: respawn, scenes): the lids follow its black (the fader's own lids never
++		//    showed).
++		//  - Bleeding out: heavy lids, ~55% shut, slowly swaying (eased in and out).
++		// Native.ini [Lids] Wake = 0 turns these off.
++		bool g_wakeOn = true;
++		std::vector<std::pair<float, float>> g_track;  // (seconds from g_trackAt, closure)
++		double g_trackAt = 0.0;
++		int g_pend = 0;          // 1 = wake when the fader's black is gone (after a loading screen), 2 = wake now (sleep / wait over)
++		double g_pendAt = 0.0;
++		bool g_slept = false;    // the lids closed for a wait / sleep
++		bool g_swOpen = false;   // Sleep/Wait menu open
++		float g_lastGT = -1.f;
++		double g_lastGTAt = 0.0;
++		float g_bleed = 0.f;
++		std::atomic<bool> g_faderOpen{ false };
++		std::atomic<float> g_faderA{ 0.f };
++		std::mt19937 g_rng{ std::random_device{}() };
++		float U(float a, float b) { return std::uniform_real_distribution<float>(a, b)(g_rng); }
++		float TrackNow(double a_now) {  // closure from the track (smoothstep between keys); 0 = none
++			if (g_track.empty()) return 0.f;
++			const float t = float(a_now - g_trackAt);
++			if (t <= g_track.front().first) return g_track.front().second;
++			for (std::size_t i = 1; i < g_track.size(); ++i)
++				if (t <= g_track[i].first) {
++					const auto [t0, c0] = g_track[i - 1];
++					const auto [t1, c1] = g_track[i];
++					float u = t1 > t0 ? (t - t0) / (t1 - t0) : 1.f;
++					u = u * u * (3.f - 2.f * u);
++					return c0 + (c1 - c0) * u;
++				}
++			const float last = g_track.back().second;
++			if (last <= 0.f) g_track.clear();
++			return last;
++		}
++		void Wake(double a_now, float a_hold) {  // shut now, then the random flicker open
++			std::vector<std::pair<float, float>> k{ { 0.f, 1.f } };
++			float t = a_hold;
++			k.push_back({ t, 1.f });
++			const float c1 = U(0.62f, 0.82f);
++			k.push_back({ t += U(0.08f, 0.18f), c1 });   // first crack
++			k.push_back({ t += U(0.10f, 0.28f), c1 });
++			const float c2 = U(0.86f, 0.95f);
++			k.push_back({ t += U(0.07f, 0.12f), c2 });   // sinks back (not fully: one wake blur)
++			k.push_back({ t += U(0.12f, 0.45f), c2 });
++			if (U(0.f, 1.f) < 0.65f) {                    // a second, wider try that droops again
++				const float c3 = U(0.35f, 0.55f), c4 = std::min(0.9f, c3 + U(0.15f, 0.3f));
++				k.push_back({ t += U(0.12f, 0.2f), c3 });
++				k.push_back({ t += U(0.10f, 0.3f), c3 });
++				k.push_back({ t += U(0.08f, 0.12f), c4 });
++				k.push_back({ t += U(0.05f, 0.2f), c4 });
++			}
++			k.push_back({ t += U(0.6f, 1.2f), 0.f });     // and open
++			g_track = std::move(k);
++			g_trackAt = a_now;
++		}
++		void FallShut(double a_now) {  // from where the lids are to shut, a small catch on the way
++			const float c0 = TrackNow(a_now), d = U(0.8f, 1.4f), m = U(0.5f, 0.7f);
++			g_track = { { 0.f, c0 }, { d * m, c0 + (1.f - c0) * m }, { d * m + 0.12f, c0 + (1.f - c0) * (m - 0.12f) }, { d + 0.12f, 1.f } };
++			g_trackAt = a_now;
++		}
++		void Hold(double a_now) { g_track = { { 0.f, 1.f } }; g_trackAt = a_now; }
++		// eyelids.swf shuts by smoothstep(min(1, forced / 0.9)): send the value that gives closure c exactly
++		float Lid(float c) {
++			if (c >= 0.999f) return 1.f;
++			if (c <= 0.f) return 0.f;
++			return 0.9f * (0.5f - std::sin(std::asin(1.f - 2.f * c) / 3.f));
++		}
++
+ 		const Curve& Get(RE::TESImageSpaceModifier* a_m) {
+ 			auto it = g_curves.find(a_m->formID);
+ 			if (it != g_curves.end()) return it->second;
+@@ -1134,7 +1211,24 @@ namespace FlipLids {
+ 					auto m = RE::UI::GetSingleton()->GetMenu(a_ev->menuName);
+ 					logger::info("FlipLids: '{}' opened at depth {}, flags {:X}", a_ev->menuName.c_str(), m ? static_cast<int>(m->depthPriority) : -99, m ? m->menuFlags.underlying() : 0u);
+ 				}
+-				SKSE::GetTaskInterface()->AddUITask([] {
++				if (a_ev && g_wakeOn) {
++					const std::string_view n = a_ev->menuName.c_str();
++					std::lock_guard lk(g_lock);
++					const double now = Now();
++					if (n == "Loading Menu") {
++						if (a_ev->opening) { Hold(now); g_pend = 0; }
++						else { Hold(now); g_pend = 1; g_pendAt = now; }
++					} else if (n == "Sleep/Wait Menu") {
++						g_swOpen = a_ev->opening;
++						g_lastGT = -1.f;
++						if (!a_ev->opening && g_slept) { g_slept = false; Hold(now); g_pend = 2; g_pendAt = now; }
++					} else if (n == "Fader Menu") {
++						g_faderOpen = a_ev->opening;
++						if (!a_ev->opening) g_faderA = 0.f;
++					}
++				}
++				const bool shutNow = a_ev && g_wakeOn && !a_ev->opening && std::string_view(a_ev->menuName.c_str()) == "Loading Menu";
++				SKSE::GetTaskInterface()->AddUITask([shutNow] {
+ 					auto* ui = RE::UI::GetSingleton();
+ 					bool up = false, hide = false;
+ 					for (const char* n : kUnder)
+@@ -1143,6 +1237,7 @@ namespace FlipLids {
+ 						if (ui->IsMenuOpen(n)) { hide = true; break; }
+ 					auto hud = ui->GetMenu(RE::HUDMenu::MENU_NAME);
+ 					if (!hud || !hud->uiMovie) return;
++					if (shutNow) hud->uiMovie->SetVariable("_root.FLIP_Forced", RE::GFxValue(1.0));  // shut on the first frame shown
+ 					hud->uiMovie->SetVariable("_root.FLIP_MenuUp", RE::GFxValue(up));
+ 					hud->uiMovie->SetVariable("_root.FLIP_MenuHide", RE::GFxValue(hide));
+ 				});
+@@ -1153,6 +1248,11 @@ namespace FlipLids {
+ 
+ 	void Init() {
+ 		g_on = IniOn("Lids") && REL::Module::IsAE();
++		{
++			CSimpleIniA ini;
++			ini.SetUnicode();
++			if (ini.LoadFile("Data/SKSE/Plugins/EquipmentDurability/Native.ini") >= 0) g_wakeOn = ini.GetBoolValue("Lids", "Wake", true);
++		}
+ 		RE::UI::GetSingleton()->AddEventSink<RE::MenuOpenCloseEvent>(MenuSink::Get());  // the lids hide under menus either way
+ 		logger::info("FlipLids: {} item menus now drawn above the HUD (lids stay under them)", WrapMenus(std::make_index_sequence<std::size(kUnder)>{}));
+ 		if (!g_on) return;
+@@ -1193,10 +1293,30 @@ namespace FlipLids {
+ 			}
+ 		}
+ 		const double now = Now();
+-		if (std::abs(f - g_sent) < 0.002f && now - g_poll < 0.25) return;
++		if (g_wakeOn) {
++			std::lock_guard lk(g_lock);
++			if (g_pend == 1 && now - g_pendAt > 0.3 && (g_faderA.load() < 0.05f || now - g_pendAt > 3.0)) { Wake(now, U(0.2f, 0.6f)); g_pend = 0; }
++			if (g_pend == 2) { Wake(now, U(0.2f, 0.5f)); g_pend = 0; }
++			if (g_swOpen) {  // waiting / sleeping = game time running fast (hours per real second)
++				const float gt = RE::Calendar::GetSingleton() ? RE::Calendar::GetSingleton()->GetCurrentGameTime() : 0.f;
++				if (g_lastGT >= 0.f && now - g_lastGTAt > 0.05) {
++					const float hps = (gt - g_lastGT) * 24.f / float(now - g_lastGTAt);
++					if (hps > 0.1f && !g_slept) { g_slept = true; FallShut(now); }
++				}
++				if (g_lastGT < 0.f || now - g_lastGTAt > 0.05) { g_lastGT = gt; g_lastGTAt = now; }
++			}
++			f = std::max(f, Lid(TrackNow(now)));
++			auto* pc = RE::PlayerCharacter::GetSingleton();
++			const bool bleed = pc && pc->AsActorState()->IsBleedingOut();
++			const float tgt = bleed ? 0.55f + 0.08f * std::sin(float(now) * 1.6f) : 0.f;
++			g_bleed += (tgt - g_bleed) * 0.05f;
++			if (g_bleed > 0.002f) f = std::max(f, Lid(g_bleed));
++		}
++		const bool fader = g_faderOpen.load();
++		if (!fader && std::abs(f - g_sent) < 0.002f && now - g_poll < 0.25) return;
+ 		g_sent = f;
+ 		g_poll = now;
+-		SKSE::GetTaskInterface()->AddUITask([f] {
++		SKSE::GetTaskInterface()->AddUITask([f, fader] {
+ 			static double seen = -10.0, last = -2.0;
+ 			auto* ui = RE::UI::GetSingleton();
+ 			RE::GPtr<RE::IMenu> hud;
+@@ -1205,7 +1325,17 @@ namespace FlipLids {
+ 				g_alive = false;
+ 				return;
+ 			}
+-			hud->uiMovie->SetVariable("_root.FLIP_Forced", RE::GFxValue(double(f)));
++			float ff = f;
++			if (fader && g_wakeOn) {  // the fader's black (0..100 alpha of its rect) closes the lids too
++				auto fm = ui->GetMenu("Fader Menu");
++				RE::GFxValue a;
++				float fa = 0.f;
++				if (fm && fm->uiMovie && fm->uiMovie->GetVariable(&a, "_root.mc_FaderMenu.mc_FadeRect._alpha") && a.IsNumber())
++					fa = std::clamp(float(a.GetNumber()) / 100.f, 0.f, 1.f);
++				g_faderA = fa;
++				ff = std::max(ff, fa);
++			}
++			hud->uiMovie->SetVariable("_root.FLIP_Forced", RE::GFxValue(double(ff)));
+ 			RE::GFxValue v;
+ 			double t = -1.0;
+ 			if (hud->uiMovie->GetVariable(&v, "_root.FLIP_LidsT") && v.IsNumber()) t = v.GetNumber();

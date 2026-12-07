@@ -1,0 +1,202 @@
+diff --git a/src/Events.cpp b/src/Events.cpp
+index 76a8f80..0f24024 100644
+--- a/src/Events.cpp
++++ b/src/Events.cpp
+@@ -566,6 +566,7 @@ static std::int32_t OnUpdate() {
+ 		FlipPace::Tick();
+ 		FlipOutfit::Tick();
+ 		FlipLids::Tick();
++		FlipSlow::Tick();
+ 		FlipCold::Tick();
+ 		FlipWeaponLock::Tick();
+ 		FlipSnapWatch::Tick();
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index edeb489..c0f0feb 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -3002,3 +3002,132 @@ namespace FlipTools {
+ 			g_kinds[1].list ? g_kinds[1].list->forms.size() : 0, g_kinds[2].list ? g_kinds[2].list->forms.size() : 0);
+ 	}
+ }
++
++// =====================================================================================================================
++// FlipSlow (Dec 7, user: instead of coming to a full stop for an interaction - putting the weapon away to harvest, pick
++// up, the Immersive Interactions animations - move at ~10% of your speed, and the change must be smooth, never a switch;
++// while eating / drinking (waterskins too) 20%, ingredients 40%; potions 40%).
++//  - FLIP_ActLock (Papyrus) no longer switches walking off: Begin / End send the mod event "FLIP_SlowAct" with the factor
++//    (0.10 / 1.0) on the player; a hold older than 60 s lets go by itself.
++//  - Eating and drinking: while an Eating Animations And Sounds effect is on you (a magic effect with an aaTaberumonoIs*
++//    keyword: every food and drink EAS animates, waterskins = "Suitou") -> 20%.
++//  - Ingredients: eaten (equip event of an ingredient) -> 40% while Immersive Interactions' animation runs (its AR_DogUp
++//    global, ImmersiveInteractions.esp 0xAA13, is not 0), at least 1.2 s, at most 6 s.
++//  - Potions: Ultimate Animated Potions NG already walks you while you drink (UAPNG.ini iMovementType 1) - left to it.
++// The factor eases toward the lowest wanted one (time constant In 0.35 s / Out 0.5 s) and is applied as our own SpeedMult
++// modifier (kept in the cosave as 'SLOW', so a save made mid-slow loads consistent and eases back), with a carry weight
++// nudge so the game takes the new speed at once. Native.ini [Slow] Enabled / Interact / Food / Ingredient / In / Out.
++// =====================================================================================================================
++namespace FlipSlow {
++	namespace {
++		bool g_on = false;
++		float g_fAct = 0.10f, g_fFood = 0.20f, g_fIngr = 0.40f, g_tauIn = 0.35f, g_tauOut = 0.5f;
++		std::atomic<float> g_act{ 1.f };
++		std::atomic<double> g_actAt{ 0.0 };
++		std::atomic<double> g_ingrAt{ -100.0 };
++		float g_cur = 1.f, g_applied = 0.f;
++		double g_last = 0.0, g_scan = 0.0;
++		bool g_eating = false;
++		RE::TESGlobal* g_iiBusy = nullptr;
++		std::unordered_map<RE::FormID, bool> g_easMgef;
++
++		bool EasEffect(RE::EffectSetting* a_m) {
++			if (!a_m) return false;
++			if (auto it = g_easMgef.find(a_m->GetFormID()); it != g_easMgef.end()) return it->second;
++			bool eas = false;
++			for (std::uint32_t i = 0; i < a_m->numKeywords && !eas; ++i) {
++				auto* k = a_m->keywords[i];
++				const char* id = k ? k->GetFormEditorID() : nullptr;
++				eas = id && std::string_view(id).starts_with("aaTaberumonoIs");
++			}
++			g_easMgef.emplace(a_m->GetFormID(), eas);
++			return eas;
++		}
++		bool Eating(RE::PlayerCharacter* pc) {
++			auto* list = pc->AsMagicTarget()->GetActiveEffectList();
++			if (!list) return false;
++			for (auto* ae : *list)
++				if (ae && !ae->flags.any(RE::ActiveEffect::Flag::kInactive) && EasEffect(ae->GetBaseObject())) return true;
++			return false;
++		}
++		void Apply(RE::PlayerCharacter* pc, float a_f) {
++			auto* av = pc->AsActorValueOwner();
++			const float base = av->GetActorValue(RE::ActorValue::kSpeedMult) - g_applied;
++			const float want = base > 1.f ? (a_f - 1.f) * base : 0.f;
++			const float d = want - g_applied;
++			if (std::abs(d) < 0.05f && !(want == 0.f && g_applied != 0.f)) return;
++			av->ModActorValue(RE::ActorValue::kSpeedMult, d);
++			g_applied = want;
++			av->ModActorValue(RE::ActorValue::kCarryWeight, 0.01f);   // the game re-reads the speed on a weight change
++			av->ModActorValue(RE::ActorValue::kCarryWeight, -0.01f);
++		}
++		struct IngrSink : RE::BSTEventSink<RE::TESEquipEvent> {
++			static IngrSink* Get() { static IngrSink x; return &x; }
++			Ctl ProcessEvent(const RE::TESEquipEvent* e, RE::BSTEventSource<RE::TESEquipEvent>*) override {
++				if (e && e->equipped && e->actor && e->actor->IsPlayerRef() && RE::TESForm::LookupByID<RE::IngredientItem>(e->baseObject))
++					g_ingrAt = Now();
++				return Ctl::kContinue;
++			}
++		};
++	}
++
++	void Init() {
++		g_on = IniOn("Slow");
++		if (!g_on) return;
++		CSimpleIniA ini;
++		ini.SetUnicode();
++		if (ini.LoadFile("Data/SKSE/Plugins/EquipmentDurability/Native.ini") >= 0) {
++			g_fAct = static_cast<float>(ini.GetDoubleValue("Slow", "Interact", 0.10));
++			g_fFood = static_cast<float>(ini.GetDoubleValue("Slow", "Food", 0.20));
++			g_fIngr = static_cast<float>(ini.GetDoubleValue("Slow", "Ingredient", 0.40));
++			g_tauIn = static_cast<float>(ini.GetDoubleValue("Slow", "In", 0.35));
++			g_tauOut = static_cast<float>(ini.GetDoubleValue("Slow", "Out", 0.5));
++		}
++		ModSink::Get()->Add([](std::string_view a_name, RE::TESForm* a_sender, float a_num) {
++			if (a_name != "FLIP_SlowAct" || !a_sender || !a_sender->IsPlayerRef()) return;
++			g_act = std::clamp(a_num, 0.02f, 1.f);
++			g_actAt = Now();
++		});
++		RE::ScriptEventSourceHolder::GetSingleton()->AddEventSink<RE::TESEquipEvent>(IngrSink::Get());
++		g_iiBusy = Lookup<RE::TESGlobal>(0xAA13, "ImmersiveInteractions.esp");
++		logger::info("FlipSlow: on - interactions {:.0f}%, eating / drinking {:.0f}%, ingredients {:.0f}% (II busy global {})", g_fAct * 100.f,
++			g_fFood * 100.f, g_fIngr * 100.f, g_iiBusy ? "found" : "missing");
++	}
++
++	void Tick() {
++		if (!g_on) return;
++		auto* pc = PC();
++		if (!pc) return;
++		const double now = Now();
++		float dt = float(now - g_last);
++		g_last = now;
++		if (dt <= 0.f || dt > 0.25f) dt = 0.016f;   // first frame after a pause / load
++		if (now - g_scan > 0.1) {
++			g_scan = now;
++			g_eating = Eating(pc);
++		}
++		float tgt = 1.f;
++		if (g_act.load() < 1.f) {
++			if (now - g_actAt.load() > 60.0) g_act = 1.f;  // a Begin without its End: let go
++			else tgt = std::min(tgt, g_act.load());
++		}
++		if (g_eating) tgt = std::min(tgt, g_fFood);
++		const double ia = now - g_ingrAt.load();
++		if (ia >= 0.0 && ia < 6.0 && (ia < 1.2 || (g_iiBusy && g_iiBusy->value != 0.f))) tgt = std::min(tgt, g_fIngr);
++		const float tau = tgt < g_cur ? g_tauIn : g_tauOut;
++		g_cur += (tgt - g_cur) * (1.f - std::exp(-dt / std::max(0.01f, tau)));
++		if (std::abs(g_cur - 1.f) < 0.002f && tgt >= 1.f) g_cur = 1.f;
++		Apply(pc, g_cur);
++	}
++
++	void Save(SKSE::SerializationInterface* a_intfc) {
++		if (a_intfc->OpenRecord('SLOW', 1)) a_intfc->WriteRecordData(g_applied);
++	}
++	void Load(SKSE::SerializationInterface* a_intfc, std::uint32_t a_length) {
++		float v = 0.f;
++		if (a_length == sizeof(v) && a_intfc->ReadRecordData(v)) g_applied = v;
++		g_cur = 1.f;   // eases back from where the save left the speed: Apply removes the rest
++		g_act = 1.f;
++	}
++	void Revert() { g_applied = 0.f; g_cur = 1.f; g_act = 1.f; }
++}
+diff --git a/src/FlipNative.h b/src/FlipNative.h
+index e951bd2..213a47d 100644
+--- a/src/FlipNative.h
++++ b/src/FlipNative.h
+@@ -83,3 +83,12 @@ namespace FlipII {
+ namespace FlipTools {
+ 	void Init();
+ }
++// FLIP Dec 7 (user: no full stop in interactions - ~10% speed, eased; eating / drinking 20%, ingredients 40%). Native.ini
++// [Slow]. Cosave 'SLOW' (our SpeedMult modifier).
++namespace FlipSlow {
++	void Init();
++	void Tick();
++	void Save(SKSE::SerializationInterface* a_intfc);
++	void Load(SKSE::SerializationInterface* a_intfc, std::uint32_t a_length);
++	void Revert();
++}
+diff --git a/src/Prefix.cpp b/src/Prefix.cpp
+index 7c92c6e..b9bb556 100644
+--- a/src/Prefix.cpp
++++ b/src/Prefix.cpp
+@@ -1112,6 +1112,7 @@ namespace Prefix {
+ 			FlipPace::Save(a_intfc);   // 'WPCE'
+ 			FlipOutfit::Save(a_intfc); // 'WUOS'
+ 			FlipFav::Save(a_intfc);    // 'FAVS'
++			FlipSlow::Save(a_intfc);   // 'SLOW'
+ 		}
+ 
+ 		void Load(SKSE::SerializationInterface* a_intfc) {
+@@ -1130,9 +1131,10 @@ namespace Prefix {
+ 				else if (type == 'WPCE') FlipPace::Load(a_intfc, length);
+ 				else if (type == 'WUOS') FlipOutfit::Load(a_intfc, length);
+ 				else if (type == 'FAVS') FlipFav::Load(a_intfc, length);
++				else if (type == 'SLOW') FlipSlow::Load(a_intfc, length);
+ 		}
+ 
+-		void Revert(SKSE::SerializationInterface*) { g_applied = {}; g_oldHealRate = 0.0f; g_school = {}; g_spd = {}; FlipSave::Revert(); FlipTorch::Revert(); FlipLoot::Revert(); FlipPace::Revert(); FlipOutfit::Revert(); FlipFav::Revert(); FlipGuides::Revert(); }
++		void Revert(SKSE::SerializationInterface*) { g_applied = {}; g_oldHealRate = 0.0f; g_school = {}; g_spd = {}; FlipSave::Revert(); FlipTorch::Revert(); FlipLoot::Revert(); FlipPace::Revert(); FlipOutfit::Revert(); FlipFav::Revert(); FlipGuides::Revert(); FlipSlow::Revert(); }
+ 	}
+ 
+ 	bool Enabled() { return g_enabled; }
+diff --git a/src/main.cpp b/src/main.cpp
+index 035b3f8..8f6e752 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -38,6 +38,7 @@ static void SKSEMessageHandler(SKSE::MessagingInterface::Message* message)
+ 		FlipOutfit::Init();
+ 		FlipFav::Init();
+ 		FlipLids::Init();
++		FlipSlow::Init();
+ 		FlipRepair::Init();
+ 		FlipCold::Init();
+ 		FlipBlur::Init();

@@ -1,0 +1,49 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index db335f3..ad3b8a8 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -2353,7 +2353,7 @@ namespace FlipGuides {
+ 		};
+ 		constexpr const char* kTree[] = { "Alchemy", "Enchanting", "Speech", "Wayfarer", "Smithing" };
+ 		bool g_on = false;
+-		float g_questPct = 20.0f, g_jobPct = 20.0f;
++		float g_questPct = 20.0f, g_jobPct = 20.0f, g_smithPct = 10.0f, g_smithTopPct = 2.0f;
+ 		std::vector<Guide> g_guides;
+ 		std::unordered_map<RE::FormID, std::size_t> g_byBook;
+ 		std::unordered_set<RE::FormID> g_paid;  // completed quests already rolled (this play session)
+@@ -2378,11 +2378,11 @@ namespace FlipGuides {
+ 				if (p && !pc->HasPerk(p)) return false;
+ 			return true;
+ 		}
+-		const Guide* Pick(RE::PlayerCharacter* pc, unsigned a_trees, const RE::TESObjectBOOK* a_not = nullptr) {
++		const Guide* Pick(RE::PlayerCharacter* pc, unsigned a_trees, const RE::TESObjectBOOK* a_not = nullptr, int a_minTier = 0, int a_maxTier = 99) {
+ 			std::vector<const Guide*> pool;
+ 			std::vector<double> w;
+ 			for (auto& g : g_guides) {
+-				if (!(a_trees & (1u << g.tree)) || g.book == a_not || Known(pc, g) || Held(pc, g.book) > 0) continue;
++				if (!(a_trees & (1u << g.tree)) || g.book == a_not || g.tier < a_minTier || g.tier > a_maxTier || Known(pc, g) || Held(pc, g.book) > 0) continue;
+ 				pool.push_back(&g);
+ 				// flip99zm (user): the lower the tier, the likelier (tier 0-1 x8, 2 x4, 3 x2, 4 x1); ready to learn still x4
+ 				const double tierW = g.tier <= 1 ? 8.0 : g.tier == 2 ? 4.0 : g.tier == 3 ? 2.0 : 1.0;
+@@ -2406,6 +2406,12 @@ namespace FlipGuides {
+ 			if (!pc) return;
+ 			const float r = std::uniform_real_distribution<float>(0.0f, 100.0f)(g_rng);
+ 			logger::info("FlipGuides: {} -> {} pool, roll {:.1f} (under {:.0f} gives a guide)", a_from, a_cat == 0 ? "alchemy" : a_cat == 1 ? "enchanting" : a_cat == 3 ? "smithing" : "speech / wayfarer", r, a_pct);
++			if (a_cat == 3) {  // flip99zn (user): smithing guides 10% per paid job, the top tier (Daedric / Dragon) only 2%
++				const auto* g = r < g_smithTopPct ? Pick(pc, 16u, nullptr, 4) : r < g_smithTopPct + g_smithPct ? Pick(pc, 16u, nullptr, 0, 3) : nullptr;
++				logger::info("FlipGuides: smithing bands: top under {:.0f}, others under {:.0f}", g_smithTopPct, g_smithTopPct + g_smithPct);
++				if (g) Give(g, a_why);
++				return;
++			}
+ 			if (r >= a_pct) return;
+ 			if (auto* g = Pick(pc, Mask(a_cat)))
+ 				Give(g, a_why);
+@@ -2534,6 +2540,8 @@ namespace FlipGuides {
+ 		if (ini.LoadFile("Data/SKSE/Plugins/EquipmentDurability/Native.ini") >= 0) {
+ 			g_questPct = static_cast<float>(ini.GetDoubleValue("Guides", "QuestPercent", 20.0));
+ 			g_jobPct = static_cast<float>(ini.GetDoubleValue("Guides", "JobPercent", 20.0));
++			g_smithPct = static_cast<float>(ini.GetDoubleValue("Guides", "SmithJobPercent", 10.0));
++			g_smithTopPct = static_cast<float>(ini.GetDoubleValue("Guides", "SmithTopPercent", 2.0));
+ 		}
+ 		std::ifstream in("Data/SKSE/Plugins/EquipmentDurability/FLIP_Guides.json");
+ 		auto j = nlohmann::json::parse(in, nullptr, false);

@@ -1,0 +1,60 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index c0f0feb..13d6e02 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -1023,6 +1023,12 @@ namespace FlipLids {
+ 		//  - Bleeding out: heavy lids, ~55% shut, slowly swaying (eased in and out).
+ 		// Native.ini [Lids] Wake = 0 turns these off.
+ 		bool g_wakeOn = true;
++		// Dec 8 (user: the flutter open could be quicker - 75% of its time): every wake's timings x WakeTime (Native.ini [Lids])
++		float g_wakeTime = 0.75f;
++		// Dec 8 (user: after the fade to black that ends fishing / skinning / time passing at a smithy or cooking pot there is
++		// no flutter, the lids just open with the fade): a fade to black that held the screen shut (image space fade or the
++		// Fader Menu) and then starts to lift now hands over to the same random wake
++		double g_extShutSince = 0.0;
+ 		std::vector<std::pair<float, float>> g_track;  // (seconds from g_trackAt, closure)
+ 		double g_trackAt = 0.0;
+ 		int g_pend = 0;          // 1 = wake when the fader's black is gone (after a loading screen), 2 = wake now (sleep / wait over)
+@@ -1055,6 +1061,8 @@ namespace FlipLids {
+ 		void Wake(double a_now, float a_hold) {  // shut now, then the random flicker open
+ 			std::vector<std::pair<float, float>> k{ { 0.f, 1.f } };
+ 			float t = a_hold;
++			const float sc = std::clamp(g_wakeTime, 0.2f, 2.f);
++			const auto U = [sc](float a, float b) { return FlipLids::U(a, b) * sc; };  // Dec 8: all wake steps x WakeTime
+ 			k.push_back({ t, 1.f });
+ 			const float c1 = U(0.62f, 0.82f);
+ 			k.push_back({ t += U(0.08f, 0.18f), c1 });   // first crack
+@@ -1251,7 +1259,10 @@ namespace FlipLids {
+ 		{
+ 			CSimpleIniA ini;
+ 			ini.SetUnicode();
+-			if (ini.LoadFile("Data/SKSE/Plugins/EquipmentDurability/Native.ini") >= 0) g_wakeOn = ini.GetBoolValue("Lids", "Wake", true);
++			if (ini.LoadFile("Data/SKSE/Plugins/EquipmentDurability/Native.ini") >= 0) {
++				g_wakeOn = ini.GetBoolValue("Lids", "Wake", true);
++				g_wakeTime = static_cast<float>(ini.GetDoubleValue("Lids", "WakeTime", 0.75));
++			}
+ 		}
+ 		RE::UI::GetSingleton()->AddEventSink<RE::MenuOpenCloseEvent>(MenuSink::Get());  // the lids hide under menus either way
+ 		logger::info("FlipLids: {} item menus now drawn above the HUD (lids stay under them)", WrapMenus(std::make_index_sequence<std::size(kUnder)>{}));
+@@ -1295,8 +1306,19 @@ namespace FlipLids {
+ 		const double now = Now();
+ 		if (g_wakeOn) {
+ 			std::lock_guard lk(g_lock);
+-			if (g_pend == 1 && now - g_pendAt > 0.3 && (g_faderA.load() < 0.05f || now - g_pendAt > 3.0)) { Wake(now, U(0.2f, 0.6f)); g_pend = 0; }
+-			if (g_pend == 2) { Wake(now, U(0.2f, 0.5f)); g_pend = 0; }
++			if (g_pend == 1 && now - g_pendAt > 0.3 && (g_faderA.load() < 0.05f || now - g_pendAt > 3.0)) { Wake(now, U(0.2f, 0.6f) * g_wakeTime); g_pend = 0; }
++			if (g_pend == 2) { Wake(now, U(0.2f, 0.5f) * g_wakeTime); g_pend = 0; }
++			// Dec 8: a fade's black (image space f, or the fader) held shut, now lifting -> flutter open (not when a loading
++			// screen / sleep wake is already on its way, or a track is running)
++			{
++				const float shut = std::max(f, g_faderOpen.load() ? g_faderA.load() : 0.f);
++				if (shut >= 0.95f) {
++					if (g_extShutSince <= 0.0) g_extShutSince = now;
++				} else if (g_extShutSince > 0.0 && shut < 0.85f) {
++					if (g_pend == 0 && g_track.empty() && now - g_extShutSince >= 0.25) Wake(now, U(0.05f, 0.15f) * g_wakeTime);
++					g_extShutSince = 0.0;
++				}
++			}
+ 			if (g_swOpen) {  // waiting / sleeping = game time running fast (hours per real second)
+ 				const float gt = RE::Calendar::GetSingleton() ? RE::Calendar::GetSingleton()->GetCurrentGameTime() : 0.f;
+ 				if (g_lastGT >= 0.f && now - g_lastGTAt > 0.05) {

@@ -1,0 +1,71 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index 13d6e02..db335f3 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -2351,7 +2351,7 @@ namespace FlipGuides {
+ 			int                      tier = 1;
+ 			std::vector<RE::BGSPerk*> perks, reqs;
+ 		};
+-		constexpr const char* kTree[] = { "Alchemy", "Enchanting", "Speech", "Wayfarer" };
++		constexpr const char* kTree[] = { "Alchemy", "Enchanting", "Speech", "Wayfarer", "Smithing" };
+ 		bool g_on = false;
+ 		float g_questPct = 20.0f, g_jobPct = 20.0f;
+ 		std::vector<Guide> g_guides;
+@@ -2384,7 +2384,9 @@ namespace FlipGuides {
+ 			for (auto& g : g_guides) {
+ 				if (!(a_trees & (1u << g.tree)) || g.book == a_not || Known(pc, g) || Held(pc, g.book) > 0) continue;
+ 				pool.push_back(&g);
+-				w.push_back(Ready(pc, g) ? 4.0 : 1.0);
++				// flip99zm (user): the lower the tier, the likelier (tier 0-1 x8, 2 x4, 3 x2, 4 x1); ready to learn still x4
++				const double tierW = g.tier <= 1 ? 8.0 : g.tier == 2 ? 4.0 : g.tier == 3 ? 2.0 : 1.0;
++				w.push_back((Ready(pc, g) ? 4.0 : 1.0) * tierW);
+ 			}
+ 			if (pool.empty()) return nullptr;
+ 			std::discrete_distribution<std::size_t> d(w.begin(), w.end());
+@@ -2398,12 +2400,12 @@ namespace FlipGuides {
+ 			RE::DebugNotification(msg.c_str());
+ 			logger::info("FlipGuides: {} ({})", msg, kTree[g->tree]);
+ 		}
+-		unsigned Mask(int a_cat) { return a_cat == 0 ? 1u : a_cat == 1 ? 2u : 12u; }
++		unsigned Mask(int a_cat) { return a_cat == 0 ? 1u : a_cat == 1 ? 2u : a_cat == 3 ? 16u : 12u; }  // 3 = Smithing (blacksmith jobs)
+ 		void Roll(int a_cat, float a_pct, std::string_view a_why, std::string_view a_from) {
+ 			auto* pc = PC();
+ 			if (!pc) return;
+ 			const float r = std::uniform_real_distribution<float>(0.0f, 100.0f)(g_rng);
+-			logger::info("FlipGuides: {} -> {} pool, roll {:.1f} (under {:.0f} gives a guide)", a_from, a_cat == 0 ? "alchemy" : a_cat == 1 ? "enchanting" : "speech / wayfarer", r, a_pct);
++			logger::info("FlipGuides: {} -> {} pool, roll {:.1f} (under {:.0f} gives a guide)", a_from, a_cat == 0 ? "alchemy" : a_cat == 1 ? "enchanting" : a_cat == 3 ? "smithing" : "speech / wayfarer", r, a_pct);
+ 			if (r >= a_pct) return;
+ 			if (auto* g = Pick(pc, Mask(a_cat)))
+ 				Give(g, a_why);
+@@ -2480,7 +2482,7 @@ namespace FlipGuides {
+ 			Ctl ProcessEvent(const SKSE::ModCallbackEvent* e, RE::BSTEventSource<SKSE::ModCallbackEvent>*) override {
+ 				if (!e || e->eventName != "FLIP_RewardRoll") return Ctl::kContinue;
+ 				std::string job = e->strArg.c_str();
+-				const int cat = job == "Alchemist" ? 0 : job == "Court Wizard" ? 1 : 2;
++				const int cat = job == "Alchemist" ? 0 : job == "Court Wizard" ? 1 : job == "Blacksmith" ? 3 : 2;
+ 				SKSE::GetTaskInterface()->AddTask([cat, job] { Roll(cat, g_jobPct, "Your employer adds a book", job); });
+ 				return Ctl::kContinue;
+ 			}
+@@ -2540,7 +2542,7 @@ namespace FlipGuides {
+ 			for (auto& x : j) {
+ 				Guide g;
+ 				g.book = Lookup<RE::TESObjectBOOK>(x.value("form", 0u), x.value("plugin", std::string()));
+-				g.tree = std::clamp(x.value("tree", 0), 0, 3);
++				g.tree = std::clamp(x.value("tree", 0), 0, 4);  // 4 = Requiem smithing guides (flip99zm)
+ 				g.tier = x.value("tier", 1);
+ 				for (auto& p : x["perks"]) g.perks.push_back(Lookup<RE::BGSPerk>(p[1].get<std::uint32_t>(), p[0].get<std::string>()));
+ 				for (auto& p : x["reqs"]) g.reqs.push_back(Lookup<RE::BGSPerk>(p[1].get<std::uint32_t>(), p[0].get<std::string>()));
+@@ -2559,10 +2561,10 @@ namespace FlipGuides {
+ 		src->AddEventSink<RE::TESQuestStageEvent>(QuestSink::Get());
+ 		src->AddEventSink<RE::TESContainerChangedEvent>(BoxSink::Get());
+ 		SKSE::GetModCallbackEventSource()->AddEventSink(JobSink::Get());
+-		int per[4] = {};
++		int per[5] = {};
+ 		for (auto& g : g_guides) per[g.tree]++;
+-		logger::info("FlipGuides: on - {} guides (alchemy {}, enchanting {}, speech {}, wayfarer {}; {} not loaded), quests {}%, jobs {}%, satchel box {:08X}",
+-			g_guides.size(), per[0], per[1], per[2], per[3], missing, g_questPct, g_jobPct, g_box);
++		logger::info("FlipGuides: on - {} guides (alchemy {}, enchanting {}, speech {}, wayfarer {}, smithing {}; {} not loaded), quests {}%, jobs {}%, satchel box {:08X}",
++			g_guides.size(), per[0], per[1], per[2], per[3], per[4], missing, g_questPct, g_jobPct, g_box);
+ 	}
+ }
+ 

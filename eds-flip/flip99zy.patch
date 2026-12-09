@@ -1,0 +1,46 @@
+diff --git a/src/FlipSave.cpp b/src/FlipSave.cpp
+index 60065a6..f01c7a4 100644
+--- a/src/FlipSave.cpp
++++ b/src/FlipSave.cpp
+@@ -29,6 +29,9 @@ namespace FlipSave {
+ 		// long after an area load / waking up (SaveTokens.ini AreaSeconds / WakeSeconds); the respawn save looks
+ 		// RespawnSeconds after going down (Inn Wake's sit-down, time skip and eyes opening come first).
+ 		double g_areaHold = 8.0, g_wakeHold = 8.0, g_respawnAt = 40.0;
++		// Dec 9 (user: the save right before sleeping is gone): the bed save is back in the sleep menu (BedSave, on); the
++		// Dec 8 save after waking is now optional (WakeSave, off). Inside the paused menu its stutter is never seen.
++		bool g_bedSave = true, g_wakeSave = false;
+ 
+ 		double Now() {
+ 			using namespace std::chrono;
+@@ -223,6 +226,7 @@ namespace FlipSave {
+ 			// Dec 8 (user): the bed save was made the moment the sleep menu opened; now it comes once you are awake and your
+ 			// eyes are open (WakeSeconds after the sleep ends, then the usual calm wait)
+ 			Ctl ProcessEvent(const RE::TESSleepStopEvent*, RE::BSTEventSource<RE::TESSleepStopEvent>*) override {
++				if (!g_wakeSave) return Ctl::kContinue;
+ 				SKSE::GetTaskInterface()->AddTask([] {
+ 					s.holdUntil = (std::max)(s.holdUntil, Now() + g_wakeHold);
+ 					AutoSave("woke up");
+@@ -266,7 +270,13 @@ namespace FlipSave {
+ 			}
+ 			Ctl ProcessEvent(const RE::MenuOpenCloseEvent* e, RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override {
+ 				if (!e) return Ctl::kContinue;
+-				if (e->menuName == RE::JournalMenu::MENU_NAME) {
++				if (e->menuName == RE::SleepWaitMenu::MENU_NAME && e->opening) {
++					if (g_bedSave)
++						SKSE::GetTaskInterface()->AddTask([] {
++							auto* pc = PC();
++							if (pc && pc->AsActorState()->GetSitSleepState() != RE::SIT_SLEEP_STATE::kNormal && !s.pending) DoSave("autosave: bed");
++						});
++				} else if (e->menuName == RE::JournalMenu::MENU_NAME) {
+ 					const bool opening = e->opening;
+ 					SKSE::GetTaskInterface()->AddTask([opening] {
+ 						if (opening) {
+@@ -317,6 +327,8 @@ namespace FlipSave {
+ 			g_areaHold = std::clamp(ini.GetDoubleValue("SaveTokens", "AreaSeconds", 8.0), 0.0, 60.0);
+ 			g_wakeHold = std::clamp(ini.GetDoubleValue("SaveTokens", "WakeSeconds", 8.0), 0.0, 60.0);
+ 			g_respawnAt = std::clamp(ini.GetDoubleValue("SaveTokens", "RespawnSeconds", 40.0), 10.0, 120.0);
++			g_bedSave = ini.GetBoolValue("SaveTokens", "BedSave", true);
++			g_wakeSave = ini.GetBoolValue("SaveTokens", "WakeSave", false);
+ 		}
+ 		logger::info("Save Tokens (native): {}", g_on ? "on" : "off (the Papyrus version runs)");
+ 		if (g_on && !REL::Module::IsAE()) { logger::warn("Save Tokens: AE only, off"); g_on = false; }

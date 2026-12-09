@@ -1,0 +1,387 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index 1a0eba5..7bbd5f4 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -3350,10 +3350,10 @@ namespace FlipTools {
+ // "0xID~Plugin = price". The parts are gone for good (never in the smith's stock, so nothing to buy back).
+ // Bought ones (taken from a merchant while trading) don't count: only what you hunted or found sells (cosave 'TRPH').
+ // Dec 9 (user): each smith only wants SellKinds (5) kinds at a time, one of them at BonusMult (x2); the list is rolled
+-// when you first meet them and stays 7 days for that smith (FlipDemand, cosave 'DMND'). Talking to one while you carry
+-// a permit shows a corner note with what they want.
+-// FLIP - Hunting Permits.esp's global FLIP_TrophyHave (0x830) = how many of those the smith you look at would buy (the
+-// line shows while it's 1 or more); FLIP_Native.SellTrophies() (the line's end fragment) sells them and returns the gold.
++// when you first meet them and stays 7 days for that smith (FlipDemand, cosave 'DMND').
++// Dec 9b (user): no corner note. The line ("I have some hunting trophies to sell.", a smith with the hold's permit)
++// always shows and opens a list: 5 lines (FLIP_TrophyPick0-4) named here per smith, "Troll Skull [Hot x2]" first, and
++// "Never mind."; picking one = FLIP_Native.SellTrophySlot(i): all of it you carry sold, or "You don't have any ...".
+ // =====================================================================================================================
+ namespace FlipDemand {
+ 	namespace {
+@@ -3413,10 +3413,10 @@ namespace FlipTrophy {
+ 		std::unordered_map<RE::FormID, std::int32_t> g_price;   // runtime form id -> septims each
+ 		std::vector<RE::FormID> g_pool;                          // the priced ones, in ini order
+ 		std::unordered_map<RE::FormID, std::int32_t> g_bought;  // bought and not yet sold back / used
+-		std::vector<RE::TESForm*> g_permits;
+ 		RE::TESGlobal* g_have = nullptr;
+ 		RE::TESFaction* g_job = nullptr;
+ 		RE::ActorHandle g_last;
++		std::array<RE::TESTopic*, 5> g_topics{};   // Hunting Permits' list lines (FLIP_TrophyPick0-4), named per smith
+ 
+ 		// the blacksmiths of the dialogue line (add_trade.py): JobBlacksmithFaction or the named ones
+ 		bool Smith(RE::Actor* a_npc) {
+@@ -3438,26 +3438,29 @@ namespace FlipTrophy {
+ 			const auto it = g_bought.find(a_id);
+ 			return (std::max)(0, Carried(a_pc, a_id) - (it == g_bought.end() ? 0 : it->second));
+ 		}
+-		// FLIP_TrophyHave = how many of what this smith wants you could sell (0 for anyone else)
+-		void SetHave(RE::Actor* a_npc) {
+-			auto* pc = PC();
+-			if (!g_have || !pc) return;
+-			std::int32_t n = 0;
+-			if (Smith(a_npc)) {
+-				g_last = a_npc->GetHandle();
+-				for (auto id : Wanted(a_npc)) n += Sellable(pc, id);
+-			}
+-			g_have->value = static_cast<float>(n);
+-		}
+-		bool Permit(RE::PlayerCharacter* a_pc) {
+-			for (auto* p : g_permits)
+-				if (p && Carried(a_pc, p->GetFormID()) > 0) return true;
+-			return false;
+-		}
+ 		std::string Name(RE::FormID a_id) {
+ 			auto* f = RE::TESForm::LookupByID(a_id);
+ 			return f && f->GetName() ? f->GetName() : "";
+ 		}
++		// Dec 9b (user): the list lines read what this smith wants now, the hot one first: "Troll Skull [Hot x2]"
++		void SetNames(RE::Actor* a_npc) {
++			const auto w = Wanted(a_npc);
++			for (std::size_t i = 0; i < g_topics.size(); ++i)
++				if (g_topics[i]) {
++					const std::string t = i < w.size() ? Name(w[i]) + (i == 0 ? std::format(" [Hot x{}]", static_cast<int>(g_bonus)) : "") : "-";
++					g_topics[i]->fullName = t.c_str();
++				}
++		}
++		// FLIP_TrophyHave = 1 while you look at a smith (the line itself checks the permit)
++		void SetHave(RE::Actor* a_npc) {
++			if (!g_have) return;
++			const bool smith = Smith(a_npc);
++			if (smith) {
++				g_last = a_npc->GetHandle();
++				SetNames(a_npc);
++			}
++			g_have->value = smith ? 1.f : 0.f;
++		}
+ 		class Sink :
+ 			public RE::BSTEventSink<RE::TESContainerChangedEvent>,
+ 			public RE::BSTEventSink<SKSE::CrosshairRefEvent>,
+@@ -3480,23 +3483,14 @@ namespace FlipTrophy {
+ 					if (auto* a = e->crosshairRef->As<RE::Actor>()) SetHave(a);
+ 				return Ctl::kContinue;
+ 			}
+-			// talking to a smith while you carry a hunting permit: a corner note with what they want this week
++			// talking to a smith: the list lines get that smith's names (no corner note, user Dec 9b)
+ 			Ctl ProcessEvent(const RE::MenuOpenCloseEvent* e, RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override {
+ 				if (!e || !e->opening || e->menuName != RE::DialogueMenu::MENU_NAME) return Ctl::kContinue;
+ 				SKSE::GetTaskInterface()->AddTask([] {
+ 					auto* mtm = RE::MenuTopicManager::GetSingleton();
+ 					auto ref = mtm ? mtm->speaker.get() : RE::NiPointer<RE::TESObjectREFR>();
+ 					auto* npc = ref ? ref->As<RE::Actor>() : nullptr;
+-					auto* pc = PC();
+-					if (!pc || !Smith(npc)) return;
+-					SetHave(npc);
+-					if (!Permit(pc)) return;
+-					const auto w = Wanted(npc);
+-					if (w.empty()) return;
+-					std::string s = "Wants trophies: ";
+-					for (std::size_t i = 0; i < w.size(); ++i) s += (i ? ", " : "") + Name(w[i]);
+-					s += std::format(" ({} x{})", Name(w[0]), static_cast<int>(g_bonus));
+-					RE::DebugNotification(s.c_str());
++					if (Smith(npc)) SetHave(npc);
+ 				});
+ 				return Ctl::kContinue;
+ 			}
+@@ -3531,6 +3525,29 @@ namespace FlipTrophy {
+ 		return gold;
+ 	}
+ 
++	// FLIP_Native.SellTrophySlot(i): all you carry (not bought) of the speaker's i-th wanted part; returns the gold
++	std::int32_t SellSlot(std::int32_t a_slot) {
++		auto* pc = PC();
++		auto* mtm = RE::MenuTopicManager::GetSingleton();
++		auto ref = mtm ? mtm->speaker.get() : RE::NiPointer<RE::TESObjectREFR>();
++		auto* npc = ref ? ref->As<RE::Actor>() : nullptr;
++		if (!g_on || !pc || !Smith(npc)) return 0;
++		const auto w = Wanted(npc);
++		if (a_slot < 0 || a_slot >= static_cast<std::int32_t>(w.size())) return 0;
++		const auto id = w[a_slot];
++		const auto n = Sellable(pc, id);
++		auto* obj = RE::TESForm::LookupByID<RE::TESBoundObject>(id);
++		if (n <= 0 || !obj) {
++			RE::DebugNotification(std::format("You don't have any {}", Name(id)).c_str());
++			return 0;
++		}
++		pc->RemoveItem(obj, n, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
++		const auto gold = static_cast<std::int32_t>(std::lround(static_cast<float>(g_price[id]) * n * (a_slot == 0 ? g_bonus : 1.f)));
++		RE::DebugNotification(std::format("Sold {} {}", n, Name(id)).c_str());
++		logger::info("FlipTrophy: sold {} {} to {} for {}", n, Name(id), npc->GetName(), gold);
++		return gold;
++	}
++
+ 	void OnGameLoaded() { if (g_on && g_have) g_have->value = 0.f; }
+ 
+ 	void Save(SKSE::SerializationInterface* a_intfc) {
+@@ -3577,15 +3594,14 @@ namespace FlipTrophy {
+ 				g_pool.push_back(f->GetFormID());
+ 			}
+ 		}
+-		for (RE::FormID p : { 0x870, 0x875, 0x873, 0x879, 0x878, 0x874, 0x876, 0x877, 0x87A })
+-			if (auto* f = RE::TESDataHandler::GetSingleton()->LookupForm(p, "Simple Hunting Overhaul.esp")) g_permits.push_back(f);
+ 		g_have = Lookup<RE::TESGlobal>(0x830, "FLIP - Hunting Permits.esp");
+ 		g_job = Lookup<RE::TESFaction>(0x5091D, "Skyrim.esm");
++		for (std::size_t i = 0; i < g_topics.size(); ++i) g_topics[i] = Lookup<RE::TESTopic>(static_cast<RE::FormID>(0x852 + i), "FLIP - Hunting Permits.esp");
+ 		RE::ScriptEventSourceHolder::GetSingleton()->AddEventSink<RE::TESContainerChangedEvent>(Sink::Get());
+ 		SKSE::GetCrosshairRefEventSource()->AddEventSink(Sink::Get());
+ 		RE::UI::GetSingleton()->AddEventSink<RE::MenuOpenCloseEvent>(Sink::Get());
+-		logger::info("FlipTrophy: {} trophies priced, {} a smith, bonus x{}, permits {}, have-global {}", g_pool.size(), g_kinds, g_bonus,
+-			g_permits.size(), g_have != nullptr);
++		logger::info("FlipTrophy: {} trophies priced, {} a smith, bonus x{}, list lines {}, have-global {}", g_pool.size(), g_kinds, g_bonus,
++			std::count_if(g_topics.begin(), g_topics.end(), [](auto* t) { return t != nullptr; }), g_have != nullptr);
+ 	}
+ }
+ 
+@@ -3593,9 +3609,11 @@ namespace FlipTrophy {
+ // Fish (Dec 9, user):
+ //  - Food vendors (a merchant whose faction buys food: VendorItemFood) buy whole raw fish (Fishing CC "Raw ..."; never
+ //    fillets, chopped or cooked ones) through a dialogue line: each takes SellKinds (5) kinds this week, one of them at
+-//    BonusMult (x3). Talking to one shows a corner note with what they want. Sold fish are gone (not in their stock),
+-//    bought ones don't count (cosave 'FSHB'). FLIP - Hunting Permits.esp's FLIP_FishHave (0x840) = how many the one
+-//    you look at would buy (the line shows from 1); FLIP_Native.SellFish() = the line's end fragment.
++//    BonusMult (x3). Sold fish are gone (not in their stock), bought ones don't count (cosave 'FSHB').
++//    Dec 9b: FLIP_FishHave (0x840) = 1 while you look at a food vendor, so the line always shows there; it opens a list
++//    (FLIP_FishPick0-4 named per vendor, "Salmon [Hot x3]" first, + "Never mind.") -> FLIP_Native.SellFishSlot(i).
++//  - Dec 9b: Fishing Preview (installed) hands each catch over in a gift menu from its own actor: taking from it counts
++//    as a rod catch (x3), and when that menu closes whatever is left in it (the rest of a stack) goes into your pack.
+ //  - Every fish caught with a rod comes in CatchMult (3) copies (Tight Lines' extra catch too).
+ //  - A catch that holds several of one item (10 empty bottles) used to leave all but one on the ground (the CC script
+ //    PlaceAtMe's the catch and adds only one copy): once the catch screen is over, the loose copies it made around you
+@@ -3616,6 +3634,11 @@ namespace FlipFish {
+ 		RE::BGSKeyword* g_food = nullptr;
+ 		RE::BGSListForm* g_rods = nullptr;
+ 		std::atomic<bool> g_sweeping{ false };
++		std::array<RE::TESTopic*, 5> g_topics{};   // Hunting Permits' list lines (FLIP_FishPick0-4), named per vendor
++		RE::FormID g_preview = 0;                  // Fishing Preview's FishingPreviewActorRef (the catch's gift menu)
++		std::chrono::steady_clock::time_point g_catchUntil{};
++		bool RecentCatch() { return std::chrono::steady_clock::now() < g_catchUntil; }
++		void MarkCatch() { g_catchUntil = std::chrono::steady_clock::now() + std::chrono::seconds(6); }
+ 
+ 		bool FoodVendor(RE::Actor* a_npc) {
+ 			auto* f = a_npc && !a_npc->IsPlayerRef() ? a_npc->GetVendorFaction() : nullptr;
+@@ -3637,20 +3660,32 @@ namespace FlipFish {
+ 			const auto it = g_bought.find(a_id);
+ 			return (std::max)(0, Carried(a_pc, a_id) - (it == g_bought.end() ? 0 : it->second));
+ 		}
+-		void SetHave(RE::Actor* a_npc) {
+-			auto* pc = PC();
+-			if (!g_have || !pc) return;
+-			std::int32_t n = 0;
+-			if (FoodVendor(a_npc))
+-				for (auto id : Wanted(a_npc)) n += Sellable(pc, id);
+-			g_have->value = static_cast<float>(n);
+-		}
+ 		std::string Name(RE::FormID a_id) {
+ 			auto* f = RE::TESForm::LookupByID(a_id);
+ 			std::string n = f && f->GetName() ? f->GetName() : "";
+ 			if (n.starts_with("Raw ")) n.erase(0, 4);
+ 			return n;
+ 		}
++		// Dec 9b (user): the line always shows at a food vendor (FLIP_FishHave = 1 while you look at one) and its list
++		// lines read what they want now, the hot one first: "Salmon [Hot x3]"
++		void SetHave(RE::Actor* a_npc) {
++			if (!g_have) return;
++			const bool vendor = FoodVendor(a_npc);
++			if (vendor) {
++				const auto w = Wanted(a_npc);
++				for (std::size_t i = 0; i < g_topics.size(); ++i)
++					if (g_topics[i]) {
++						const std::string t = i < w.size() ? Name(w[i]) + (i == 0 ? std::format(" [Hot x{}]", static_cast<int>(g_bonus)) : "") : "-";
++						g_topics[i]->fullName = t.c_str();
++					}
++			}
++			g_have->value = vendor ? 1.f : 0.f;
++		}
++		bool RodOut(RE::PlayerCharacter* a_pc) {
++			for (bool left : { false, true })
++				if (auto* w = a_pc->GetEquippedObject(left); w && g_rods && g_rods->HasForm(w)) return true;
++			return false;
++		}
+ 		bool Catching(RE::PlayerCharacter* a_pc) {
+ 			auto* cm = RE::ControlMap::GetSingleton();
+ 			if (!cm || cm->IsMovementControlsEnabled() || !g_rods) return false;
+@@ -3719,6 +3754,22 @@ namespace FlipFish {
+ 			Ctl ProcessEvent(const RE::TESContainerChangedEvent* e, RE::BSTEventSource<RE::TESContainerChangedEvent>*) override {
+ 				if (!e || e->itemCount <= 0) return Ctl::kContinue;
+ 				const bool fish = g_price.contains(e->baseObj);
++				// Dec 9b: Fishing Preview hands the catch over in a gift menu (its actor -> you): that's a rod catch
++				if (g_preview && e->oldContainer == g_preview && e->newContainer == 0x14) {
++					MarkCatch();
++					if (fish && g_mult > 1.f) {
++						const RE::FormID base = e->baseObj;
++						const auto more = static_cast<std::int32_t>(std::lround(e->itemCount * (g_mult - 1.f)));
++						SKSE::GetTaskInterface()->AddTask([base, more] {
++							auto* pc = PC();
++							auto* obj = RE::TESForm::LookupByID<RE::TESBoundObject>(base);
++							if (!pc || !obj || more <= 0) return;
++							g_skip[base] += more;
++							pc->AddObjectToContainer(obj, nullptr, more, nullptr);
++						});
++					}
++					return Ctl::kContinue;
++				}
+ 				if (fish && RE::UI::GetSingleton()->IsMenuOpen(RE::BarterMenu::MENU_NAME) && (e->newContainer == 0x14 || e->oldContainer == 0x14)) {
+ 					auto& b = g_bought[e->baseObj];
+ 					if (e->newContainer == 0x14) b += e->itemCount;
+@@ -3735,14 +3786,16 @@ namespace FlipFish {
+ 				SKSE::GetTaskInterface()->AddTask([base, n, fish] {
+ 					auto* pc = PC();
+ 					auto* obj = RE::TESForm::LookupByID<RE::TESBoundObject>(base);
+-					if (!pc || !obj || AnyMenu()) return;
+-					if (Catching(pc)) {
++					if (!pc || !obj) return;
++					if (Catching(pc) || RecentCatch()) {   // a rod catch (or Tight Lines' double catch right after one)
+ 						if (fish && g_mult > 1.f) {
+ 							const auto more = static_cast<std::int32_t>(std::lround(n * (g_mult - 1.f)));
+ 							g_skip[base] += more;
+ 							pc->AddObjectToContainer(obj, nullptr, more, nullptr);
+ 						}
+ 						Sweep(base);
++					} else if (AnyMenu() || RodOut(pc)) {
++						return;   // not grabbed by hand
+ 					} else if (fish) {
+ 						static std::mt19937 rng{ std::random_device{}() };
+ 						const float roll = std::uniform_real_distribution<float>(0.f, 100.f)(rng);
+@@ -3760,19 +3813,32 @@ namespace FlipFish {
+ 				return Ctl::kContinue;
+ 			}
+ 			Ctl ProcessEvent(const RE::MenuOpenCloseEvent* e, RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override {
+-				if (!e || !e->opening || e->menuName != RE::DialogueMenu::MENU_NAME) return Ctl::kContinue;
++				if (!e) return Ctl::kContinue;
++				// Dec 9b (user: the whole catch, not one of it): when Fishing Preview's gift menu closes, everything still
++				// in its actor (the rest of a stack you didn't take) goes into your pack - fish x3 like the rest
++				if (!e->opening && e->menuName == RE::GiftMenu::MENU_NAME && g_preview) {
++					SKSE::GetTaskInterface()->AddTask([] {
++						auto* pc = PC();
++						auto* prev = RE::TESForm::LookupByID<RE::Actor>(g_preview);
++						if (!pc || !prev) return;
++						std::vector<std::pair<RE::TESBoundObject*, std::int32_t>> left;
++						for (auto& [obj, data] : prev->GetInventory())
++							if (obj && data.first > 0 && !data.second->IsWorn() && !obj->IsGold()) left.emplace_back(obj, data.first);
++						if (left.empty()) return;
++						MarkCatch();
++						for (auto& [obj, n] : left) {
++							prev->RemoveItem(obj, n, RE::ITEM_REMOVE_REASON::kStoreInContainer, nullptr, pc);
++							logger::info("FlipFish: {} x{} left in the catch preview put in your pack", obj->GetName(), n);
++						}
++					});
++					return Ctl::kContinue;
++				}
++				if (!e->opening || e->menuName != RE::DialogueMenu::MENU_NAME) return Ctl::kContinue;
+ 				SKSE::GetTaskInterface()->AddTask([] {
+ 					auto* mtm = RE::MenuTopicManager::GetSingleton();
+ 					auto ref = mtm ? mtm->speaker.get() : RE::NiPointer<RE::TESObjectREFR>();
+ 					auto* npc = ref ? ref->As<RE::Actor>() : nullptr;
+-					if (!FoodVendor(npc)) return;
+-					SetHave(npc);
+-					const auto w = Wanted(npc);
+-					if (w.empty()) return;
+-					std::string s = "Buys fish: ";
+-					for (std::size_t i = 0; i < w.size(); ++i) s += (i ? ", " : "") + Name(w[i]);
+-					s += std::format(" ({} x{})", Name(w[0]), static_cast<int>(g_bonus));
+-					RE::DebugNotification(s.c_str());
++					if (FoodVendor(npc)) SetHave(npc);   // names the list lines (no corner note, user Dec 9b)
+ 				});
+ 				return Ctl::kContinue;
+ 			}
+@@ -3807,6 +3873,29 @@ namespace FlipFish {
+ 		return gold;
+ 	}
+ 
++	// FLIP_Native.SellFishSlot(i): all you carry (not bought) of the speaker's i-th wanted fish; returns the gold
++	std::int32_t SellSlot(std::int32_t a_slot) {
++		auto* pc = PC();
++		auto* mtm = RE::MenuTopicManager::GetSingleton();
++		auto ref = mtm ? mtm->speaker.get() : RE::NiPointer<RE::TESObjectREFR>();
++		auto* npc = ref ? ref->As<RE::Actor>() : nullptr;
++		if (!g_on || !pc || !FoodVendor(npc)) return 0;
++		const auto w = Wanted(npc);
++		if (a_slot < 0 || a_slot >= static_cast<std::int32_t>(w.size())) return 0;
++		const auto id = w[a_slot];
++		const auto n = Sellable(pc, id);
++		auto* obj = RE::TESForm::LookupByID<RE::TESBoundObject>(id);
++		if (n <= 0 || !obj) {
++			RE::DebugNotification(std::format("You don't have any {}", Name(id)).c_str());
++			return 0;
++		}
++		pc->RemoveItem(obj, n, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
++		const auto gold = static_cast<std::int32_t>(std::lround(static_cast<float>(g_price[id]) * n * (a_slot == 0 ? g_bonus : 1.f)));
++		RE::DebugNotification(std::format("Sold {} {}", n, Name(id)).c_str());
++		logger::info("FlipFish: sold {} {} to {} for {}", n, Name(id), npc->GetName(), gold);
++		return gold;
++	}
++
+ 	void Save(SKSE::SerializationInterface* a_intfc) {
+ 		if (!g_on || !a_intfc->OpenRecord('FSHB', 1)) return;
+ 		const auto n = static_cast<std::uint32_t>(g_bought.size());
+@@ -3854,11 +3943,13 @@ namespace FlipFish {
+ 		g_have = Lookup<RE::TESGlobal>(0x840, "FLIP - Hunting Permits.esp");
+ 		g_food = Lookup<RE::BGSKeyword>(0x8CDEA, "Skyrim.esm");
+ 		g_rods = Lookup<RE::BGSListForm>(0x843, "ccBGSSSE001-Fish.esm");
++		for (std::size_t i = 0; i < g_topics.size(); ++i) g_topics[i] = Lookup<RE::TESTopic>(static_cast<RE::FormID>(0x858 + i), "FLIP - Hunting Permits.esp");
++		if (auto* f = RE::TESDataHandler::GetSingleton()->LookupForm(0x803, "FishingPreview.esp")) g_preview = f->GetFormID();
+ 		RE::ScriptEventSourceHolder::GetSingleton()->AddEventSink<RE::TESContainerChangedEvent>(Sink::Get());
+ 		SKSE::GetCrosshairRefEventSource()->AddEventSink(Sink::Get());
+ 		RE::UI::GetSingleton()->AddEventSink<RE::MenuOpenCloseEvent>(Sink::Get());
+-		logger::info("FlipFish: {} fish ({} sold), catch x{}, have-global {}, food keyword {}", g_price.size(), g_sold.size(), g_mult,
+-			g_have != nullptr, g_food != nullptr);
++		logger::info("FlipFish: {} fish ({} sold), catch x{}, have-global {}, food keyword {}, preview actor {:X}", g_price.size(), g_sold.size(),
++			g_mult, g_have != nullptr, g_food != nullptr, g_preview);
+ 	}
+ }
+ 
+@@ -3872,12 +3963,16 @@ namespace FlipNatives {
+ 		std::int32_t ToolWear(RE::StaticFunctionTag*, RE::TESForm* a_tool) { return FlipTools::Wear(a_tool); }
+ 		std::int32_t SellTrophies(RE::StaticFunctionTag*) { return FlipTrophy::Sell(); }
+ 		std::int32_t SellFish(RE::StaticFunctionTag*) { return FlipFish::Sell(); }
++		std::int32_t SellTrophySlot(RE::StaticFunctionTag*, std::int32_t a_slot) { return FlipTrophy::SellSlot(a_slot); }
++		std::int32_t SellFishSlot(RE::StaticFunctionTag*, std::int32_t a_slot) { return FlipFish::SellSlot(a_slot); }
+ 	}
+ 	bool Register(RE::BSScript::IVirtualMachine* a_vm) {
+ 		a_vm->RegisterFunction("ToolLevel", "FLIP_Native", ToolLevel);
+ 		a_vm->RegisterFunction("ToolWear", "FLIP_Native", ToolWear);
+ 		a_vm->RegisterFunction("SellTrophies", "FLIP_Native", SellTrophies);
+ 		a_vm->RegisterFunction("SellFish", "FLIP_Native", SellFish);
++		a_vm->RegisterFunction("SellTrophySlot", "FLIP_Native", SellTrophySlot);
++		a_vm->RegisterFunction("SellFishSlot", "FLIP_Native", SellFishSlot);
+ 		return true;
+ 	}
+ }
+diff --git a/src/FlipNative.h b/src/FlipNative.h
+index c705ab4..861fe26 100644
+--- a/src/FlipNative.h
++++ b/src/FlipNative.h
+@@ -98,6 +98,7 @@ namespace FlipTrophy {
+ 	void Init();
+ 	void OnGameLoaded();
+ 	std::int32_t Sell();
++	std::int32_t SellSlot(std::int32_t a_slot);
+ 	void Save(SKSE::SerializationInterface* a_intfc);
+ 	void Load(SKSE::SerializationInterface* a_intfc, std::uint32_t a_length);
+ 	void Revert();
+@@ -107,6 +108,7 @@ namespace FlipTrophy {
+ namespace FlipFish {
+ 	void Init();
+ 	std::int32_t Sell();
++	std::int32_t SellSlot(std::int32_t a_slot);
+ 	void Save(SKSE::SerializationInterface* a_intfc);
+ 	void Load(SKSE::SerializationInterface* a_intfc, std::uint32_t a_length);
+ 	void Revert();

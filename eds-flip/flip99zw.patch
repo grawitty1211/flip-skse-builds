@@ -1,0 +1,57 @@
+diff --git a/src/main.cpp b/src/main.cpp
+index 10cc294..4ce2bdd 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -13,16 +13,52 @@
+ #include "FlipCompass.h"
+ #include "FlipLoot.h"
+ #include "FlipNative.h"
++#include <filesystem>
+ 
+ using namespace RE::BSScript;
+ using namespace SKSE;
+ using namespace SKSE::log;
+ using namespace SKSE::stl;
+ 
++// FLIP Dec 9: one-time copy of the game's code section (it is locked on disk, open only while the game runs), so the
++// perk menu's star placement and unlock code can be read. Written once, next to the other SKSE plugin files.
++static void FlipDumpCode()
++{
++	try {
++		const std::filesystem::path out = "Data/SKSE/Plugins/FLIP_CodeDump/text.bin";
++		if (std::filesystem::exists(out)) {
++			return;
++		}
++		const auto base = REL::Module::get().base();
++		const auto* b = reinterpret_cast<const std::uint8_t*>(base);
++		const auto nt = *reinterpret_cast<const std::uint32_t*>(b + 0x3C);
++		const auto nsec = *reinterpret_cast<const std::uint16_t*>(b + nt + 6);
++		const auto optsz = *reinterpret_cast<const std::uint16_t*>(b + nt + 20);
++		const auto* sec = b + nt + 24 + optsz;
++		for (std::uint16_t i = 0; i < nsec; ++i, sec += 40) {
++			if (std::memcmp(sec, ".text", 6) != 0) {
++				continue;
++			}
++			const auto vsize = *reinterpret_cast<const std::uint32_t*>(sec + 8);
++			const auto rva = *reinterpret_cast<const std::uint32_t*>(sec + 12);
++			std::filesystem::create_directories(out.parent_path());
++			std::ofstream f(out, std::ios::binary);
++			const std::uint64_t hdr[3] = { static_cast<std::uint64_t>(base), rva, vsize };
++			f.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
++			f.write(reinterpret_cast<const char*>(b + rva), vsize);
++			logger::info("FLIP code dump: .text {:X} bytes at rva {:X}", vsize, rva);
++			return;
++		}
++	} catch (...) {
++		logger::error("FLIP code dump failed");
++	}
++}
++
+ static void SKSEMessageHandler(SKSE::MessagingInterface::Message* message)
+ {
+ 	switch (message->type) {
+ 	case SKSE::MessagingInterface::kDataLoaded:
++		FlipDumpCode();
+ 		Utility::GetSingleton()->LoadForms();
+ 		Settings::GetSingleton()->LoadINI();
+ 		Events::Init();

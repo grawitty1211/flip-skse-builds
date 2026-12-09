@@ -1,0 +1,344 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index 7bbd5f4..4da1522 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -3417,6 +3417,11 @@ namespace FlipTrophy {
+ 		RE::TESFaction* g_job = nullptr;
+ 		RE::ActorHandle g_last;
+ 		std::array<RE::TESTopic*, 5> g_topics{};   // Hunting Permits' list lines (FLIP_TrophyPick0-4), named per smith
++		std::array<RE::TESGlobal*, 5> g_slots{};   // FLIP_TrophySlot0-4 (0x870+): 1 = you carry that one (the pick's reply)
++		// Dec 9c: a smith in this hold takes trophies only with this hold's permit (Simple Hunting Overhaul); Solstheim
++		// (or a smith in no hold) any permit. Same holds / permits as add_trade.py's lines had.
++		constexpr RE::FormID kHolds[] = { 0x16772, 0x16770, 0x1676A, 0x1676C, 0x16769, 0x1676F, 0x1676E, 0x1676D, 0x1676B };
++		constexpr RE::FormID kPermits[] = { 0x870, 0x875, 0x873, 0x879, 0x878, 0x874, 0x876, 0x877, 0x87A };
+ 
+ 		// the blacksmiths of the dialogue line (add_trade.py): JobBlacksmithFaction or the named ones
+ 		bool Smith(RE::Actor* a_npc) {
+@@ -3451,15 +3456,32 @@ namespace FlipTrophy {
+ 					g_topics[i]->fullName = t.c_str();
+ 				}
+ 		}
+-		// FLIP_TrophyHave = 1 while you look at a smith (the line itself checks the permit)
++		std::int32_t Permit(RE::FormID a_local) {
++			auto* f = RE::TESDataHandler::GetSingleton()->LookupForm(a_local, "Simple Hunting Overhaul.esp");
++			auto* pc = PC();
++			return f && pc ? Carried(pc, f->GetFormID()) : 0;
++		}
++		bool PermitOK(RE::Actor* a_npc) {
++			for (auto* loc = a_npc ? a_npc->GetCurrentLocation() : nullptr; loc; loc = loc->parentLoc)
++				for (std::size_t h = 0; h < std::size(kHolds); ++h)
++					if (loc->GetFormID() == kHolds[h]) return Permit(kPermits[h]) > 0;
++			for (auto p : kPermits)
++				if (Permit(p) > 0) return true;
++			return false;
++		}
++		// FLIP_TrophyHave = you hold this smith's hold permit; FLIP_TrophySlot<i> = you carry their i-th wanted part
+ 		void SetHave(RE::Actor* a_npc) {
+ 			if (!g_have) return;
+-			const bool smith = Smith(a_npc);
++			auto* pc = PC();
++			const bool smith = pc && Smith(a_npc);
+ 			if (smith) {
+ 				g_last = a_npc->GetHandle();
+ 				SetNames(a_npc);
++				const auto w = Wanted(a_npc);
++				for (std::size_t i = 0; i < g_slots.size(); ++i)
++					if (g_slots[i]) g_slots[i]->value = i < w.size() && Sellable(pc, w[i]) > 0 ? 1.f : 0.f;
+ 			}
+-			g_have->value = smith ? 1.f : 0.f;
++			g_have->value = smith && PermitOK(a_npc) ? 1.f : 0.f;
+ 		}
+ 		class Sink :
+ 			public RE::BSTEventSink<RE::TESContainerChangedEvent>,
+@@ -3531,20 +3553,18 @@ namespace FlipTrophy {
+ 		auto* mtm = RE::MenuTopicManager::GetSingleton();
+ 		auto ref = mtm ? mtm->speaker.get() : RE::NiPointer<RE::TESObjectREFR>();
+ 		auto* npc = ref ? ref->As<RE::Actor>() : nullptr;
+-		if (!g_on || !pc || !Smith(npc)) return 0;
++		if (!g_on || !pc || !Smith(npc) || !PermitOK(npc)) return 0;   // the reply already said no permit
+ 		const auto w = Wanted(npc);
+ 		if (a_slot < 0 || a_slot >= static_cast<std::int32_t>(w.size())) return 0;
+ 		const auto id = w[a_slot];
+ 		const auto n = Sellable(pc, id);
+ 		auto* obj = RE::TESForm::LookupByID<RE::TESBoundObject>(id);
+-		if (n <= 0 || !obj) {
+-			RE::DebugNotification(std::format("You don't have any {}", Name(id)).c_str());
+-			return 0;
+-		}
++		if (n <= 0 || !obj) return 0;   // the reply already said you have none
+ 		pc->RemoveItem(obj, n, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
+ 		const auto gold = static_cast<std::int32_t>(std::lround(static_cast<float>(g_price[id]) * n * (a_slot == 0 ? g_bonus : 1.f)));
+ 		RE::DebugNotification(std::format("Sold {} {}", n, Name(id)).c_str());
+ 		logger::info("FlipTrophy: sold {} {} to {} for {}", n, Name(id), npc->GetName(), gold);
++		SetHave(npc);
+ 		return gold;
+ 	}
+ 
+@@ -3597,6 +3617,7 @@ namespace FlipTrophy {
+ 		g_have = Lookup<RE::TESGlobal>(0x830, "FLIP - Hunting Permits.esp");
+ 		g_job = Lookup<RE::TESFaction>(0x5091D, "Skyrim.esm");
+ 		for (std::size_t i = 0; i < g_topics.size(); ++i) g_topics[i] = Lookup<RE::TESTopic>(static_cast<RE::FormID>(0x852 + i), "FLIP - Hunting Permits.esp");
++		for (std::size_t i = 0; i < g_slots.size(); ++i) g_slots[i] = Lookup<RE::TESGlobal>(static_cast<RE::FormID>(0x870 + i), "FLIP - Hunting Permits.esp");
+ 		RE::ScriptEventSourceHolder::GetSingleton()->AddEventSink<RE::TESContainerChangedEvent>(Sink::Get());
+ 		SKSE::GetCrosshairRefEventSource()->AddEventSink(Sink::Get());
+ 		RE::UI::GetSingleton()->AddEventSink<RE::MenuOpenCloseEvent>(Sink::Get());
+@@ -3635,6 +3656,7 @@ namespace FlipFish {
+ 		RE::BGSListForm* g_rods = nullptr;
+ 		std::atomic<bool> g_sweeping{ false };
+ 		std::array<RE::TESTopic*, 5> g_topics{};   // Hunting Permits' list lines (FLIP_FishPick0-4), named per vendor
++		std::array<RE::TESGlobal*, 5> g_slots{};   // FLIP_FishSlot0-4 (0x875+): 1 = you carry that one
+ 		RE::FormID g_preview = 0;                  // Fishing Preview's FishingPreviewActorRef (the catch's gift menu)
+ 		std::chrono::steady_clock::time_point g_catchUntil{};
+ 		bool RecentCatch() { return std::chrono::steady_clock::now() < g_catchUntil; }
+@@ -3671,13 +3693,16 @@ namespace FlipFish {
+ 		void SetHave(RE::Actor* a_npc) {
+ 			if (!g_have) return;
+ 			const bool vendor = FoodVendor(a_npc);
+-			if (vendor) {
++			auto* pc = PC();
++			if (vendor && pc) {
+ 				const auto w = Wanted(a_npc);
+ 				for (std::size_t i = 0; i < g_topics.size(); ++i)
+ 					if (g_topics[i]) {
+ 						const std::string t = i < w.size() ? Name(w[i]) + (i == 0 ? std::format(" [Hot x{}]", static_cast<int>(g_bonus)) : "") : "-";
+ 						g_topics[i]->fullName = t.c_str();
+ 					}
++				for (std::size_t i = 0; i < g_slots.size(); ++i)
++					if (g_slots[i]) g_slots[i]->value = i < w.size() && Sellable(pc, w[i]) > 0 ? 1.f : 0.f;
+ 			}
+ 			g_have->value = vendor ? 1.f : 0.f;
+ 		}
+@@ -3885,14 +3910,12 @@ namespace FlipFish {
+ 		const auto id = w[a_slot];
+ 		const auto n = Sellable(pc, id);
+ 		auto* obj = RE::TESForm::LookupByID<RE::TESBoundObject>(id);
+-		if (n <= 0 || !obj) {
+-			RE::DebugNotification(std::format("You don't have any {}", Name(id)).c_str());
+-			return 0;
+-		}
++		if (n <= 0 || !obj) return 0;   // the reply already said you have none
+ 		pc->RemoveItem(obj, n, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
+ 		const auto gold = static_cast<std::int32_t>(std::lround(static_cast<float>(g_price[id]) * n * (a_slot == 0 ? g_bonus : 1.f)));
+ 		RE::DebugNotification(std::format("Sold {} {}", n, Name(id)).c_str());
+ 		logger::info("FlipFish: sold {} {} to {} for {}", n, Name(id), npc->GetName(), gold);
++		SetHave(npc);
+ 		return gold;
+ 	}
+ 
+@@ -3944,6 +3967,7 @@ namespace FlipFish {
+ 		g_food = Lookup<RE::BGSKeyword>(0x8CDEA, "Skyrim.esm");
+ 		g_rods = Lookup<RE::BGSListForm>(0x843, "ccBGSSSE001-Fish.esm");
+ 		for (std::size_t i = 0; i < g_topics.size(); ++i) g_topics[i] = Lookup<RE::TESTopic>(static_cast<RE::FormID>(0x858 + i), "FLIP - Hunting Permits.esp");
++		for (std::size_t i = 0; i < g_slots.size(); ++i) g_slots[i] = Lookup<RE::TESGlobal>(static_cast<RE::FormID>(0x875 + i), "FLIP - Hunting Permits.esp");
+ 		if (auto* f = RE::TESDataHandler::GetSingleton()->LookupForm(0x803, "FishingPreview.esp")) g_preview = f->GetFormID();
+ 		RE::ScriptEventSourceHolder::GetSingleton()->AddEventSink<RE::TESContainerChangedEvent>(Sink::Get());
+ 		SKSE::GetCrosshairRefEventSource()->AddEventSink(Sink::Get());
+@@ -3993,15 +4017,25 @@ namespace FlipNatives {
+ // nudge so the game takes the new speed at once. Native.ini [Slow] Enabled / Interact / Food / Ingredient / In / Out.
+ // =====================================================================================================================
+ namespace FlipSlow {
++	// Dec 9c rework (user: the slows must come back without the speed burst when the animation ends while a move key is
++	// held). Changes:
++	//  - our part of SpeedMult lives on its TEMPORARY modifier now (like the prefixes): Needs Tweaks' SpeedCheck takes any
++	//    PERMANENT SpeedMult modifier off as a "leak" on load / sleep / rest, and our saved amount then came back as a buff.
++	//    Cosave 'SLW2' (old 'SLOW' = a permanent amount NT already removed: ignored).
++	//  - the game re-reads the walking speed on a carry weight change; while the movement is animation driven (eat / drink
++	//    / potion animations) that re-read can stick with a wrong speed until you stop. We don't nudge while it's animation
++	//    driven, nudge once it isn't, and nudge again 0.3 s and 1 s after the last change ("settle"), with a log line.
++	//  - potions (Ultimate Animated Potions): Native.ini [Slow] Potion (0.40) for PotionSeconds (2.5).
+ 	namespace {
+ 		bool g_on = false;
+-		float g_fAct = 0.10f, g_fFood = 0.20f, g_fIngr = 0.40f, g_tauIn = 0.35f, g_tauOut = 0.5f;
++		float g_fAct = 0.10f, g_fFood = 0.20f, g_fIngr = 0.40f, g_fPot = 0.40f, g_potSecs = 2.5f, g_tauIn = 0.35f, g_tauOut = 0.5f;
+ 		std::atomic<float> g_act{ 1.f };
+ 		std::atomic<double> g_actAt{ 0.0 };
+ 		std::atomic<double> g_ingrAt{ -100.0 };
++		std::atomic<double> g_potAt{ -100.0 };
+ 		float g_cur = 1.f, g_applied = 0.f;
+-		double g_last = 0.0, g_scan = 0.0;
+-		bool g_eating = false;
++		double g_last = 0.0, g_scan = 0.0, g_settle1 = 0.0, g_settle2 = 0.0;
++		bool g_eating = false, g_pending = false, g_slowed = false;
+ 		RE::TESGlobal* g_iiBusy = nullptr;
+ 		std::unordered_map<RE::FormID, bool> g_easMgef;
+ 
+@@ -4024,22 +4058,39 @@ namespace FlipSlow {
+ 				if (ae && !ae->flags.any(RE::ActiveEffect::Flag::kInactive) && EasEffect(ae->GetBaseObject())) return true;
+ 			return false;
+ 		}
+-		void Apply(RE::PlayerCharacter* pc, float a_f) {
++		void Nudge(RE::PlayerCharacter* pc) {   // the game re-reads the speed on a weight change
++			auto* av = pc->AsActorValueOwner();
++			av->ModActorValue(RE::ActorValue::kCarryWeight, 0.01f);
++			av->ModActorValue(RE::ActorValue::kCarryWeight, -0.01f);
++		}
++		bool AnimDriven(RE::PlayerCharacter* pc) {   // the behaviour says the animation moves you (eat / drink / potion)
++			bool b = false;
++			return pc->GetGraphVariableBool("bAnimationDriven", b) && b;
++		}
++		float Moving(RE::PlayerCharacter* pc) {
++			RE::NiPoint3 v{};
++			pc->GetLinearVelocity(v);
++			return std::sqrt(v.x * v.x + v.y * v.y);
++		}
++		void Apply(RE::PlayerCharacter* pc, float a_f, double a_now) {
+ 			auto* av = pc->AsActorValueOwner();
+ 			const float base = av->GetActorValue(RE::ActorValue::kSpeedMult) - g_applied;
+ 			const float want = base > 1.f ? (a_f - 1.f) * base : 0.f;
+ 			const float d = want - g_applied;
+ 			if (std::abs(d) < 0.05f && !(want == 0.f && g_applied != 0.f)) return;
+-			av->ModActorValue(RE::ActorValue::kSpeedMult, d);
++			av->RestoreActorValue(RE::ACTOR_VALUE_MODIFIER::kTemporary, RE::ActorValue::kSpeedMult, d);   // adds to that modifier
+ 			g_applied = want;
+-			av->ModActorValue(RE::ActorValue::kCarryWeight, 0.01f);   // the game re-reads the speed on a weight change
+-			av->ModActorValue(RE::ActorValue::kCarryWeight, -0.01f);
++			if (AnimDriven(pc)) g_pending = true;
++			else Nudge(pc);
++			g_settle1 = a_now + 0.3;
++			g_settle2 = a_now + 1.0;
+ 		}
+-		struct IngrSink : RE::BSTEventSink<RE::TESEquipEvent> {
+-			static IngrSink* Get() { static IngrSink x; return &x; }
++		struct EquipSink : RE::BSTEventSink<RE::TESEquipEvent> {
++			static EquipSink* Get() { static EquipSink x; return &x; }
+ 			Ctl ProcessEvent(const RE::TESEquipEvent* e, RE::BSTEventSource<RE::TESEquipEvent>*) override {
+-				if (e && e->equipped && e->actor && e->actor->IsPlayerRef() && RE::TESForm::LookupByID<RE::IngredientItem>(e->baseObject))
+-					g_ingrAt = Now();
++				if (!e || !e->equipped || !e->actor || !e->actor->IsPlayerRef()) return Ctl::kContinue;
++				if (RE::TESForm::LookupByID<RE::IngredientItem>(e->baseObject)) g_ingrAt = Now();
++				else if (auto* a = RE::TESForm::LookupByID<RE::AlchemyItem>(e->baseObject); a && !a->IsFood() && !a->IsPoison()) g_potAt = Now();
+ 				return Ctl::kContinue;
+ 			}
+ 		};
+@@ -4054,6 +4105,8 @@ namespace FlipSlow {
+ 			g_fAct = static_cast<float>(ini.GetDoubleValue("Slow", "Interact", 0.10));
+ 			g_fFood = static_cast<float>(ini.GetDoubleValue("Slow", "Food", 0.20));
+ 			g_fIngr = static_cast<float>(ini.GetDoubleValue("Slow", "Ingredient", 0.40));
++			g_fPot = static_cast<float>(ini.GetDoubleValue("Slow", "Potion", 0.40));
++			g_potSecs = static_cast<float>(ini.GetDoubleValue("Slow", "PotionSeconds", 2.5));
+ 			g_tauIn = static_cast<float>(ini.GetDoubleValue("Slow", "In", 0.35));
+ 			g_tauOut = static_cast<float>(ini.GetDoubleValue("Slow", "Out", 0.5));
+ 		}
+@@ -4062,10 +4115,10 @@ namespace FlipSlow {
+ 			g_act = std::clamp(a_num, 0.02f, 1.f);
+ 			g_actAt = Now();
+ 		});
+-		RE::ScriptEventSourceHolder::GetSingleton()->AddEventSink<RE::TESEquipEvent>(IngrSink::Get());
++		RE::ScriptEventSourceHolder::GetSingleton()->AddEventSink<RE::TESEquipEvent>(EquipSink::Get());
+ 		g_iiBusy = Lookup<RE::TESGlobal>(0xAA13, "ImmersiveInteractions.esp");
+-		logger::info("FlipSlow: on - interactions {:.0f}%, eating / drinking {:.0f}%, ingredients {:.0f}% (II busy global {})", g_fAct * 100.f,
+-			g_fFood * 100.f, g_fIngr * 100.f, g_iiBusy ? "found" : "missing");
++		logger::info("FlipSlow: on - eating / drinking {:.0f}%, ingredients {:.0f}%, potions {:.0f}% for {:.1f} s, interactions {:.0f}% (II busy global {})",
++			g_fFood * 100.f, g_fIngr * 100.f, g_fPot * 100.f, g_potSecs, g_fAct * 100.f, g_iiBusy ? "found" : "missing");
+ 	}
+ 
+ 	void Tick() {
+@@ -4081,29 +4134,54 @@ namespace FlipSlow {
+ 			g_eating = Eating(pc);
+ 		}
+ 		float tgt = 1.f;
++		const char* why = "";
+ 		if (g_act.load() < 1.f) {
+ 			if (now - g_actAt.load() > 60.0) g_act = 1.f;  // a Begin without its End: let go
+-			else tgt = std::min(tgt, g_act.load());
++			else { tgt = std::min(tgt, g_act.load()); why = "interaction"; }
+ 		}
+-		if (g_eating) tgt = std::min(tgt, g_fFood);
++		if (g_eating && g_fFood < tgt) { tgt = g_fFood; why = "eating / drinking"; }
+ 		const double ia = now - g_ingrAt.load();
+-		if (ia >= 0.0 && ia < 6.0 && (ia < 1.2 || (g_iiBusy && g_iiBusy->value != 0.f))) tgt = std::min(tgt, g_fIngr);
++		if (ia >= 0.0 && ia < 6.0 && (ia < 1.2 || (g_iiBusy && g_iiBusy->value != 0.f)) && g_fIngr < tgt) { tgt = g_fIngr; why = "ingredient"; }
++		const double pa = now - g_potAt.load();
++		if (pa >= 0.0 && pa < g_potSecs && g_fPot < tgt) { tgt = g_fPot; why = "potion"; }
++		if (tgt < 1.f && !g_slowed) {
++			g_slowed = true;
++			logger::info("FlipSlow: slow for {} to {:.0f}% (SpeedMult {:.1f}, moving {:.0f})", why, tgt * 100.f,
++				pc->AsActorValueOwner()->GetActorValue(RE::ActorValue::kSpeedMult), Moving(pc));
++		} else if (tgt >= 1.f && g_slowed && g_cur >= 1.f) {
++			g_slowed = false;
++		}
+ 		const float tau = tgt < g_cur ? g_tauIn : g_tauOut;
+ 		g_cur += (tgt - g_cur) * (1.f - std::exp(-dt / std::max(0.01f, tau)));
+ 		if (std::abs(g_cur - 1.f) < 0.002f && tgt >= 1.f) g_cur = 1.f;
+-		Apply(pc, g_cur);
++		Apply(pc, g_cur, now);
++		const bool anim = AnimDriven(pc);
++		if (g_pending && !anim) {
++			g_pending = false;
++			Nudge(pc);
++		}
++		for (double* t : { &g_settle1, &g_settle2 })
++			if (*t > 0.0 && now >= *t) {
++				*t = 0.0;
++				if (anim) { g_pending = true; continue; }
++				Nudge(pc);
++				if (g_applied == 0.f)
++					logger::info("FlipSlow: settled (SpeedMult {:.1f}, ours {:.2f}, moving {:.0f})",
++						pc->AsActorValueOwner()->GetActorValue(RE::ActorValue::kSpeedMult), g_applied, Moving(pc));
++			}
+ 	}
+ 
+ 	void Save(SKSE::SerializationInterface* a_intfc) {
+-		if (a_intfc->OpenRecord('SLOW', 1)) a_intfc->WriteRecordData(g_applied);
++		if (a_intfc->OpenRecord('SLW2', 1)) a_intfc->WriteRecordData(g_applied);
+ 	}
+ 	void Load(SKSE::SerializationInterface* a_intfc, std::uint32_t a_length) {
+ 		float v = 0.f;
+ 		if (a_length == sizeof(v) && a_intfc->ReadRecordData(v)) g_applied = v;
+ 		g_cur = 1.f;   // eases back from where the save left the speed: Apply removes the rest
+ 		g_act = 1.f;
++		g_settle1 = g_settle2 = 0.0;
+ 	}
+-	void Revert() { g_applied = 0.f; g_cur = 1.f; g_act = 1.f; }
++	void Revert() { g_applied = 0.f; g_cur = 1.f; g_act = 1.f; g_pending = false; g_slowed = false; g_settle1 = g_settle2 = 0.0; }
+ }
+ 
+ // =====================================================================================================================
+diff --git a/src/Prefix.cpp b/src/Prefix.cpp
+index 500ad5f..b75afe7 100644
+--- a/src/Prefix.cpp
++++ b/src/Prefix.cpp
+@@ -590,7 +590,7 @@ namespace Prefix {
+ 			// Dec 9: accessories' move speed, our part of SpeedMult (points of 100); a weight nudge makes the game take it now
+ 			const float mv = g_enabled ? g_accMove : 0.0f;
+ 			if (std::abs(mv - g_move) > 0.0001f) {
+-				av->ModActorValue(RE::ActorValue::kSpeedMult, mv - g_move);
++				av->RestoreActorValue(RE::ACTOR_VALUE_MODIFIER::kTemporary, RE::ActorValue::kSpeedMult, mv - g_move);   // Dec 9c: temporary (NT clears permanent)
+ 				g_move = mv;
+ 				av->ModActorValue(RE::ActorValue::kCarryWeight, 0.01f);
+ 				av->ModActorValue(RE::ActorValue::kCarryWeight, -0.01f);
+@@ -1196,14 +1196,14 @@ namespace Prefix {
+ 			if (a_intfc->OpenRecord(kRecord, 2)) a_intfc->WriteRecordData(g_applied.data(), sizeof(g_applied));
+ 			if (a_intfc->OpenRecord('PAPS', 1)) a_intfc->WriteRecordData(g_school.data(), sizeof(g_school));  // staff school slots
+ 			if (a_intfc->OpenRecord('PASP', 1)) a_intfc->WriteRecordData(g_spd.data(), sizeof(g_spd));        // weapon speed
+-			if (a_intfc->OpenRecord('PAMV', 1)) a_intfc->WriteRecordData(g_move);                           // accessories' move speed
++			if (a_intfc->OpenRecord('PAM2', 1)) a_intfc->WriteRecordData(g_move);                           // accessories' move speed (temporary modifier)
+ 			FlipSave::Save(a_intfc);  // same cosave id, record 'STOK'
+ 			FlipTorch::Save(a_intfc);  // record 'TRCH'
+ 			FlipLoot::Save(a_intfc);   // record 'ALPK'
+ 			FlipPace::Save(a_intfc);   // 'WPCE'
+ 			FlipOutfit::Save(a_intfc); // 'WUOS'
+ 			FlipFav::Save(a_intfc);    // 'FAVS'
+-			FlipSlow::Save(a_intfc);   // 'SLOW'
++			FlipSlow::Save(a_intfc);   // 'SLW2' (Dec 9c: temporary modifier; old 'SLOW' ignored)
+ 			FlipDisease::Save(a_intfc); // 'DISB'
+ 			FlipTrophy::Save(a_intfc);  // 'TRPH'
+ 			FlipFish::Save(a_intfc);    // 'FSHB'
+@@ -1219,7 +1219,7 @@ namespace Prefix {
+ 				}
+ 				else if (type == 'PAPS' && length == sizeof(g_school)) a_intfc->ReadRecordData(g_school.data(), sizeof(g_school));
+ 				else if (type == 'PASP' && length == sizeof(g_spd)) a_intfc->ReadRecordData(g_spd.data(), sizeof(g_spd));
+-				else if (type == 'PAMV' && length == sizeof(g_move)) a_intfc->ReadRecordData(g_move);
++				else if (type == 'PAM2' && length == sizeof(g_move)) a_intfc->ReadRecordData(g_move);   // old 'PAMV' (permanent, NT clears it): ignored
+ 				else if (type == 'STOK') FlipSave::Load(a_intfc, version, length);
+ 				else if (type == 'TRCH') FlipTorch::Load(a_intfc, length);
+ 				else if (type == 'CMPS') FlipTorch::LoadCompass(a_intfc, length);
+@@ -1227,7 +1227,7 @@ namespace Prefix {
+ 				else if (type == 'WPCE') FlipPace::Load(a_intfc, length);
+ 				else if (type == 'WUOS') FlipOutfit::Load(a_intfc, length);
+ 				else if (type == 'FAVS') FlipFav::Load(a_intfc, length);
+-				else if (type == 'SLOW') FlipSlow::Load(a_intfc, length);
++				else if (type == 'SLW2') FlipSlow::Load(a_intfc, length);
+ 				else if (type == 'DISB') FlipDisease::Load(a_intfc, length);
+ 				else if (type == 'TRPH') FlipTrophy::Load(a_intfc, length);
+ 				else if (type == 'FSHB') FlipFish::Load(a_intfc, length);

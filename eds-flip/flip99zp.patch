@@ -1,0 +1,14 @@
+diff --git a/src/FlipBrew.cpp b/src/FlipBrew.cpp
+index 3b4c907..5ead2f9 100644
+--- a/src/FlipBrew.cpp
++++ b/src/FlipBrew.cpp
+@@ -150,7 +150,8 @@ namespace FlipBrew {
+ 				auto* ui = RE::UI::GetSingleton();
+ 				auto menu = Menu();
+ 				if (!menu) return;
+-				if (ui->IsMenuOpen(RE::MessageBoxMenu::MENU_NAME) && a_frames < 600) { Leave(a_frames + 1); return; }
++				// Dec 9 crash (out of spirits): never leave while a message box is up, however long it stays (was 600 frames)
++				if (ui->IsMenuOpen(RE::MessageBoxMenu::MENU_NAME)) { Leave(a_frames); return; }
+ 				if (a_frames < 1000 && menu->uiMovie) {
+ 					menu->uiMovie->Invoke("_root.Menu.onExitButtonPress", nullptr, nullptr, 0);
+ 					Leave(1000);  // check once more on the next frames

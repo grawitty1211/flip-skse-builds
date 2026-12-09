@@ -1,0 +1,280 @@
+diff --git a/src/Prefix.cpp b/src/Prefix.cpp
+index 8351ef0..3aa0cda 100644
+--- a/src/Prefix.cpp
++++ b/src/Prefix.cpp
+@@ -2,6 +2,7 @@
+ #include "Prefix.h"
+ #include <algorithm>
+ #include <cstring>
++#include <cctype>
+ #include <tuple>
+ #include <chrono>
+ #include <cmath>
+@@ -27,7 +28,8 @@ namespace Prefix {
+ 			float cost, power;                            // staves: % cheaper / % stronger spells of the staff's school
+ 			float size;                                   // melee: % reach and % model size (Dec 5)
+ 			float cdmg;                                   // bows / crossbows: % more crit damage (crit = x1.5 + this, Dec 6)
+-			float speed;                                  // weapons: % attack / draw speed (player only, Dec 6)
++			float speed;                                  // weapons: % attack / draw speed (player only, Dec 6); accessories: % melee attack speed
++			float move;                                   // accessories: % move speed (Dec 9)
+ 		};
+ 
+ 		constexpr float kNoneWeight = 35.0f;  // Dec 6: ~16% plain with the longer Terraria lists
+@@ -135,6 +137,41 @@ namespace Prefix {
+ 			{ "Exalted", 1, 0, 0, 0, 10, 15, 15, 15 },
+ 		};
+ 
++		// Dec 9 (user: rings, necklaces / amulets, circlets / crowns, backpacks and capes get Terraria's accessory prefixes,
++		// good and bad, sized like the armor ones): defense (Hard .. Warding = flat armor, scaled like the armor list),
++		// Arcane (magicka), Precise / Lucky (crit chance x1.6 as the weapons'), Jagged .. Menacing (% damage of every weapon
++		// hit, x2 like the weapons'), Brisk .. Quick (% move speed, x1.5), Wild .. Violent (% melee attack speed, x1.5), and
++		// made-up bad ones. Weight by tier (1 common .. 4 rare). Accessories rolled before keep their old (armor list) prefix.
++		constexpr Mod kAcc[] = {
++			{ .name = "Hard", .weight = 10, .armor = 4 },
++			{ .name = "Guarding", .weight = 8, .armor = 8 },
++			{ .name = "Armored", .weight = 5, .armor = 12 },
++			{ .name = "Warding", .weight = 3, .armor = 16 },
++			{ .name = "Arcane", .weight = 8, .mag = 20 },
++			{ .name = "Precise", .weight = 8, .spec = 3 },
++			{ .name = "Lucky", .weight = 4, .spec = 6 },
++			{ .name = "Jagged", .weight = 10, .dmg = 1 },
++			{ .name = "Spiked", .weight = 8, .dmg = 2 },
++			{ .name = "Angry", .weight = 5, .dmg = 3 },
++			{ .name = "Menacing", .weight = 3, .dmg = 4 },
++			{ .name = "Brisk", .weight = 10, .move = 2 },
++			{ .name = "Fleeting", .weight = 8, .move = 3 },
++			{ .name = "Hasty", .weight = 5, .move = 5 },
++			{ .name = "Quick", .weight = 3, .move = 6 },
++			{ .name = "Wild", .weight = 10, .speed = 2 },
++			{ .name = "Rash", .weight = 8, .speed = 3 },
++			{ .name = "Intrepid", .weight = 5, .speed = 5 },
++			{ .name = "Violent", .weight = 3, .speed = 6 },
++			{ .name = "Brittle", .weight = 6, .armor = -4 },
++			{ .name = "Flimsy", .weight = 4, .armor = -8 },
++			{ .name = "Dim", .weight = 5, .mag = -20 },
++			{ .name = "Clumsy", .weight = 5, .spec = -3 },
++			{ .name = "Blunted", .weight = 5, .dmg = -2 },
++			{ .name = "Feeble", .weight = 4, .dmg = -4 },
++			{ .name = "Cumbersome", .weight = 5, .move = -4 },
++			{ .name = "Stiff", .weight = 5, .speed = -4 },
++		};
++
+ 		// Dec 5 (user): staves are for casting, not hitting. While one is in your hand: magicka, magicka regen and its
+ 		// own school (cost = % cheaper spells of that school, power = % stronger).
+ 		// staves (Terraria magic) = universal + common + magic (36): damage + crit x2 -> power of its school %, mana -> cost
+@@ -206,7 +243,10 @@ namespace Prefix {
+ 		float g_bias = 0.6f;
+ 		float g_rollSkill = -1.0f;  // >= 0 while the player's crafting rolls are being made
+ 
+-		enum class Kind { kNone, kBlade, kBlunt, kRanged, kWear, kStaff };
++		enum class Kind { kNone, kBlade, kBlunt, kRanged, kWear, kStaff, kAcc };
++		// Dec 9: the player's worn accessories, summed in Recalc (Lore numbers): % weapon damage, crit chance, % move speed,
++		// % melee attack speed; g_move = our part of SpeedMult (cosave 'PAMV')
++		float g_accDmg = 0.0f, g_accCrit = 0.0f, g_accMove = 0.0f, g_accAspd = 0.0f, g_move = 0.0f;
+ 
+ 		std::mt19937& Rng() {
+ 			static std::mt19937 rng{ std::random_device{}() };
+@@ -233,13 +273,28 @@ namespace Prefix {
+ 					return Kind::kBlade;
+ 				}
+ 			}
+-			if (auto* a = a_form->As<RE::TESObjectARMO>())
+-				return a->GetPlayable() ? Kind::kWear : Kind::kNone;
++			if (auto* a = a_form->As<RE::TESObjectARMO>()) {
++				if (!a->GetPlayable()) return Kind::kNone;
++				// Dec 9: accessories = nothing on head, hair, body, hands, forearms, feet, calves or shield, and a ring,
++				// amulet or circlet slot / jewelry keyword, or a cape / cloak / backpack by name (mods put those on spare slots)
++				using S = RE::BGSBipedObjectForm::BipedObjectSlot;
++				for (auto sl : { S::kHead, S::kHair, S::kBody, S::kHands, S::kForearms, S::kFeet, S::kCalves, S::kShield })
++					if (a->HasPartOf(sl)) return Kind::kWear;
++				if (a->HasPartOf(S::kAmulet) || a->HasPartOf(S::kRing) || a->HasPartOf(S::kCirclet) || a->HasKeywordString("ArmorJewelry") ||
++					a->HasKeywordString("ClothingRing") || a->HasKeywordString("ClothingNecklace") || a->HasKeywordString("ClothingCirclet"))
++					return Kind::kAcc;
++				std::string n = a->GetName() ? a->GetName() : "";
++				std::transform(n.begin(), n.end(), n.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
++				for (const char* w : { "cloak", "cape", "mantle", "shawl", "backpack", "rucksack", "knapsack", "pack", "satchel", "bag" })
++					if (n.find(w) != std::string::npos) return Kind::kAcc;
++				return Kind::kWear;
++			}
+ 			return Kind::kNone;
+ 		}
+ 
+ 		std::span<const Mod> TableOf(Kind k) {
+ 			if (k == Kind::kWear) return kWear;
++			if (k == Kind::kAcc) return kAcc;
+ 			if (k == Kind::kStaff) return kStaff;
+ 			if (k == Kind::kRanged) return kBow;
+ 			return kWeapon;
+@@ -249,6 +304,7 @@ namespace Prefix {
+ 		float Quality(Kind k, const Mod& m) {
+ 			float q;
+ 			if (k == Kind::kWear) q = (m.armor * 1.5f + 0.3f * (m.mag + m.hp + m.st) + 0.1f * (m.mreg + m.hreg + m.sreg)) / 8.0f;
++			else if (k == Kind::kAcc) q = (m.armor * 1.5f + 0.3f * m.mag + 4.0f * (m.dmg + m.spec) + 3.0f * (m.move + m.speed)) / 8.0f;
+ 			else if (k == Kind::kStaff) q = (0.3f * (m.mag + m.mreg) + m.cost + m.power) / 8.0f;
+ 			else if (k == Kind::kRanged) q = (m.dmg + 0.6f * m.spec + 0.15f * m.cdmg + 0.6f * m.speed) / 12.0f;
+ 			else q = (m.dmg + 2.0f * m.spec + 0.5f * m.stag + 0.4f * m.size + 0.6f * m.speed) / 12.0f;
+@@ -312,6 +368,7 @@ namespace Prefix {
+ 							if (a_legacy) *a_legacy = true;
+ 							return &m;
+ 						}
++			if (k == Kind::kAcc) return FindMod(Kind::kWear, a_name, a_legacy);   // Dec 9: rolled from the armor list before
+ 			return nullptr;
+ 		}
+ 
+@@ -467,13 +524,22 @@ namespace Prefix {
+ 			std::array<float, kSlots> want{};
+ 			want[0] += StackArmor();
+ 			if (g_enabled) {
+-				ForEachWorn(pc, [&](RE::TESBoundObject*, RE::ExtraDataList* l) {
+-					if (auto* m0 = ModOf(Kind::kWear, l)) {
++				g_accDmg = g_accCrit = g_accMove = g_accAspd = 0.0f;
++				ForEachWorn(pc, [&](RE::TESBoundObject* a_obj, RE::ExtraDataList* l) {
++					const bool acc = KindOf(a_obj) == Kind::kAcc;
++					if (auto* m0 = ModOf(acc ? Kind::kAcc : Kind::kWear, l)) {
+ 						const Mod lm = Lore(*m0), *m = &lm;
+ 						const float v[kSlots] = { m->armor, m->mag, m->hp, m->st, m->mreg, m->hreg, m->sreg };
+ 						for (std::size_t i = 0; i < kSlots; ++i) want[i] += v[i];
++						if (acc) {
++							g_accDmg += m->dmg;
++							g_accCrit += m->spec;
++							g_accMove += m->move * 1.5f;
++							g_accAspd += m->speed * 1.5f;
++						}
+ 					}
+ 				});
++				g_accCrit *= 1.6f;
+ 			}
+ 			std::array<float, std::size(kSchoolAV)> school{};
+ 			if (g_enabled)
+@@ -513,6 +579,7 @@ namespace Prefix {
+ 						const Kind k = KindOf(e->object);
+ 						if (k == Kind::kBlade || k == Kind::kBlunt || k == Kind::kRanged)
+ 							if (auto* m = ModOf(k, HandList(e, h == 1))) sp = m->speed;
++						if (k == Kind::kBlade || k == Kind::kBlunt) sp += g_accAspd;   // Dec 9: accessories' melee speed
+ 					}
+ 				const float other = av->GetActorValue(kSpdAV[h]) - g_spd[h];
+ 				const float want = sp == 0.0f ? 0.0f : (std::abs(other) < 0.0001f ? 1.0f + sp / 100.0f : other * sp / 100.0f);
+@@ -520,6 +587,14 @@ namespace Prefix {
+ 				if (std::abs(d) > 0.0001f) av->RestoreActorValue(RE::ACTOR_VALUE_MODIFIER::kTemporary, kSpdAV[h], d);
+ 				g_spd[h] = want;
+ 			}
++			// Dec 9: accessories' move speed, our part of SpeedMult (points of 100); a weight nudge makes the game take it now
++			const float mv = g_enabled ? g_accMove : 0.0f;
++			if (std::abs(mv - g_move) > 0.0001f) {
++				av->ModActorValue(RE::ActorValue::kSpeedMult, mv - g_move);
++				g_move = mv;
++				av->ModActorValue(RE::ActorValue::kCarryWeight, 0.01f);
++				av->ModActorValue(RE::ActorValue::kCarryWeight, -0.01f);
++			}
+ 		}
+ 
+ 		// --- hits ------------------------------------------------------------------------
+@@ -538,28 +613,38 @@ namespace Prefix {
+ 			}
+ 			float mult = 1.0f;
+ 			float pen = 0.0f;
++			float crit = 0.0f, cdmg = 0.0f;
+ 
+ 			if (a_weap && a_weap->object) {
+ 				const Kind k = KindOf(a_weap->object);
+-				if (k != Kind::kNone && k != Kind::kWear) {
++				if (k != Kind::kNone && k != Kind::kWear && k != Kind::kAcc) {
+ 					if (auto* m = ModOf(k, HandList(a_weap, a_left))) {
+ 						mult *= 1.0f + Lore(*m).dmg / 100.0f;
+ 						a_hit->stagger *= (std::max)(0.0f, 1.0f + m->stag / 100.0f);
+ 						if (k == Kind::kBlunt)
+ 							pen = m->spec * 4.0f / 100.0f;
+-						else if (m->spec > 0.0f && !a_hit->flags.any(RE::HitData::Flag::kPredictDamage) && Chance(m->spec / 100.0f)) {
+-							mult *= (std::max)(1.0f, 1.5f + m->cdmg / 100.0f);
+-							a_hit->flags.set(RE::HitData::Flag::kCritical);
++						else {
++							crit = m->spec;
++							cdmg = m->cdmg;
+ 						}
+ 					}
+ 				}
+ 			}
++			// Dec 9: your accessories: % damage and crit chance on every weapon hit you land
++			if (a_hit->aggressor.get().get() == RE::PlayerCharacter::GetSingleton()) {
++				mult *= (std::max)(0.0f, 1.0f + g_accDmg / 100.0f);
++				crit += g_accCrit;
++			}
++			if (crit > 0.0f && !a_hit->flags.any(RE::HitData::Flag::kPredictDamage) && Chance(crit / 100.0f)) {
++				mult *= (std::max)(1.0f, 1.5f + cdmg / 100.0f);
++				a_hit->flags.set(RE::HitData::Flag::kCritical);
++			}
+ 
+ 			// NPC armor prefixes act here; the player's are already an actor value
+ 			float bonus = 0.0f;
+ 			if (!a_target->IsPlayerRef())
+-				ForEachWorn(a_target, [&](RE::TESBoundObject*, RE::ExtraDataList* l) {
+-					if (auto* m = ModOf(Kind::kWear, l)) bonus += Lore(*m).armor;
++				ForEachWorn(a_target, [&](RE::TESBoundObject* a_obj, RE::ExtraDataList* l) {
++					if (auto* m = ModOf(KindOf(a_obj) == Kind::kAcc ? Kind::kAcc : Kind::kWear, l)) bonus += Lore(*m).armor;
+ 				});
+ 
+ 			if (pen > 0.0f || bonus != 0.0f) {
+@@ -840,7 +925,7 @@ namespace Prefix {
+ 				add(m->mreg, "magicka regen", true);
+ 				add(-m->cost, "cost of its school's spells", true);
+ 				add(m->power, "power of its school's spells", true);
+-			} else if (k == Kind::kWear) {
++			} else if (k == Kind::kWear || k == Kind::kAcc) {
+ 				add(m->armor, "armor", false);
+ 				add(m->mag, "magicka", false);
+ 				add(m->hp, "health", false);
+@@ -848,6 +933,10 @@ namespace Prefix {
+ 				add(m->mreg, "magicka regen", true);
+ 				add(m->hreg, "healing received", true);
+ 				add(m->sreg, "stamina regen", true);
++				add(m->dmg, "weapon damage", true);
++				add(m->spec * 1.6f, "crit chance", true);
++				add(m->move * 1.5f, "move speed", true);
++				add(m->speed * 1.5f, "melee attack speed", true);
+ 			} else {
+ 				add(m->dmg, "damage", true);
+ 				add(k == Kind::kBlunt ? m->spec * 4.0f : m->spec, k == Kind::kBlunt ? "armor pierce" : "crit chance", true);
+@@ -879,7 +968,8 @@ namespace Prefix {
+ 			static float thunk(RE::PlayerCharacter* a_pc, RE::InventoryEntryData* a_e) {
+ 				float d = func(a_pc, a_e);
+ 				Kind k = Kind::kNone;
+-				if (const auto* m = ModOfEntry(a_e, &k); m && k != Kind::kWear && m->dmg != 0.0f) d *= 1.0f + Lore(*m).dmg / 100.0f;
++				if (const auto* m = ModOfEntry(a_e, &k); m && k != Kind::kWear && k != Kind::kAcc && m->dmg != 0.0f) d *= 1.0f + Lore(*m).dmg / 100.0f;
++				if (a_e && a_e->object && a_e->object->IsWeapon() && g_accDmg != 0.0f) d *= (std::max)(0.0f, 1.0f + g_accDmg / 100.0f);   // Dec 9: accessories
+ 				return d;
+ 			}
+ 			static inline REL::Relocation<decltype(thunk)> func;
+@@ -957,7 +1047,7 @@ namespace Prefix {
+ 			SetMod(obj, list, k, m);
+ 			Note(std::format("{}: {}", m->name, Describe(k, m)));
+ 			// Dec 5 (user: crafting should sound like it): the forge's improve sounds
+-			RE::BSAudioManager::GetSingleton()->Play(k == Kind::kWear ? 0xC8C73 : 0xC8C70);  // UISmithingImproveArmor / Weapon
++			RE::BSAudioManager::GetSingleton()->Play(k == Kind::kWear || k == Kind::kAcc ? 0xC8C73 : 0xC8C70);  // UISmithingImproveArmor / Weapon
+ 			if (IsWornList(list)) Recalc();
+ 			SKSE::GetTaskInterface()->AddUITask([] {
+ 				if (auto m = RE::UI::GetSingleton()->GetMenu<RE::InventoryMenu>(); m && m->GetRuntimeData().itemList) m->GetRuntimeData().itemList->Update();
+@@ -1106,6 +1196,7 @@ namespace Prefix {
+ 			if (a_intfc->OpenRecord(kRecord, 2)) a_intfc->WriteRecordData(g_applied.data(), sizeof(g_applied));
+ 			if (a_intfc->OpenRecord('PAPS', 1)) a_intfc->WriteRecordData(g_school.data(), sizeof(g_school));  // staff school slots
+ 			if (a_intfc->OpenRecord('PASP', 1)) a_intfc->WriteRecordData(g_spd.data(), sizeof(g_spd));        // weapon speed
++			if (a_intfc->OpenRecord('PAMV', 1)) a_intfc->WriteRecordData(g_move);                           // accessories' move speed
+ 			FlipSave::Save(a_intfc);  // same cosave id, record 'STOK'
+ 			FlipTorch::Save(a_intfc);  // record 'TRCH'
+ 			FlipLoot::Save(a_intfc);   // record 'ALPK'
+@@ -1127,6 +1218,7 @@ namespace Prefix {
+ 				}
+ 				else if (type == 'PAPS' && length == sizeof(g_school)) a_intfc->ReadRecordData(g_school.data(), sizeof(g_school));
+ 				else if (type == 'PASP' && length == sizeof(g_spd)) a_intfc->ReadRecordData(g_spd.data(), sizeof(g_spd));
++				else if (type == 'PAMV' && length == sizeof(g_move)) a_intfc->ReadRecordData(g_move);
+ 				else if (type == 'STOK') FlipSave::Load(a_intfc, version, length);
+ 				else if (type == 'TRCH') FlipTorch::Load(a_intfc, length);
+ 				else if (type == 'CMPS') FlipTorch::LoadCompass(a_intfc, length);
+@@ -1140,7 +1232,7 @@ namespace Prefix {
+ 				else if (type == 'FSHB') FlipFish::Load(a_intfc, length);
+ 		}
+ 
+-		void Revert(SKSE::SerializationInterface*) { g_applied = {}; g_oldHealRate = 0.0f; g_school = {}; g_spd = {}; FlipSave::Revert(); FlipTorch::Revert(); FlipLoot::Revert(); FlipPace::Revert(); FlipOutfit::Revert(); FlipFav::Revert(); FlipGuides::Revert(); FlipSlow::Revert(); FlipDisease::Revert(); FlipTrophy::Revert(); FlipFish::Revert(); }
++		void Revert(SKSE::SerializationInterface*) { g_applied = {}; g_oldHealRate = 0.0f; g_school = {}; g_spd = {}; g_move = 0.0f; FlipSave::Revert(); FlipTorch::Revert(); FlipLoot::Revert(); FlipPace::Revert(); FlipOutfit::Revert(); FlipFav::Revert(); FlipGuides::Revert(); FlipSlow::Revert(); FlipDisease::Revert(); FlipTrophy::Revert(); FlipFish::Revert(); }
+ 	}
+ 
+ 	bool Enabled() { return g_enabled; }

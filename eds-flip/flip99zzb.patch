@@ -1,0 +1,65 @@
+diff --git a/src/FlipLoot.cpp b/src/FlipLoot.cpp
+index b09d624..9de4464 100644
+--- a/src/FlipLoot.cpp
++++ b/src/FlipLoot.cpp
+@@ -278,8 +278,9 @@ namespace FlipLoot {
+ 		// between CommonLib versions: whichever exists is used; none -> the effect's own name decides)
+ 		template <class L>
+ 		const char* AVName(L* a_list, RE::ActorValue a_av) {
+-			if constexpr (requires { a_list->GetActorValueInfo(a_av)->enumName; }) {
+-				auto* i = a_list->GetActorValueInfo(a_av);
++			if constexpr (requires { a_list->actorValues[0]->enumName; }) {   // Dec 9c: GetActorValueInfo is miswired on 1.6.1170
++				const auto k = static_cast<std::uint32_t>(a_av);
++				auto* i = k < static_cast<std::uint32_t>(RE::ActorValue::kTotal) ? a_list->actorValues[k] : nullptr;
+ 				return i ? i->enumName : nullptr;
+ 			} else if constexpr (requires { a_list->GetActorValue(a_av)->enumName; }) {
+ 				auto* i = a_list->GetActorValue(a_av);
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index c9a7091..9d626fe 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -4445,6 +4445,13 @@ namespace FlipPerkTree {
+ 			if (!d || n > 4096) { n = 0; return nullptr; }
+ 			return d;
+ 		}
++		// Dec 9c: CommonLib's ActorValueList::GetActorValueInfo calls the game's lookup with the list as its first argument,
++		// but on 1.6.1170 that lookup takes the actor value there - it never found a tree (every star was skipped, and
++		// cluster hubs were never recognised). Read the list's own array instead.
++		RE::ActorValueInfo* AVInfo(std::uint32_t a_av) {
++			auto* l = RE::ActorValueList::GetSingleton();
++			return l && a_av < static_cast<std::uint32_t>(RE::ActorValue::kTotal) ? l->actorValues[a_av] : nullptr;
++		}
+ 		RE::BGSSkillPerkTreeNode* FindNode(RE::BGSSkillPerkTreeNode* root, std::uint32_t idx) {
+ 			std::vector<RE::BGSSkillPerkTreeNode*> todo{ root };
+ 			std::unordered_set<RE::BGSSkillPerkTreeNode*> seen;
+@@ -4459,14 +4466,13 @@ namespace FlipPerkTree {
+ 		}
+ 		RE::BGSPerk* StarPerk(std::uint8_t* s) {   // the perk (first rank) a star stands for
+ 			if (!s || At<std::uint32_t>(s, 0x40) != 0) return nullptr;
+-			auto* avi = RE::ActorValueList::GetSingleton()->GetActorValueInfo(static_cast<RE::ActorValue>(At<std::uint32_t>(s, 0x44)));
++			auto* avi = AVInfo(At<std::uint32_t>(s, 0x44));
+ 			if (!avi || !avi->perkTree) return nullptr;
+ 			auto* node = FindNode(avi->perkTree, At<std::uint32_t>(s, 0x48));
+ 			return node ? node->perk : nullptr;
+ 		}
+-		// Dec 9b (a crash came right after the second level-up's re-colour; no log): the pass also lights each star's lines,
+-		// indexing the star's line list (StatsNode+0x28 data, +0x38 count) by the tree node's children - a star whose
+-		// lines don't match (or aren't built yet) is skipped. Nothing runs while a Level Up menu is still up. Logged.
++		// Dec 9b: the pass also lights each star's lines (StatsNode+0x28, indexed by the tree node's children) - a star whose
++		// tree node isn't found or whose line list isn't built yet is skipped. Nothing runs while a Level Up menu is up. Logged.
+ 		void Recolour(RE::StatsMenu* m) {
+ 			if (RE::UI::GetSingleton()->IsMenuOpen("LevelUp Menu")) { logger::info("FlipPerkTree: re-colour skipped, Level Up menu open"); return; }
+ 			std::uint32_t n = 0;
+@@ -4479,10 +4485,9 @@ namespace FlipPerkTree {
+ 			for (std::uint32_t i = 0; i < n; ++i) {
+ 				auto* s = d[i];
+ 				if (!s || At<std::uint32_t>(s, 0x40) != 0) continue;
+-				auto* avi = RE::ActorValueList::GetSingleton()->GetActorValueInfo(static_cast<RE::ActorValue>(At<std::uint32_t>(s, 0x44)));
++				auto* avi = AVInfo(At<std::uint32_t>(s, 0x44));
+ 				auto* node = avi && avi->perkTree ? FindNode(avi->perkTree, At<std::uint32_t>(s, 0x48)) : nullptr;
+-				const auto lines = At<std::uint32_t>(s, 0x38);
+-				if (!node || !node->perk || node->children.size() > lines || (node->children.size() && !At<void*>(s, 0x28))) { ++skipped; continue; }
++				if (!node || !node->perk || (node->children.size() && !At<void*>(s, 0x28))) { ++skipped; continue; }
+ 				call(&f, &d[i]);
+ 				++done;
+ 			}

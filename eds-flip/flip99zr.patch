@@ -1,0 +1,1082 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index d623b35..719b22f 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -2,7 +2,10 @@
+ #include "FlipFind.h"
+ #include "FoundEquipData.h"
+ #include "SimpleIni.h"
++#include "Prefix.h"
+ #include <algorithm>
++#include <map>
++#include <tuple>
+ #include <array>
+ #include <cstring>
+ #include <atomic>
+@@ -1382,7 +1385,39 @@ namespace FlipRepair {
+ 		std::uintptr_t g_coVtbl = 0, g_smVtbl = 0;
+ 		// Dec 5 (user): repair kits also work in towns: armour at a workbench (armour table), weapons at a sharpening wheel;
+ 		// a campfire still does both. g_kind: what this station repairs.
+-		enum class Kind { kNone, kFire, kArmor, kWeapon };
++		// Dec 9 (user): cursed relics are cleansed only at an arcane enchanter (any: town, camp, Quality tent), in a section
++		// of the enchanting menu's top bar ("Cleanse"): 1 of the relic's material (Broken Relics' items.json "m<i>"), the
++		// curse comes off the item (name tag, BRK_Cursed keyword) and BRK_PlayerAlias is told ("BRK_Cleansed", sender =
++		// the item) so it stays cleansed. T in the inventory no longer cleanses.
++		enum class Kind { kNone, kFire, kArmor, kWeapon, kCleanse };
++		std::uintptr_t g_ecVtbl = 0;
++		RE::BGSKeyword* g_cursed = nullptr;
++		std::unordered_map<RE::FormID, RE::TESBoundObject*> g_mat;   // relic -> its cleansing material
++		bool g_matRead = false;
++		void ReadMaterials() {
++			if (g_matRead) return;
++			g_matRead = true;
++			std::ifstream in("Data/SKSE/Plugins/StorageUtilData/BrokenRelics/items.json");
++			if (!in) { logger::info("FlipRepair: Broken Relics items.json not found"); return; }
++			auto j = nlohmann::json::parse(in, nullptr, false);
++			if (j.is_discarded()) return;
++			auto form = [](const std::string& v) -> RE::TESForm* {   // "0xID|Plugin"
++				const auto t = v.find('|');
++				if (t == std::string::npos) return nullptr;
++				return Lookup<RE::TESForm>(static_cast<RE::FormID>(std::strtoul(v.substr(0, t).c_str(), nullptr, 16)), v.substr(t + 1));
++			};
++			const auto& items = j["formList"]["items"];
++			const auto& forms = j["form"];
++			if (!items.is_array() || !forms.is_object()) return;
++			for (std::size_t i = 0; i < items.size(); ++i) {
++				const auto key = std::format("m{}", i);
++				if (!items[i].is_string() || !forms.contains(key) || !forms[key].is_string()) continue;
++				auto* relic = form(items[i].get<std::string>());
++				auto* mat = form(forms[key].get<std::string>());
++				if (relic && mat && mat->As<RE::TESBoundObject>()) g_mat[relic->GetFormID()] = mat->As<RE::TESBoundObject>();
++			}
++			logger::info("FlipRepair: {} relic materials read", g_mat.size());
++		}
+ 		Kind g_kind = Kind::kNone;
+ 		int g_logged = 0;
+ 		struct Row {
+@@ -1428,7 +1463,9 @@ namespace FlipRepair {
+ 			std::string name = f ? f->GetName() : "";
+ 			std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+ 			Kind k = Kind::kNone;
+-			if (f && vt == g_smVtbl) {
++			if (f && vt == g_ecVtbl && g_cursed) {
++				k = Kind::kCleanse;
++			} else if (f && vt == g_smVtbl) {
+ 				if (f->HasKeywordString("CraftingSmithingArmorTable")) k = Kind::kArmor;
+ 				else if (f->HasKeywordString("CraftingSmithingSharpeningWheel")) k = Kind::kWeapon;
+ 			} else if (f && vt == g_coVtbl) {
+@@ -1463,6 +1500,15 @@ namespace FlipRepair {
+ 			g_rows.clear();
+ 			auto* changes = PC() ? PC()->GetInventoryChanges() : nullptr;
+ 			if (!changes || !changes->entryList) return;
++			if (g_kind == Kind::kCleanse) {   // one row per cursed relic you carry (the curse is on the item, not the copy)
++				ReadMaterials();
++				for (auto* e : *changes->entryList)
++					if (e && e->object && e->countDelta + (PC()->GetContainer() ? PC()->GetContainer()->CountObjectsInContainer(e->object) : 0) > 0 &&
++						g_mat.contains(e->object->GetFormID()))
++						if (auto* kf = e->object->As<RE::BGSKeywordForm>(); kf && kf->HasKeyword(g_cursed))
++							g_rows.push_back({ e->object, nullptr, 0.0f });
++				return;
++			}
+ 			for (auto* e : *changes->entryList) {
+ 				if (!e || !e->object || !e->extraLists || !(e->object->IsWeapon() || e->object->IsArmor())) continue;
+ 				if ((g_kind == Kind::kArmor && !e->object->IsArmor()) || (g_kind == Kind::kWeapon && !e->object->IsWeapon())) continue;
+@@ -1481,9 +1527,18 @@ namespace FlipRepair {
+ 			std::string out;
+ 			for (std::size_t i = 0; i < g_rows.size(); ++i) {
+ 				const auto& r = g_rows[i];
+-				std::string name = r.xl->GetDisplayName(r.obj);
++				std::string name = r.xl ? r.xl->GetDisplayName(r.obj) : (r.obj->GetName() ? r.obj->GetName() : "");
+ 				std::erase(name, '|');
+ 				std::erase(name, ';');
++				if (g_kind == Kind::kCleanse) {
++					auto* mat = g_mat.contains(r.obj->GetFormID()) ? g_mat[r.obj->GetFormID()] : nullptr;
++					const int has = mat ? PC()->GetItemCount(mat) : 0;
++					const std::string matName = mat ? mat->GetName() : "?";
++					if (!out.empty()) out += ';';
++					out += std::format("{}|{}|1|{}|{}|{}", i, name, has > 0 ? 1 : 0, has > 0 ? std::format("Cleanse: {} ({})", matName, has) : std::format("Need {}", matName),
++						r.obj->IsWeapon() ? 41 : 26);
++					continue;
++				}
+ 				const std::string state = r.h < 0.0f ? "broken" : std::format("{}%", static_cast<int>(std::round(std::clamp((r.h - 0.9f) / 0.1f, 0.0f, 1.0f) * 100.0f)));
+ 				auto* kit = Kit(TierOf(r.obj));
+ 				const int have = kit ? PC()->GetItemCount(kit) : 0;
+@@ -1494,7 +1549,7 @@ namespace FlipRepair {
+ 			}
+ 			auto* v = menu->uiMovie.get();
+ 			RE::GFxValue s, kind;
+-			v->CreateString(&kind, g_kind == Kind::kArmor ? "armor" : g_kind == Kind::kWeapon ? "weapon" : "fire");
++			v->CreateString(&kind, g_kind == Kind::kArmor ? "armor" : g_kind == Kind::kWeapon ? "weapon" : g_kind == Kind::kCleanse ? "cleanse" : "fire");
+ 			v->SetVariable("_root.FLIP_RepKind", kind);  // the swf's section icons (Dec 5)
+ 			v->CreateString(&s, out.c_str());
+ 			v->SetVariable("_root.FLIP_RepStr", s);
+@@ -1542,8 +1597,39 @@ namespace FlipRepair {
+ 			});
+ 		}
+ 
++		void Cleanse(RE::TESBoundObject* a_obj) {
++			auto* mat = g_mat.contains(a_obj->GetFormID()) ? g_mat[a_obj->GetFormID()] : nullptr;
++			if (!mat) return;
++			if (PC()->GetItemCount(mat) < 1) {
++				RE::BSAudioManager::GetSingleton()->Play(0x3F293);
++				RE::DebugNotification(std::format("Need {}", mat->GetName()).c_str());
++				return;
++			}
++			PC()->RemoveItem(mat, 1, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
++			if (auto* kf = a_obj->As<RE::BGSKeywordForm>()) kf->RemoveKeyword(g_cursed);
++			if (auto* fn = a_obj->As<RE::TESFullName>()) {
++				std::string n = fn->GetFullName() ? fn->GetFullName() : "";
++				for (const char* tag : { " [Cursed]", " [Broken]" })
++					if (const auto at = n.find(tag); at != std::string::npos) n.erase(at, std::strlen(tag));
++				fn->SetFullName(n.c_str());
++			}
++			SKSE::ModCallbackEvent ev{ "BRK_Cleansed", "", 0.0f, a_obj };
++			SKSE::GetModCallbackEventSource()->SendEvent(&ev);
++			if (auto* snd = Lookup<RE::TESSound>(0x804, "BrokenRelics.esp"); snd && snd->descriptor)
++				RE::BSAudioManager::GetSingleton()->Play(snd->descriptor->GetFormID());
++			RE::DebugNotification(std::format("{} cleansed", a_obj->GetName()).c_str());
++			logger::info("FlipRepair: cleansed {:X} '{}' with {}", a_obj->GetFormID(), a_obj->GetName(), mat->GetName());
++		}
++
+ 		void Repair(std::size_t a_i) {
+ 			if (!g_here || a_i >= g_rows.size()) return;
++			if (g_kind == Kind::kCleanse) {
++				auto* obj = g_rows[a_i].obj;
++				Cleanse(obj);
++				Build();
++				Push();
++				return;
++			}
+ 			Build();  // the list may have moved since it was shown: find the same copy again
+ 			if (a_i >= g_rows.size()) { Push(); return; }
+ 			const auto r = g_rows[a_i];
+@@ -1630,6 +1716,9 @@ namespace FlipRepair {
+ 		g_coVtbl = vt.address();
+ 		REL::Relocation<std::uintptr_t> vs{ RE::VTABLE_CraftingSubMenus__SmithingMenu[0] };
+ 		g_smVtbl = vs.address();
++		REL::Relocation<std::uintptr_t> ve{ RE::VTABLE_CraftingSubMenus__EnchantConstructMenu[0] };
++		g_ecVtbl = ve.address();
++		g_cursed = Lookup<RE::BGSKeyword>(0x801, "BrokenRelics.esp");
+ 		RE::UI::GetSingleton()->AddEventSink<RE::MenuOpenCloseEvent>(Sinks::Get());
+ 		RE::BSInputDeviceManager::GetSingleton()->AddEventSink(static_cast<RE::BSTEventSink<RE::InputEvent*>*>(Sinks::Get()));
+ 		SKSE::GetModCallbackEventSource()->AddEventSink(static_cast<RE::BSTEventSink<SKSE::ModCallbackEvent>*>(Sinks::Get()));
+@@ -2943,49 +3032,234 @@ namespace FlipII {
+ }
+ 
+ // =====================================================================================================================
+-// One tool of a kind (Dec 7, user: a second fishing rod / pickaxe / woodcutter's axe must not be picked up until the one
+-// you carry is thrown away; a different prefix is still the same tool). Picking one up from the world is refused with a
+-// corner note; one taken out of a container (QuickLoot, chests, bodies) goes straight back into it. Bought ones (barter)
+-// and ones a script gives are left alone. Kinds: Fishing CC rods (FormList ccBGSSSE001-Fish.esm 0x843), Worthwhile
+-// Fishing's pickaxes (0x804) and woodcutting axes (0x805). Native.ini [OneTool].
++// Tool levels (Dec 9, user; replaces Dec 7's "one tool of a kind"): a tool's level is its temper (ExtraHealth: plain
++// 1.0 .. 3.0 max; the durability HUD's sharpness colours follow it). You still carry one tool of each kind (fishing rod:
++// Fishing CC FormList ccBGSSSE001-Fish.esm 0x843, pickaxe: WorthwhileFishing.esp 0x804, woodcutter's axe 0x805):
++//  - another copy of the SAME tool that reaches your pack (picked up, looted, bought, made, given by a script, several
++//    at once) is melted into the one you had: +0.2 each, up to 3.0. The one you had stays the one you keep (worn first,
++//    then the copy that was already there, then the higher level); the newcomers are used up.
++//  - a DIFFERENT tool of that kind (a golden rod while you carry a plain one) is refused: left on the ground when you
++//    try to pick it up, otherwise sent back where it came from, or set down behind you ("Already have a fishing rod").
++//  - at 3.0 more copies are refused the same way ("Pickaxe is at its best").
++//  - quest tools (held by a quest alias) are never touched.
++// Merging never happens inside an item menu (inventory, container, barter, gift, crafting): it waits until they close,
++// and arrivals within 0.15 s are handled together, once (a take-all of ten rods = one pass, no script runs at all).
++// Worthwhile Fishing's break roll asks FLIP_Native.ToolWear first: above 1.0 the tool loses 0.1 instead of breaking.
++// FLIP_Native.ToolLevel: how much more a vein / block gives with it. Native.ini [OneTool].
+ // =====================================================================================================================
+ namespace FlipTools {
+ 	namespace {
++		constexpr float kStep = 0.2f, kWear = 0.1f, kMax = 3.0f, kEps = 0.001f;
+ 		struct Kind {
+ 			RE::BGSListForm* list = nullptr;
+ 			const char* name = "";
+ 		};
+ 		std::array<Kind, 3> g_kinds{};
+ 		bool g_on = false;
++		struct Came {
++			RE::FormID base = 0;
++			std::uint16_t uid = 0;
++			RE::FormID from = 0;   // container it came out of (0: world, a script, crafting, a shop)
++		};
++		std::array<std::vector<Came>, 3> g_came;
++		std::array<bool, 3> g_queued{};
++		std::mutex g_lock;
++		constexpr const char* kItemMenus[] = { "InventoryMenu", "ContainerMenu", "BarterMenu", "GiftMenu", "Crafting Menu" };
+ 
+-		const Kind* KindOf(const RE::TESForm* a_obj) {
+-			if (!a_obj) return nullptr;
+-			for (auto& k : g_kinds)
+-				if (k.list && k.list->HasForm(a_obj)) return &k;
+-			return nullptr;
++		int KindOf(const RE::TESForm* a_obj) {
++			if (!a_obj) return -1;
++			for (int i = 0; i < 3; ++i)
++				if (g_kinds[i].list && g_kinds[i].list->HasForm(a_obj)) return i;
++			return -1;
+ 		}
+-		std::int32_t Carried(RE::PlayerCharacter* a_pc, const Kind* a_k) {
+-			std::int32_t n = 0;
+-			for (auto& [obj, cnt] : a_pc->GetInventoryCounts([&](RE::TESBoundObject& o) { return a_k->list->HasForm(&o); }))
+-				n += cnt;
+-			return n;
++		bool MenuUp() {
++			auto* ui = RE::UI::GetSingleton();
++			for (auto* m : kItemMenus)
++				if (ui->IsMenuOpen(m)) return true;
++			return false;
++		}
++		float HealthOf(RE::ExtraDataList* xl) {
++			auto* x = xl ? xl->GetByType<RE::ExtraHealth>() : nullptr;
++			return x && x->health > 0.0f ? x->health : 1.0f;   // 0 = "never set" (old EDS bug)
++		}
++		std::string Fmt(float v) { return std::format("{:.1f}", v); }
++
++		struct Copy {
++			RE::TESBoundObject* obj = nullptr;
++			RE::ExtraDataList* xl = nullptr;
++			float h = 1.0f;
++			bool worn = false, quest = false, fresh = false;
++			std::uint16_t uid = 0;
++		};
++		// every copy of this kind you carry, one entry per item; plain copies first get a data list of their own (the way
++		// Prefix does it) so each one can be told apart and removed exactly
++		std::vector<Copy> Copies(RE::PlayerCharacter* a_pc, int a_k) {
++			std::vector<Copy> out;
++			auto* ch = a_pc->GetInventoryChanges();
++			if (!ch || !ch->entryList) return out;
++			auto* cont = a_pc->GetContainer();
++			for (auto* e : *ch->entryList) {
++				if (!e || !e->object || !g_kinds[a_k].list->HasForm(e->object)) continue;
++				const std::int32_t total = (cont ? cont->CountObjectsInContainer(e->object) : 0) + e->countDelta;
++				std::int32_t listed = 0;
++				if (e->extraLists)
++					for (auto* xl : *e->extraLists)
++						if (xl) listed += (std::max)(xl->GetCount(), 1);
++				for (; listed < total; ++listed) {
++					auto* l = Prefix::NewDataList();
++					if (!l) break;
++					e->AddExtraList(l);
++					ch->changed = true;
++				}
++				if (!e->extraLists) continue;
++				for (auto* xl : *e->extraLists) {
++					if (!xl) continue;
++					auto* u = xl->GetByType<RE::ExtraUniqueID>();
++					const bool worn = xl->HasType(RE::ExtraDataType::kWorn) || xl->HasType(RE::ExtraDataType::kWornLeft);
++					const bool quest = xl->HasQuestObjectAlias();
++					for (int i = 0, n = (std::max)(xl->GetCount(), 1); i < n; ++i)
++						out.push_back({ e->object, xl, HealthOf(xl), worn, quest, false, u ? u->uniqueID : std::uint16_t(0) });
++				}
++			}
++			return out;
++		}
++		// the one you keep: worn first, then one that was already there, then the higher level
++		Copy* Best(std::vector<Copy>& a_copies, RE::TESBoundObject* a_only = nullptr) {
++			Copy* best = nullptr;
++			for (auto& c : a_copies) {
++				if (c.quest || (a_only && c.obj != a_only)) continue;
++				if (!best || std::tuple(c.worn, !c.fresh, c.h) > std::tuple(best->worn, !best->fresh, best->h)) best = &c;
++			}
++			return best;
++		}
++		void SetLevel(Copy& a_c, float a_v) {
++			if (!a_c.xl) return;
++			if (a_c.xl->GetCount() > 1) return;   // (never: other copies of its list are removed first)
++			FoundEquipData(a_c.obj, a_c.xl).SetItemHealthPercent(a_v);
+ 		}
+-		void Refuse(const Kind* a_k) {
+-			RE::DebugNotification(std::format("You already have a {}. Throw that one away first.", a_k->name).c_str());
++		RE::NiPoint3 AtFeet(RE::PlayerCharacter* a_pc) {
++			const float a = a_pc->GetAngleZ();
++			auto p = a_pc->GetPosition();
++			return { p.x - 40.0f * std::sin(a), p.y - 40.0f * std::cos(a), p.z + 20.0f };   // behind you (fishing: not in the water)
++		}
++
++		void Merge(int a_k) {
++			std::vector<Came> came;
++			{
++				std::lock_guard l(g_lock);
++				g_queued[a_k] = false;
++				came = g_came[a_k];
++			}
++			auto* pc = PC();
++			if (!pc || !g_kinds[a_k].list) return;
++			if (MenuUp()) return;   // kept: the menu closing runs it again
++			{
++				std::lock_guard l(g_lock);
++				g_came[a_k].clear();
++			}
++			auto copies = Copies(pc, a_k);
++			// newcomers: matched by unique id when the game gave one, otherwise the most recent copies of that item
++			std::unordered_map<RE::FormID, int> plainNew;
++			std::unordered_map<RE::FormID, RE::FormID> lastFrom;
++			std::unordered_map<std::uint16_t, RE::FormID> fromUid;
++			for (auto& c : came) {
++				lastFrom[c.base] = c.from;
++				if (c.uid) fromUid[c.uid] = c.from;
++				else ++plainNew[c.base];
++			}
++			for (auto& c : copies)
++				if (c.uid && fromUid.contains(c.uid)) c.fresh = true;
++			for (auto it = copies.rbegin(); it != copies.rend(); ++it)
++				if (!it->fresh && plainNew[it->obj->GetFormID()] > 0 && !it->worn) { it->fresh = true; --plainNew[it->obj->GetFormID()]; }
++			std::size_t mine = 0;
++			for (auto& c : copies) mine += !c.quest;
++			if (mine <= 1) return;
++			auto* keep = Best(copies);
++			if (!keep) return;
++			const float start = (std::max)(keep->h, 1.0f);
++			int room = static_cast<int>(std::floor((kMax - start) / kStep + kEps));
++			int melted = 0, maxed = 0, other = 0;
++			std::string otherName;
++			// what goes, per data list (several copies can share one list)
++			std::map<RE::ExtraDataList*, std::pair<int, int>> melt, refuse;   // list -> (count, unused)
++			std::map<RE::ExtraDataList*, Copy> who;
++			for (auto& c : copies) {
++				if (&c == keep || c.quest) continue;
++				who[c.xl] = c;
++				if (c.obj != keep->obj) { ++refuse[c.xl].first; ++other; otherName = c.obj->GetName(); }
++				else if (room > 0) { ++melt[c.xl].first; --room; ++melted; }
++				else { ++refuse[c.xl].first; ++maxed; }
++			}
++			auto from = [&](const Copy& c) -> RE::TESObjectREFR* {
++				RE::FormID id = 0;
++				if (c.uid && fromUid.contains(c.uid)) id = fromUid[c.uid];
++				else if (lastFrom.contains(c.obj->GetFormID())) id = lastFrom[c.obj->GetFormID()];
++				auto* r = id ? RE::TESForm::LookupByID<RE::TESObjectREFR>(id) : nullptr;
++				return r && !r->IsDeleted() && r->GetInventoryChanges() ? r : nullptr;
++			};
++			const auto feet = AtFeet(pc);
++			for (auto& [xl, n] : refuse) {
++				const auto& c = who[xl];
++				if (auto* src = from(c))
++					pc->RemoveItem(c.obj, n.first, RE::ITEM_REMOVE_REASON::kStoreInContainer, xl, src);
++				else
++					pc->RemoveItem(c.obj, n.first, RE::ITEM_REMOVE_REASON::kDropping, xl, nullptr, &feet);
++			}
++			for (auto& [xl, n] : melt) {
++				const auto& c = who[xl];
++				pc->RemoveItem(c.obj, n.first, RE::ITEM_REMOVE_REASON::kRemove, xl, nullptr);
++			}
++			// the one kept may still share its list with copies that were not ours to move (never in practice)
++			auto again = Copies(pc, a_k);
++			if (auto* k2 = Best(again, keep->obj); k2 && melted > 0) {
++				const float now = (std::min)(kMax, start + kStep * static_cast<float>(melted));
++				SetLevel(*k2, now);
++				RE::BSAudioManager::GetSingleton()->Play(0x10C646);   // UISmithingCreateGeneric: the forge's hammering
++				RE::DebugNotification(std::format("{} reforged: {}", k2->obj->GetName(), Fmt(now)).c_str());
++				logger::info("FlipTools: {} +{} copies -> {}", k2->obj->GetName(), melted, now);
++			}
++			if (maxed > 0) RE::DebugNotification(std::format("{} is at its best", keep->obj->GetName()).c_str());
++			if (other > 0) RE::DebugNotification(std::format("Already have a {}", g_kinds[a_k].name).c_str());
++			if (maxed || other) logger::info("FlipTools: refused {} at max, {} other ({})", maxed, other, otherName);
++		}
++
++		void Queue(int a_k) {
++			{
++				std::lock_guard l(g_lock);
++				if (g_queued[a_k]) return;
++				g_queued[a_k] = true;
++			}
++			std::thread([a_k] {
++				std::this_thread::sleep_for(std::chrono::milliseconds(150));
++				SKSE::GetTaskInterface()->AddTask([a_k] { Merge(a_k); });
++			}).detach();
+ 		}
++
++		// picking one up from the world: a different tool, or the same one at its best, stays on the ground
+ 		struct PickUpHook {
+ 			static void thunk(RE::Actor* a_this, RE::TESObjectREFR* a_obj, std::int32_t a_count, bool a_arg3, bool a_sound) {
+ 				auto* pc = PC();
+-				if (g_on && a_this && a_this == pc && a_obj)
+-					if (const auto* k = KindOf(a_obj->GetBaseObject()); k && Carried(pc, k) > 0) {
+-						Refuse(k);
+-						return;
++				if (g_on && a_this && a_this == pc && a_obj && !a_obj->extraList.HasQuestObjectAlias())
++					if (const int k = KindOf(a_obj->GetBaseObject()); k >= 0) {
++						auto copies = Copies(pc, k);
++						if (auto* keep = Best(copies)) {
++							if (keep->obj != a_obj->GetBaseObject()) {
++								RE::DebugNotification(std::format("Already have a {}", g_kinds[k].name).c_str());
++								return;
++							}
++							if (keep->h >= kMax - kEps) {
++								RE::DebugNotification(std::format("{} is at its best", keep->obj->GetName()).c_str());
++								return;
++							}
++						}
+ 					}
+ 				func(a_this, a_obj, a_count, a_arg3, a_sound);
+ 			}
+ 			static inline REL::Relocation<decltype(thunk)> func;
+ 		};
+-		class Sink : public RE::BSTEventSink<RE::TESContainerChangedEvent>
++		class Sink :
++			public RE::BSTEventSink<RE::TESContainerChangedEvent>,
++			public RE::BSTEventSink<RE::MenuOpenCloseEvent>
+ 		{
+ 		public:
+ 			static Sink* Get() {
+@@ -2993,35 +3267,68 @@ namespace FlipTools {
+ 				return &s;
+ 			}
+ 			Ctl ProcessEvent(const RE::TESContainerChangedEvent* e, RE::BSTEventSource<RE::TESContainerChangedEvent>*) override {
+-				if (!e || e->newContainer != 0x14 || !e->oldContainer || e->itemCount <= 0) return Ctl::kContinue;
+-				auto* obj = RE::TESForm::LookupByID(e->baseObj);
+-				if (!KindOf(obj)) return Ctl::kContinue;
+-				const RE::FormID from = e->oldContainer, base = e->baseObj;
+-				const std::uint16_t uid = e->uniqueID;
+-				const std::int32_t moved = e->itemCount;
+-				SKSE::GetTaskInterface()->AddTask([from, base, uid, moved] {
+-					auto* pc = PC();
+-					auto* bound = RE::TESForm::LookupByID<RE::TESBoundObject>(base);
+-					auto* src = RE::TESForm::LookupByID<RE::TESObjectREFR>(from);
+-					const auto* k = KindOf(bound);
+-					if (!pc || !bound || !src || !k || RE::UI::GetSingleton()->IsMenuOpen(RE::BarterMenu::MENU_NAME)) return;
+-					const std::int32_t extra = (std::min)(moved, Carried(pc, k) - 1);
+-					if (extra <= 0) return;
+-					RE::ExtraDataList* xl = nullptr;  // the very copy that came in (its prefix), when the game tagged it
+-					if (uid)
+-						if (auto* ch = pc->GetInventoryChanges(); ch && ch->entryList)
+-							for (auto* en : *ch->entryList)
+-								if (en && en->object == bound && en->extraLists)
+-									for (auto* l : *en->extraLists)
+-										if (auto* u = l ? l->GetByType<RE::ExtraUniqueID>() : nullptr; u && u->uniqueID == uid) xl = l;
+-					pc->RemoveItem(bound, extra, RE::ITEM_REMOVE_REASON::kStoreInContainer, xl, src);
+-					Refuse(k);
+-				});
++				if (!e || e->newContainer != 0x14 || e->itemCount <= 0) return Ctl::kContinue;
++				const int k = KindOf(RE::TESForm::LookupByID(e->baseObj));
++				if (k < 0) return Ctl::kContinue;
++				{
++					std::lock_guard l(g_lock);
++					g_came[k].push_back({ e->baseObj, e->uniqueID, e->oldContainer });
++				}
++				Queue(k);
++				return Ctl::kContinue;
++			}
++			Ctl ProcessEvent(const RE::MenuOpenCloseEvent* e, RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override {
++				if (!e || e->opening) return Ctl::kContinue;
++				bool item = false;
++				for (auto* m : kItemMenus) item |= e->menuName == std::string_view(m);
++				if (!item) return Ctl::kContinue;
++				for (int k = 0; k < 3; ++k) {
++					bool any;
++					{
++						std::lock_guard l(g_lock);
++						any = !g_came[k].empty();
++					}
++					if (any) Queue(k);
++				}
+ 				return Ctl::kContinue;
+ 			}
+ 		};
+ 	}
+ 
++	// FLIP_Native.ToolLevel(tool): the level of the copy you carry (0: none)
++	float Level(RE::TESForm* a_tool) {
++		auto* pc = PC();
++		const int k = KindOf(a_tool);
++		if (!pc || k < 0) return 0.0f;
++		auto copies = Copies(pc, k);
++		auto* c = Best(copies, a_tool ? a_tool->As<RE::TESBoundObject>() : nullptr);
++		return c ? (std::max)(c->h, 1.0f) : 0.0f;
++	}
++	// FLIP_Native.ToolWear(tool): a break roll hit it. Above 1.0 it loses 0.1 (1); at 1.0 it's for the caller to break (0)
++	int Wear(RE::TESForm* a_tool) {
++		auto* pc = PC();
++		const int k = KindOf(a_tool);
++		if (!pc || k < 0) return 0;
++		auto copies = Copies(pc, k);
++		auto* c = Best(copies, a_tool ? a_tool->As<RE::TESBoundObject>() : nullptr);
++		if (!c || c->h < 1.0f + kWear - kEps || !c->xl || c->xl->GetCount() > 1) return 0;
++		const float now = (std::max)(1.0f, c->h - kWear);
++		SetLevel(*c, now);
++		RE::DebugNotification(std::format("{} dulled: {}", c->obj->GetName(), Fmt(now)).c_str());
++		return 1;
++	}
++
++	void OnGameLoaded() {
++		if (!g_on) return;
++		for (int k = 0; k < 3; ++k) {   // copies carried from before this version: melted together once
++			{
++				std::lock_guard l(g_lock);
++				g_came[k].push_back({});
++			}
++			Queue(k);
++		}
++	}
++
+ 	void Init() {
+ 		g_on = IniOn("OneTool");
+ 		if (!g_on) return;
+@@ -3030,11 +3337,440 @@ namespace FlipTools {
+ 		g_kinds[2] = { Lookup<RE::BGSListForm>(0x805, "WorthwhileFishing.esp"), "woodcutter's axe" };
+ 		PickUpHook::func = REL::Relocation<std::uintptr_t>{ RE::VTABLE_PlayerCharacter[0] }.write_vfunc(0xCC, PickUpHook::thunk);
+ 		RE::ScriptEventSourceHolder::GetSingleton()->AddEventSink<RE::TESContainerChangedEvent>(Sink::Get());
+-		logger::info("FlipTools: on - one of each tool (rods {}, pickaxes {}, axes {})", g_kinds[0].list ? g_kinds[0].list->forms.size() : 0,
++		RE::UI::GetSingleton()->AddEventSink<RE::MenuOpenCloseEvent>(Sink::Get());
++		logger::info("FlipTools: on - tool levels (rods {}, pickaxes {}, axes {})", g_kinds[0].list ? g_kinds[0].list->forms.size() : 0,
+ 			g_kinds[1].list ? g_kinds[1].list->forms.size() : 0, g_kinds[2].list ? g_kinds[2].list->forms.size() : 0);
+ 	}
+ }
+ 
++// =====================================================================================================================
++// Hunting trophies (Dec 9, user): blacksmiths that take your guts (that hold's hunting permit; Solstheim any) also buy
++// prized animal parts - antlers, tusks, teeth, claws, hearts, troll skulls, werewolf / werebear pelts, Solstheim's
++// netch jelly and bristleback tusks, mudcrab chitin, chaurus and spider parts... - for coin only. Native.ini [Trophies]
++// "0xID~Plugin = price". The parts are gone for good (never in the smith's stock, so nothing to buy back).
++// Bought ones (taken from a merchant while trading) don't count: only what you hunted or found sells (cosave 'TRPH').
++// FLIP - Hunting Permits.esp's global FLIP_TrophyHave (0x830) = how many you could sell now (the dialogue line shows
++// while it's 1 or more); FLIP_Native.SellTrophies() (the line's end fragment) sells them all and returns the gold.
++// =====================================================================================================================
++namespace FlipTrophy {
++	namespace {
++		bool g_on = false;
++		std::unordered_map<RE::FormID, std::int32_t> g_price;   // runtime form id -> septims each
++		std::unordered_map<RE::FormID, std::int32_t> g_bought;  // bought and not yet sold back / used
++		RE::TESGlobal* g_have = nullptr;
++		bool g_queued = false;
++
++		std::int32_t Carried(RE::PlayerCharacter* a_pc, RE::FormID a_id) {
++			auto* obj = RE::TESForm::LookupByID<RE::TESBoundObject>(a_id);
++			if (!obj) return 0;
++			std::int32_t n = 0;
++			for (auto& [o, cnt] : a_pc->GetInventoryCounts([&](RE::TESBoundObject& x) { return &x == obj; })) n += cnt;
++			return n;
++		}
++		std::int32_t Sellable(RE::PlayerCharacter* a_pc, RE::FormID a_id) {
++			const auto it = g_bought.find(a_id);
++			return (std::max)(0, Carried(a_pc, a_id) - (it == g_bought.end() ? 0 : it->second));
++		}
++		void Update() {
++			g_queued = false;
++			auto* pc = PC();
++			if (!pc || !g_have) return;
++			std::int32_t n = 0;
++			for (auto& [id, price] : g_price) n += Sellable(pc, id);
++			g_have->value = static_cast<float>(n);
++		}
++		void Queue() {
++			if (g_queued) return;
++			g_queued = true;
++			SKSE::GetTaskInterface()->AddTask(Update);
++		}
++		class Sink : public RE::BSTEventSink<RE::TESContainerChangedEvent>
++		{
++		public:
++			static Sink* Get() { static Sink s; return &s; }
++			Ctl ProcessEvent(const RE::TESContainerChangedEvent* e, RE::BSTEventSource<RE::TESContainerChangedEvent>*) override {
++				if (!e || (e->newContainer != 0x14 && e->oldContainer != 0x14) || !g_price.contains(e->baseObj)) return Ctl::kContinue;
++				if (RE::UI::GetSingleton()->IsMenuOpen(RE::BarterMenu::MENU_NAME)) {
++					auto& b = g_bought[e->baseObj];
++					if (e->newContainer == 0x14) b += e->itemCount;          // bought
++					else b = (std::max)(0, b - e->itemCount);                // sold back: the bought ones go first
++				}
++				Queue();
++				return Ctl::kContinue;
++			}
++		};
++	}
++
++	// FLIP_Native.SellTrophies(): every sellable trophy you carry is gone, the gold is returned (the fragment adds it)
++	std::int32_t Sell() {
++		auto* pc = PC();
++		if (!g_on || !pc) return 0;
++		std::int32_t gold = 0, kinds = 0, total = 0;
++		std::string first;
++		for (auto& [id, price] : g_price) {
++			const auto n = Sellable(pc, id);
++			auto* obj = RE::TESForm::LookupByID<RE::TESBoundObject>(id);
++			if (n <= 0 || !obj) continue;
++			pc->RemoveItem(obj, n, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
++			gold += n * price;
++			total += n;
++			if (kinds++ == 0) first = n > 1 ? std::format("{} {}", n, obj->GetName()) : obj->GetName();
++		}
++		Update();
++		if (total > 0) {
++			RE::DebugNotification((kinds == 1 ? std::format("Sold {}", first) : std::format("Sold {} trophies", total)).c_str());
++			logger::info("FlipTrophy: sold {} ({} kinds) for {}", total, kinds, gold);
++		}
++		return gold;
++	}
++
++	void OnGameLoaded() { if (g_on) Queue(); }
++
++	void Save(SKSE::SerializationInterface* a_intfc) {
++		if (!g_on || !a_intfc->OpenRecord('TRPH', 1)) return;
++		const auto n = static_cast<std::uint32_t>(g_bought.size());
++		a_intfc->WriteRecordData(n);
++		for (auto& [id, c] : g_bought) {
++			a_intfc->WriteRecordData(id);
++			a_intfc->WriteRecordData(c);
++		}
++	}
++	void Load(SKSE::SerializationInterface* a_intfc, std::uint32_t) {
++		std::uint32_t n = 0;
++		if (!a_intfc->ReadRecordData(n) || n > 100000) return;
++		for (std::uint32_t i = 0; i < n; ++i) {
++			RE::FormID id = 0, nid = 0;
++			std::int32_t c = 0;
++			if (!a_intfc->ReadRecordData(id) || !a_intfc->ReadRecordData(c)) return;
++			if (a_intfc->ResolveFormID(id, nid) && c > 0) g_bought[nid] = c;
++		}
++	}
++	void Revert() { g_bought.clear(); }
++
++	void Init() {
++		g_on = IniOn("Trophies");
++		if (!g_on) return;
++		CSimpleIniA ini;
++		ini.SetUnicode();
++		if (ini.LoadFile("Data/SKSE/Plugins/EquipmentDurability/Native.ini") < 0) return;
++		CSimpleIniA::TNamesDepend keys;
++		ini.GetAllKeys("Trophies", keys);
++		for (auto& k : keys) {
++			const std::string key = k.pItem;
++			const auto t = key.find('~');
++			if (t == std::string::npos) continue;   // Enabled
++			const auto local = static_cast<RE::FormID>(std::strtoul(key.substr(0, t).c_str(), nullptr, 16));
++			auto* f = RE::TESDataHandler::GetSingleton()->LookupForm(local, key.substr(t + 1));
++			const auto price = static_cast<std::int32_t>(ini.GetLongValue("Trophies", k.pItem, 0));
++			if (f && price > 0) g_price[f->GetFormID()] = price;
++		}
++		g_have = Lookup<RE::TESGlobal>(0x830, "FLIP - Hunting Permits.esp");
++		RE::ScriptEventSourceHolder::GetSingleton()->AddEventSink<RE::TESContainerChangedEvent>(Sink::Get());
++		logger::info("FlipTrophy: {} trophies priced, have-global {}", g_price.size(), g_have != nullptr);
++	}
++}
++
++// =====================================================================================================================
++// Fish (Dec 9, user):
++//  - Food vendors (a merchant whose faction buys food: VendorItemFood) buy whole raw fish (Fishing CC "Raw ..."; never
++//    fillets, chopped or cooked ones) through a dialogue line: each takes SellKinds (5) kinds this week, one of them at
++//    BonusMult (x3). Talking to one shows a corner note with what they want. Sold fish are gone (not in their stock),
++//    bought ones don't count (cosave 'FSHB'). FLIP - Hunting Permits.esp's FLIP_FishHave (0x840) = how many the one
++//    you look at would buy (the line shows from 1); FLIP_Native.SellFish() = the line's end fragment.
++//  - Every fish caught with a rod comes in CatchMult (3) copies (Tight Lines' extra catch too).
++//  - A catch that holds several of one item (10 empty bottles) used to leave all but one on the ground (the CC script
++//    PlaceAtMe's the catch and adds only one copy): once the catch screen is over, the loose copies it made around you
++//    are put into your pack.
++//  - Fish grabbed by hand (pond critters, Pick Up Radius sweeps) spoil like harvested herbs (Empty Larders' rule: 75%
++//    at Alchemy 15 or below, falling to 0 at 70), silently. Native.ini [Fish]: "0xID~Plugin = price" (0 = a fish
++//    that's never sold).
++// =====================================================================================================================
++namespace FlipFish {
++	namespace {
++		bool g_on = false;
++		float g_mult = 3.f, g_bonus = 3.f;
++		int g_kinds = 5;
++		std::unordered_map<RE::FormID, std::int32_t> g_price;   // every fish; > 0 = sold to food vendors
++		std::vector<RE::FormID> g_sold;                          // the sellable ones, in ini order
++		std::unordered_map<RE::FormID, std::int32_t> g_bought, g_skip;
++		RE::TESGlobal* g_have = nullptr;
++		RE::BGSKeyword* g_food = nullptr;
++		RE::BGSListForm* g_rods = nullptr;
++		std::atomic<bool> g_sweeping{ false };
++
++		bool FoodVendor(RE::Actor* a_npc) {
++			auto* f = a_npc && !a_npc->IsPlayerRef() ? a_npc->GetVendorFaction() : nullptr;
++			auto* l = f ? f->vendorData.vendorSellBuyList : nullptr;
++			if (!f || !g_food) return false;
++			const bool listed = l && l->HasForm(g_food);
++			return f->vendorData.vendorValues.notBuySell ? !listed : listed;
++		}
++		// this vendor's kinds this week; [0] is the bonus one
++		std::vector<RE::FormID> Wanted(RE::Actor* a_npc) {
++			std::vector<RE::FormID> v = g_sold;
++			auto* base = a_npc ? a_npc->GetActorBase() : nullptr;
++			const auto week = static_cast<std::uint32_t>(RE::Calendar::GetSingleton()->GetDaysPassed() / 7.0f);
++			std::mt19937 rng((base ? base->GetFormID() : 0) * 2654435761u ^ (week + 1) * 40503u);
++			std::shuffle(v.begin(), v.end(), rng);
++			if (static_cast<int>(v.size()) > g_kinds) v.resize(g_kinds);
++			return v;
++		}
++		std::int32_t Carried(RE::PlayerCharacter* a_pc, RE::FormID a_id) {
++			auto* obj = RE::TESForm::LookupByID<RE::TESBoundObject>(a_id);
++			if (!obj) return 0;
++			std::int32_t n = 0;
++			for (auto& [o, cnt] : a_pc->GetInventoryCounts([&](RE::TESBoundObject& x) { return &x == obj; })) n += cnt;
++			return n;
++		}
++		std::int32_t Sellable(RE::PlayerCharacter* a_pc, RE::FormID a_id) {
++			const auto it = g_bought.find(a_id);
++			return (std::max)(0, Carried(a_pc, a_id) - (it == g_bought.end() ? 0 : it->second));
++		}
++		void SetHave(RE::Actor* a_npc) {
++			auto* pc = PC();
++			if (!g_have || !pc) return;
++			std::int32_t n = 0;
++			if (FoodVendor(a_npc))
++				for (auto id : Wanted(a_npc)) n += Sellable(pc, id);
++			g_have->value = static_cast<float>(n);
++		}
++		std::string Name(RE::FormID a_id) {
++			auto* f = RE::TESForm::LookupByID(a_id);
++			std::string n = f && f->GetName() ? f->GetName() : "";
++			if (n.starts_with("Raw ")) n.erase(0, 4);
++			return n;
++		}
++		bool Catching(RE::PlayerCharacter* a_pc) {
++			auto* cm = RE::ControlMap::GetSingleton();
++			if (!cm || cm->IsMovementControlsEnabled() || !g_rods) return false;
++			for (bool left : { false, true })
++				if (auto* w = a_pc->GetEquippedObject(left); w && g_rods->HasForm(w)) return true;
++			return false;
++		}
++		float SpoilChance(RE::PlayerCharacter* a_pc) {   // Empty Larders v6 SpoilChance
++			const float a = a_pc->AsActorValueOwner()->GetBaseActorValue(RE::ActorValue::kAlchemy);
++			if (a >= 70.f) return 0.f;
++			if (a <= 15.f) return 75.f;
++			return 75.f * (70.f - a) / 55.f;
++		}
++		bool AnyMenu() {
++			auto* ui = RE::UI::GetSingleton();
++			return ui->GameIsPaused() || ui->IsMenuOpen(RE::BarterMenu::MENU_NAME) || ui->IsMenuOpen(RE::ContainerMenu::MENU_NAME) ||
++			       ui->IsMenuOpen(RE::InventoryMenu::MENU_NAME) || ui->IsMenuOpen(RE::CraftingMenu::MENU_NAME);
++		}
++
++		// the catch screen is over: the loose copies the catch left around you go into your pack
++		void Sweep(RE::FormID a_base) {
++			if (g_sweeping.exchange(true)) return;
++			std::thread([a_base] {
++				for (int i = 0; i < 150; ++i) {   // up to 30 s for the catch screen
++					std::this_thread::sleep_for(std::chrono::milliseconds(200));
++					auto* cm = RE::ControlMap::GetSingleton();
++					if (cm && cm->IsMovementControlsEnabled()) break;
++				}
++				std::this_thread::sleep_for(std::chrono::milliseconds(800));
++				SKSE::GetTaskInterface()->AddTask([a_base] {
++					g_sweeping = false;
++					auto* pc = PC();
++					auto* base = RE::TESForm::LookupByID<RE::TESBoundObject>(a_base);
++					auto* tes = RE::TES::GetSingleton();
++					if (!pc || !base || !tes) return;
++					std::vector<RE::TESObjectREFR*> got;
++					tes->ForEachReferenceInRange(pc, 1500.f, [&](RE::TESObjectREFR* r) {
++						if (r && r->GetBaseObject() == base && (r->GetFormID() >> 24) == 0xFF && !r->IsDisabled() && !r->IsDeleted() &&
++							!r->extraList.HasQuestObjectAlias())
++							got.push_back(r);
++						return RE::BSContainer::ForEachResult::kContinue;
++					});
++					std::int32_t n = 0;
++					for (auto* r : got) {
++						const auto c = (std::max)(r->extraList.GetCount(), 1);
++						n += c;
++						r->Disable();
++						r->SetDelete(true);
++					}
++					if (n > 0) {
++						g_skip[a_base] += n;
++						pc->AddObjectToContainer(base, nullptr, n, nullptr);
++						logger::info("FlipFish: {} x{} left by the catch put in your pack", base->GetName(), n);
++					}
++				});
++			}).detach();
++		}
++
++		class Sink :
++			public RE::BSTEventSink<RE::TESContainerChangedEvent>,
++			public RE::BSTEventSink<SKSE::CrosshairRefEvent>,
++			public RE::BSTEventSink<RE::MenuOpenCloseEvent>
++		{
++		public:
++			static Sink* Get() { static Sink s; return &s; }
++			Ctl ProcessEvent(const RE::TESContainerChangedEvent* e, RE::BSTEventSource<RE::TESContainerChangedEvent>*) override {
++				if (!e || e->itemCount <= 0) return Ctl::kContinue;
++				const bool fish = g_price.contains(e->baseObj);
++				if (fish && RE::UI::GetSingleton()->IsMenuOpen(RE::BarterMenu::MENU_NAME) && (e->newContainer == 0x14 || e->oldContainer == 0x14)) {
++					auto& b = g_bought[e->baseObj];
++					if (e->newContainer == 0x14) b += e->itemCount;
++					else b = (std::max)(0, b - e->itemCount);
++					return Ctl::kContinue;
++				}
++				if (e->newContainer != 0x14 || e->oldContainer != 0) return Ctl::kContinue;   // only items from nowhere
++				if (auto it = g_skip.find(e->baseObj); it != g_skip.end() && it->second > 0) {   // ours
++					it->second = (std::max)(0, it->second - e->itemCount);
++					return Ctl::kContinue;
++				}
++				const RE::FormID base = e->baseObj;
++				const std::int32_t n = e->itemCount;
++				SKSE::GetTaskInterface()->AddTask([base, n, fish] {
++					auto* pc = PC();
++					auto* obj = RE::TESForm::LookupByID<RE::TESBoundObject>(base);
++					if (!pc || !obj || AnyMenu()) return;
++					if (Catching(pc)) {
++						if (fish && g_mult > 1.f) {
++							const auto more = static_cast<std::int32_t>(std::lround(n * (g_mult - 1.f)));
++							g_skip[base] += more;
++							pc->AddObjectToContainer(obj, nullptr, more, nullptr);
++						}
++						Sweep(base);
++					} else if (fish) {
++						static std::mt19937 rng{ std::random_device{}() };
++						const float roll = std::uniform_real_distribution<float>(0.f, 100.f)(rng);
++						if (roll < SpoilChance(pc)) {
++							pc->RemoveItem(obj, n, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
++							logger::info("FlipFish: {} x{} grabbed by hand spoiled (roll {:.0f})", obj->GetName(), n, roll);
++						}
++					}
++				});
++				return Ctl::kContinue;
++			}
++			Ctl ProcessEvent(const SKSE::CrosshairRefEvent* e, RE::BSTEventSource<SKSE::CrosshairRefEvent>*) override {
++				if (e && e->crosshairRef)
++					if (auto* a = e->crosshairRef->As<RE::Actor>()) SetHave(a);
++				return Ctl::kContinue;
++			}
++			Ctl ProcessEvent(const RE::MenuOpenCloseEvent* e, RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override {
++				if (!e || !e->opening || e->menuName != RE::DialogueMenu::MENU_NAME) return Ctl::kContinue;
++				SKSE::GetTaskInterface()->AddTask([] {
++					auto* mtm = RE::MenuTopicManager::GetSingleton();
++					auto ref = mtm ? mtm->speaker.get() : RE::NiPointer<RE::TESObjectREFR>();
++					auto* npc = ref ? ref->As<RE::Actor>() : nullptr;
++					if (!FoodVendor(npc)) return;
++					SetHave(npc);
++					const auto w = Wanted(npc);
++					if (w.empty()) return;
++					std::string s = "Buys fish: ";
++					for (std::size_t i = 0; i < w.size(); ++i) s += (i ? ", " : "") + Name(w[i]);
++					s += std::format(" ({} x{})", Name(w[0]), static_cast<int>(g_bonus));
++					RE::DebugNotification(s.c_str());
++				});
++				return Ctl::kContinue;
++			}
++		};
++	}
++
++	// FLIP_Native.SellFish(): the speaker's wanted kinds you carry (not bought) are gone; returns the gold
++	std::int32_t Sell() {
++		auto* pc = PC();
++		auto* mtm = RE::MenuTopicManager::GetSingleton();
++		auto ref = mtm ? mtm->speaker.get() : RE::NiPointer<RE::TESObjectREFR>();
++		auto* npc = ref ? ref->As<RE::Actor>() : nullptr;
++		if (!g_on || !pc || !FoodVendor(npc)) return 0;
++		const auto w = Wanted(npc);
++		std::int32_t gold = 0, total = 0, bonusN = 0;
++		for (std::size_t i = 0; i < w.size(); ++i) {
++			const auto n = Sellable(pc, w[i]);
++			auto* obj = RE::TESForm::LookupByID<RE::TESBoundObject>(w[i]);
++			if (n <= 0 || !obj) continue;
++			pc->RemoveItem(obj, n, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
++			const float each = static_cast<float>(g_price[w[i]]) * (i == 0 ? g_bonus : 1.f);
++			gold += static_cast<std::int32_t>(std::lround(each * n));
++			total += n;
++			if (i == 0) bonusN = n;
++		}
++		SetHave(npc);
++		if (total > 0) {
++			RE::DebugNotification((bonusN > 0 ? std::format("Sold {} fish ({} {} x{})", total, bonusN, Name(w[0]), static_cast<int>(g_bonus))
++			                                  : std::format("Sold {} fish", total)).c_str());
++			logger::info("FlipFish: sold {} fish to {} for {}", total, npc->GetName(), gold);
++		}
++		return gold;
++	}
++
++	void Save(SKSE::SerializationInterface* a_intfc) {
++		if (!g_on || !a_intfc->OpenRecord('FSHB', 1)) return;
++		const auto n = static_cast<std::uint32_t>(g_bought.size());
++		a_intfc->WriteRecordData(n);
++		for (auto& [id, c] : g_bought) {
++			a_intfc->WriteRecordData(id);
++			a_intfc->WriteRecordData(c);
++		}
++	}
++	void Load(SKSE::SerializationInterface* a_intfc, std::uint32_t) {
++		std::uint32_t n = 0;
++		if (!a_intfc->ReadRecordData(n) || n > 100000) return;
++		for (std::uint32_t i = 0; i < n; ++i) {
++			RE::FormID id = 0, nid = 0;
++			std::int32_t c = 0;
++			if (!a_intfc->ReadRecordData(id) || !a_intfc->ReadRecordData(c)) return;
++			if (a_intfc->ResolveFormID(id, nid) && c > 0) g_bought[nid] = c;
++		}
++	}
++	void Revert() { g_bought.clear(); g_skip.clear(); }
++
++	void Init() {
++		g_on = IniOn("Fish");
++		if (!g_on) return;
++		CSimpleIniA ini;
++		ini.SetUnicode();
++		if (ini.LoadFile("Data/SKSE/Plugins/EquipmentDurability/Native.ini") < 0) return;
++		g_mult = static_cast<float>(ini.GetDoubleValue("Fish", "CatchMult", 3.0));
++		g_bonus = static_cast<float>(ini.GetDoubleValue("Fish", "BonusMult", 3.0));
++		g_kinds = static_cast<int>(ini.GetLongValue("Fish", "SellKinds", 5));
++		CSimpleIniA::TNamesDepend keys;
++		ini.GetAllKeys("Fish", keys);
++		keys.sort(CSimpleIniA::Entry::LoadOrder());
++		for (auto& k : keys) {
++			const std::string key = k.pItem;
++			const auto t = key.find('~');
++			if (t == std::string::npos) continue;
++			const auto local = static_cast<RE::FormID>(std::strtoul(key.substr(0, t).c_str(), nullptr, 16));
++			auto* f = RE::TESDataHandler::GetSingleton()->LookupForm(local, key.substr(t + 1));
++			if (!f) continue;
++			const auto price = static_cast<std::int32_t>(ini.GetLongValue("Fish", k.pItem, 0));
++			g_price[f->GetFormID()] = price;
++			if (price > 0) g_sold.push_back(f->GetFormID());
++		}
++		g_have = Lookup<RE::TESGlobal>(0x840, "FLIP - Hunting Permits.esp");
++		g_food = Lookup<RE::BGSKeyword>(0x8CDEA, "Skyrim.esm");
++		g_rods = Lookup<RE::BGSListForm>(0x843, "ccBGSSSE001-Fish.esm");
++		RE::ScriptEventSourceHolder::GetSingleton()->AddEventSink<RE::TESContainerChangedEvent>(Sink::Get());
++		SKSE::GetCrosshairRefEventSource()->AddEventSink(Sink::Get());
++		RE::UI::GetSingleton()->AddEventSink<RE::MenuOpenCloseEvent>(Sink::Get());
++		logger::info("FlipFish: {} fish ({} sold), catch x{}, have-global {}, food keyword {}", g_price.size(), g_sold.size(), g_mult,
++			g_have != nullptr, g_food != nullptr);
++	}
++}
++
++// =====================================================================================================================
++// FLIP_Native (Scripts/FLIP_Native.pex: global native declarations only): ToolLevel / ToolWear (Worthwhile Fishing),
++// SellTrophies / SellFish (Hunting Permits' dialogue lines).
++// =====================================================================================================================
++namespace FlipNatives {
++	namespace {
++		float ToolLevel(RE::StaticFunctionTag*, RE::TESForm* a_tool) { return FlipTools::Level(a_tool); }
++		std::int32_t ToolWear(RE::StaticFunctionTag*, RE::TESForm* a_tool) { return FlipTools::Wear(a_tool); }
++		std::int32_t SellTrophies(RE::StaticFunctionTag*) { return FlipTrophy::Sell(); }
++		std::int32_t SellFish(RE::StaticFunctionTag*) { return FlipFish::Sell(); }
++	}
++	bool Register(RE::BSScript::IVirtualMachine* a_vm) {
++		a_vm->RegisterFunction("ToolLevel", "FLIP_Native", ToolLevel);
++		a_vm->RegisterFunction("ToolWear", "FLIP_Native", ToolWear);
++		a_vm->RegisterFunction("SellTrophies", "FLIP_Native", SellTrophies);
++		a_vm->RegisterFunction("SellFish", "FLIP_Native", SellFish);
++		return true;
++	}
++}
++
+ // =====================================================================================================================
+ // FlipSlow (Dec 7, user: instead of coming to a full stop for an interaction - putting the weapon away to harvest, pick
+ // up, the Immersive Interactions animations - move at ~10% of your speed, and the change must be smooth, never a switch;
+diff --git a/src/FlipNative.h b/src/FlipNative.h
+index e70d738..3b2af7d 100644
+--- a/src/FlipNative.h
++++ b/src/FlipNative.h
+@@ -79,9 +79,35 @@ namespace FlipFPDir {
+ namespace FlipII {
+ 	void OnGameLoaded();
+ }
+-// FLIP Dec 7: one fishing rod / pickaxe / woodcutter's axe at a time, whatever its prefix. Native.ini [OneTool].
++// FLIP Dec 7: one fishing rod / pickaxe / woodcutter's axe at a time. Dec 9: a copy of the same tool melts into yours
++// (+0.2 level = temper, max 3.0); a break roll above 1.0 costs 0.1 instead. Native.ini [OneTool].
+ namespace FlipTools {
+ 	void Init();
++	void OnGameLoaded();
++	float Level(RE::TESForm* a_tool);
++	int Wear(RE::TESForm* a_tool);
++}
++// FLIP Dec 9: blacksmiths buy hunting trophies (hunting permit; Native.ini [Trophies]); cosave 'TRPH' (bought ones).
++namespace FlipTrophy {
++	void Init();
++	void OnGameLoaded();
++	std::int32_t Sell();
++	void Save(SKSE::SerializationInterface* a_intfc);
++	void Load(SKSE::SerializationInterface* a_intfc, std::uint32_t a_length);
++	void Revert();
++}
++// FLIP Dec 9: fish - food vendors buy whole raw fish (5 kinds a week, one x3), rod catches x3, a catch's extra copies
++// go into your pack, hand-grabbed fish spoil like herbs. Native.ini [Fish]; cosave 'FSHB' (bought ones).
++namespace FlipFish {
++	void Init();
++	std::int32_t Sell();
++	void Save(SKSE::SerializationInterface* a_intfc);
++	void Load(SKSE::SerializationInterface* a_intfc, std::uint32_t a_length);
++	void Revert();
++}
++// FLIP Dec 9: Papyrus natives of Scripts/FLIP_Native.pex (ToolLevel, ToolWear, SellTrophies, SellFish).
++namespace FlipNatives {
++	bool Register(RE::BSScript::IVirtualMachine* a_vm);
+ }
+ // FLIP Dec 7 (user: no full stop in interactions - ~10% speed, eased; eating / drinking 20%, ingredients 40%). Native.ini
+ // [Slow]. Cosave 'SLOW' (our SpeedMult modifier).
+diff --git a/src/Prefix.cpp b/src/Prefix.cpp
+index 319c292..8351ef0 100644
+--- a/src/Prefix.cpp
++++ b/src/Prefix.cpp
+@@ -1114,6 +1114,8 @@ namespace Prefix {
+ 			FlipFav::Save(a_intfc);    // 'FAVS'
+ 			FlipSlow::Save(a_intfc);   // 'SLOW'
+ 			FlipDisease::Save(a_intfc); // 'DISB'
++			FlipTrophy::Save(a_intfc);  // 'TRPH'
++			FlipFish::Save(a_intfc);    // 'FSHB'
+ 		}
+ 
+ 		void Load(SKSE::SerializationInterface* a_intfc) {
+@@ -1134,9 +1136,11 @@ namespace Prefix {
+ 				else if (type == 'FAVS') FlipFav::Load(a_intfc, length);
+ 				else if (type == 'SLOW') FlipSlow::Load(a_intfc, length);
+ 				else if (type == 'DISB') FlipDisease::Load(a_intfc, length);
++				else if (type == 'TRPH') FlipTrophy::Load(a_intfc, length);
++				else if (type == 'FSHB') FlipFish::Load(a_intfc, length);
+ 		}
+ 
+-		void Revert(SKSE::SerializationInterface*) { g_applied = {}; g_oldHealRate = 0.0f; g_school = {}; g_spd = {}; FlipSave::Revert(); FlipTorch::Revert(); FlipLoot::Revert(); FlipPace::Revert(); FlipOutfit::Revert(); FlipFav::Revert(); FlipGuides::Revert(); FlipSlow::Revert(); FlipDisease::Revert(); }
++		void Revert(SKSE::SerializationInterface*) { g_applied = {}; g_oldHealRate = 0.0f; g_school = {}; g_spd = {}; FlipSave::Revert(); FlipTorch::Revert(); FlipLoot::Revert(); FlipPace::Revert(); FlipOutfit::Revert(); FlipFav::Revert(); FlipGuides::Revert(); FlipSlow::Revert(); FlipDisease::Revert(); FlipTrophy::Revert(); FlipFish::Revert(); }
+ 	}
+ 
+ 	bool Enabled() { return g_enabled; }
+@@ -1238,6 +1242,8 @@ namespace Prefix {
+ 		});
+ 	}
+ 
++	RE::ExtraDataList* NewDataList() { return NewList(); }
++
+ 	void RollList(RE::TESBoundObject* a_obj, RE::ExtraDataList* a_list) {
+ 		if (!g_enabled || !a_obj || !a_list) return;
+ 		const Kind k = KindOf(a_obj);
+diff --git a/src/Prefix.h b/src/Prefix.h
+index e8a4036..bbf78c9 100644
+--- a/src/Prefix.h
++++ b/src/Prefix.h
+@@ -8,6 +8,7 @@ namespace Prefix {
+ 	void Init();                                                   // kDataLoaded: ini, hooks, event sinks
+ 	void OnGameLoaded();                                           // kPostLoadGame / kNewGame
+ 	void RollList(RE::TESBoundObject* a_obj, RE::ExtraDataList* a_list);  // one instance, only if not rolled yet
++	RE::ExtraDataList* NewDataList();                              // an empty data list (one plain copy of its own)
+ 	void RollInventory(RE::TESObjectREFR* a_ref, RE::TESBoundObject* a_only = nullptr);  // splits plain stacks
+ 	bool SkipWear(RE::Actor* a_actor, RE::TESForm* a_base);       // carried-over shield care patch
+ 	void Tick();                                                   // main thread, each frame: sized weapon models
+diff --git a/src/main.cpp b/src/main.cpp
+index b5d9133..10cc294 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -48,6 +48,8 @@ static void SKSEMessageHandler(SKSE::MessagingInterface::Message* message)
+ 		FlipFPDir::Init();
+ 		FlipTools::Init();
+ 		FlipDisease::Init();
++		FlipTrophy::Init();
++		FlipFish::Init();
+ 		PlayerGraphEventHook::Install();
+ 		// Account for other plugins hat might add new temper recipes
+ 		SKSE::GetTaskInterface()->AddTask([] { Utility::GetSingleton()->CacheTemperRecipes(); });
+@@ -61,6 +63,8 @@ static void SKSEMessageHandler(SKSE::MessagingInterface::Message* message)
+ 		FlipOutfit::OnGameLoaded();
+ 		FlipFav::OnGameLoaded();
+ 		FlipII::OnGameLoaded();
++		FlipTools::OnGameLoaded();
++		FlipTrophy::OnGameLoaded();
+ 		break;
+ 	case SKSE::MessagingInterface::kSaveGame:
+ 		FlipSave::OnSaved();
+@@ -74,6 +78,8 @@ static void SKSEMessageHandler(SKSE::MessagingInterface::Message* message)
+ 		FlipOutfit::OnGameLoaded();
+ 		FlipFav::OnGameLoaded();
+ 		FlipII::OnGameLoaded();
++		FlipTools::OnGameLoaded();
++		FlipTrophy::OnGameLoaded();
+ 		break;
+ 	}
+ }
+@@ -98,6 +104,8 @@ extern "C" DLLEXPORT bool SKSEAPI SKSEPlugin_Load(const SKSE::LoadInterface* a_s
+ 	g_messaging->RegisterListener("SKSE", SKSEMessageHandler);
+ 
+     // Papyrus
++    if (!SKSE::GetPapyrusInterface()->Register(FlipNatives::Register))
++        logger::error("Failure to register FLIP_Native.");
+     if (SKSE::GetPapyrusInterface()->Register(EDPapyrus::Register))
+         logger::debug("Papyrus functions bound.");
+     else

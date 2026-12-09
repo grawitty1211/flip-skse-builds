@@ -1,0 +1,87 @@
+diff --git a/src/FlipBrew.cpp b/src/FlipBrew.cpp
+index 5ead2f9..6d825f0 100644
+--- a/src/FlipBrew.cpp
++++ b/src/FlipBrew.cpp
+@@ -2,6 +2,8 @@
+ #include "FlipFind.h"
+ #include "SimpleIni.h"
+ #include <array>
++#include <chrono>
++#include <thread>
+ #include <format>
+ #include <string>
+ #include <vector>
+@@ -31,7 +33,7 @@ namespace FlipBrew {
+ 		bool g_on = false;
+ 		RE::TESBoundObject* g_bottle = nullptr;  // Alchemy Requires Bottles Redux.esp 0x800 (none: unlimited)
+ 		std::uintptr_t g_alchemyVtbl = 0;
+-		bool g_session = false, g_gone = false;
++		bool g_session = false, g_gone = false, g_waitBox = false;
+ 		int g_pick = -1;
+ 		RE::TESBoundObject* g_pickForm = nullptr;  // the spirit picked in the Spirits tab (or the default one)
+ 
+@@ -144,22 +146,23 @@ namespace FlipBrew {
+ 			else v->Invoke("_root.Menu.UpdateButtonText", nullptr, nullptr, 0);
+ 		}
+ 
+-		// the menu's own exit (like Tab: you get up), on a later frame and never under an open message box
+-		void Leave(int a_frames) {
+-			SKSE::GetTaskInterface()->AddTask([a_frames] {
+-				auto* ui = RE::UI::GetSingleton();
+-				auto menu = Menu();
+-				if (!menu) return;
+-				// Dec 9 crash (out of spirits): never leave while a message box is up, however long it stays (was 600 frames)
+-				if (ui->IsMenuOpen(RE::MessageBoxMenu::MENU_NAME)) { Leave(a_frames); return; }
+-				if (a_frames < 1000 && menu->uiMovie) {
+-					menu->uiMovie->Invoke("_root.Menu.onExitButtonPress", nullptr, nullptr, 0);
+-					Leave(1000);  // check once more on the next frames
+-				} else if (a_frames >= 1000 && a_frames < 1015) {
+-					Leave(a_frames + 1);
+-				} else if (a_frames >= 1015) {
+-					RE::UIMessageQueue::GetSingleton()->AddMessage(RE::BSFixedString(RE::CraftingMenu::MENU_NAME), RE::UI_MESSAGE_TYPE::kHide, nullptr);
+-				}
++		// the menu's own exit (like Tab: you get up), on a later frame. Never under an open message box: the "new effects
++		// discovered" box after a brew refreshes the menu's list when you press OK, which crashed (Nov 28, Dec 9) once the
++		// menu was gone. Dec 9: wait for that box to CLOSE (the menu sink calls this again); re-queueing a task every
++		// frame instead spun inside one frame - first it gave up at once (the crash), then it froze the game.
++		void Leave() {
++			SKSE::GetTaskInterface()->AddTask([] {
++				if (!Menu()) return;
++				if (RE::UI::GetSingleton()->IsMenuOpen(RE::MessageBoxMenu::MENU_NAME)) { g_waitBox = true; return; }
++				if (auto menu = Menu(); menu->uiMovie) menu->uiMovie->Invoke("_root.Menu.onExitButtonPress", nullptr, nullptr, 0);
++				std::thread([] {  // still open half a second later: hide it (unless a box came up meanwhile)
++					std::this_thread::sleep_for(std::chrono::milliseconds(500));
++					SKSE::GetTaskInterface()->AddTask([] {
++						if (!Menu()) return;
++						if (RE::UI::GetSingleton()->IsMenuOpen(RE::MessageBoxMenu::MENU_NAME)) { g_waitBox = true; return; }
++						RE::UIMessageQueue::GetSingleton()->AddMessage(RE::BSFixedString(RE::CraftingMenu::MENU_NAME), RE::UI_MESSAGE_TYPE::kHide, nullptr);
++					});
++				}).detach();
+ 			});
+ 		}
+ 
+@@ -168,7 +171,7 @@ namespace FlipBrew {
+ 			g_gone = true;
+ 			if (auto menu = Menu(); menu && menu->uiMovie) menu->uiMovie->SetVariable("_root.ALC_Ready", RE::GFxValue(false));
+ 			Say(a_note);
+-			Leave(0);
++			Leave();
+ 		}
+ 
+ 		// after a count: out of bottles / spirits (or no spirit you have the bottles for) -> leave; else the spirit to use
+@@ -242,9 +245,14 @@ namespace FlipBrew {
+ 			using Ctl = RE::BSEventNotifyControl;
+ 
+ 			Ctl ProcessEvent(const RE::MenuOpenCloseEvent* e, RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override {
++				if (e && !e->opening && g_waitBox && e->menuName == RE::MessageBoxMenu::MENU_NAME) {  // the box we waited for is gone
++					g_waitBox = false;
++					Leave();
++					return Ctl::kContinue;
++				}
+ 				if (!e || e->menuName != RE::CraftingMenu::MENU_NAME) return Ctl::kContinue;
+ 				if (e->opening) SKSE::GetTaskInterface()->AddTask([] { Start(0); });
+-				else { g_session = false; g_gone = false; g_pick = -1; g_pickForm = nullptr; }
++				else { g_session = false; g_gone = false; g_waitBox = false; g_pick = -1; g_pickForm = nullptr; }
+ 				return Ctl::kContinue;
+ 			}
+ 			Ctl ProcessEvent(const SKSE::ModCallbackEvent* e, RE::BSTEventSource<SKSE::ModCallbackEvent>*) override {

@@ -1,0 +1,36 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index 7b01f8b..c9a7091 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -4464,15 +4464,29 @@ namespace FlipPerkTree {
+ 			auto* node = FindNode(avi->perkTree, At<std::uint32_t>(s, 0x48));
+ 			return node ? node->perk : nullptr;
+ 		}
++		// Dec 9b (a crash came right after the second level-up's re-colour; no log): the pass also lights each star's lines,
++		// indexing the star's line list (StatsNode+0x28 data, +0x38 count) by the tree node's children - a star whose
++		// lines don't match (or aren't built yet) is skipped. Nothing runs while a Level Up menu is still up. Logged.
+ 		void Recolour(RE::StatsMenu* m) {
++			if (RE::UI::GetSingleton()->IsMenuOpen("LevelUp Menu")) { logger::info("FlipPerkTree: re-colour skipped, Level Up menu open"); return; }
+ 			std::uint32_t n = 0;
+ 			auto** d = Stars(m, n);
+ 			if (!d) return;
+ 			struct Fn { void* vtbl; void* tree; } f{ reinterpret_cast<void*>(REL::ID(215987).address()), nullptr };
+ 			using Call = std::uint32_t (*)(Fn*, std::uint8_t**);
+ 			const auto call = *reinterpret_cast<Call*>(f.vtbl);
+-			for (std::uint32_t i = 0; i < n; ++i)
+-				if (d[i]) call(&f, &d[i]);
++			std::uint32_t done = 0, skipped = 0;
++			for (std::uint32_t i = 0; i < n; ++i) {
++				auto* s = d[i];
++				if (!s || At<std::uint32_t>(s, 0x40) != 0) continue;
++				auto* avi = RE::ActorValueList::GetSingleton()->GetActorValueInfo(static_cast<RE::ActorValue>(At<std::uint32_t>(s, 0x44)));
++				auto* node = avi && avi->perkTree ? FindNode(avi->perkTree, At<std::uint32_t>(s, 0x48)) : nullptr;
++				const auto lines = At<std::uint32_t>(s, 0x38);
++				if (!node || !node->perk || node->children.size() > lines || (node->children.size() && !At<void*>(s, 0x28))) { ++skipped; continue; }
++				call(&f, &d[i]);
++				++done;
++			}
++			logger::info("FlipPerkTree: re-coloured {} stars ({} skipped)", done, skipped);
+ 		}
+ 
+ 		struct BuyHook {

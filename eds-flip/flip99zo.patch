@@ -1,0 +1,290 @@
+diff --git a/src/Events.cpp b/src/Events.cpp
+index 0f24024..6b55407 100644
+--- a/src/Events.cpp
++++ b/src/Events.cpp
+@@ -567,6 +567,7 @@ static std::int32_t OnUpdate() {
+ 		FlipOutfit::Tick();
+ 		FlipLids::Tick();
+ 		FlipSlow::Tick();
++		FlipDisease::Tick();
+ 		FlipCold::Tick();
+ 		FlipWeaponLock::Tick();
+ 		FlipSnapWatch::Tick();
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index ad3b8a8..d623b35 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -3163,3 +3163,219 @@ namespace FlipSlow {
+ 	}
+ 	void Revert() { g_applied = 0.f; g_cur = 1.f; g_act = 1.f; }
+ }
++
++// =====================================================================================================================
++// FlipDisease (Dec 9, user: no random diseases - each hit builds a disease up, resist disease slows the build, each
++// disease takes hold at its own threshold, and the build fades over time so a later fight starts clean).
++// - Which disease a creature carries: its race's attack data disease spells (that was the random roll; those links are
++//   cut at load so the old roll never happens) plus disease spells in the race's spell list (Requiem's bears), plus
++//   Native.ini [DiseaseCarriers] RaceEditorID = 0xID~Plugin.
++// - A melee hit from it on you: build += HitValue ([DiseaseRaces] RaceEditorID = value overrides it) x PowerMult on a
++//   power attack x (1 - resist disease %). Blocked hits add nothing. A disease you already have (any stage: its name is
++//   in the spell's) builds nothing.
++// - The build fades DecayPerHour points every in-game hour. At its threshold (Threshold, [DiseaseThreshold] Name = n)
++//   you get the disease's regular stage (Survival Mode Improved takes it on from there); corner notes at 50% and 80%.
++// - Anything else that still gives you a disease straight from an attacker's hit is taken back (logged).
++// - Cosave 'DISB'.
++// =====================================================================================================================
++namespace FlipDisease {
++	namespace {
++		bool g_on = false;
++		float g_hit = 10.f, g_power = 1.5f, g_threshold = 100.f, g_decay = 10.f;
++		std::unordered_map<RE::TESRace*, std::vector<RE::SpellItem*>> g_carry;
++		std::unordered_map<std::string, float> g_raceHit, g_cap;   // race editor id / disease name (lower case)
++		std::unordered_map<RE::FormID, std::vector<RE::SpellItem*>> g_byEffect;
++		std::unordered_map<RE::FormID, float> g_build;   // regular-stage disease spell -> points
++		double g_hours = -1.0;
++		std::unordered_set<RE::SpellItem*> g_had;   // your diseases, a moment ago
++		double g_snap = 0.0;
++
++		std::string Lower(std::string s) {
++			for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
++			return s;
++		}
++		bool IsDisease(RE::SpellItem* s) { return s && s->GetSpellType() == RE::MagicSystem::SpellType::kDisease; }
++		std::string Name(RE::SpellItem* s) { return s && s->GetName() ? s->GetName() : ""; }
++		double Hours() { auto* c = RE::Calendar::GetSingleton(); return c ? c->GetHoursPassed() : 0.0; }
++		RE::TESForm* Parse(const std::string& v) {   // 0xID~Plugin
++			const auto t = v.find('~');
++			if (t == std::string::npos) return nullptr;
++			const auto id = static_cast<RE::FormID>(std::strtoul(v.substr(0, t).c_str(), nullptr, 16));
++			return RE::TESDataHandler::GetSingleton()->LookupForm(id, v.substr(t + 1));
++		}
++		void Add(RE::TESRace* r, RE::SpellItem* s) {
++			auto& v = g_carry[r];
++			if (std::find(v.begin(), v.end(), s) == v.end()) v.push_back(s);
++		}
++		bool Has(RE::PlayerCharacter* pc, RE::SpellItem* d) {   // any stage of it
++			const auto want = Lower(Name(d));
++			if (want.empty()) return pc->HasSpell(d);
++			for (auto* s : pc->GetActorRuntimeData().addedSpells)
++				if (IsDisease(s) && Lower(Name(s)).find(want) != std::string::npos) return true;
++			return false;
++		}
++		void Decay() {
++			const double h = Hours();
++			if (g_hours >= 0.0 && h > g_hours) {
++				const float d = static_cast<float>(h - g_hours) * g_decay;
++				for (auto it = g_build.begin(); it != g_build.end();)
++					if ((it->second -= d) <= 0.f) it = g_build.erase(it); else ++it;
++			}
++			g_hours = h;
++		}
++		float Cap(RE::SpellItem* d) {
++			auto it = g_cap.find(Lower(Name(d)));
++			return it != g_cap.end() ? it->second : g_threshold;
++		}
++
++		void OnHit(RE::Actor* a, bool power) {
++			auto* pc = PC();
++			auto* race = a->GetRace();
++			auto it = race ? g_carry.find(race) : g_carry.end();
++			if (!pc || it == g_carry.end()) return;
++			Decay();
++			float v = g_hit;
++			if (const char* e = race->GetFormEditorID(); e && *e)
++				if (auto r = g_raceHit.find(Lower(e)); r != g_raceHit.end()) v = r->second;
++			if (power) v *= g_power;
++			const float resist = std::clamp(pc->AsActorValueOwner()->GetActorValue(RE::ActorValue::kResistDisease), 0.f, 100.f);
++			v *= 1.f - resist / 100.f;
++			if (v <= 0.f) return;
++			const bool vampire = pc->HasKeywordString("Vampire");
++			for (auto* d : it->second) {
++				if (Has(pc, d) || (vampire && Lower(Name(d)).find("sanguinare") != std::string::npos)) { g_build.erase(d->GetFormID()); continue; }
++				const float cap = Cap(d), before = g_build[d->GetFormID()], now = before + v;
++				if (now >= cap) {
++					g_build.erase(d->GetFormID());
++					pc->AddSpell(d);
++					g_had.insert(d);
++					RE::DebugNotification(("You've caught " + Name(d) + ".").c_str());
++					logger::info("FlipDisease: {} from {} ({:.0f} / {:.0f})", Name(d), race->GetFormEditorID(), now, cap);
++					continue;
++				}
++				g_build[d->GetFormID()] = now;
++				for (const float mark : { 0.5f, 0.8f })
++					if (before < cap * mark && now >= cap * mark)
++						RE::DebugNotification(mark < 0.6f ? ("You feel the first signs of " + Name(d) + ".").c_str() :
++						                                    (Name(d) + " is close to taking hold.").c_str());
++			}
++		}
++
++		struct Sinks : RE::BSTEventSink<RE::TESHitEvent>, RE::BSTEventSink<RE::TESMagicEffectApplyEvent> {
++			static Sinks* Get() { static Sinks x; return &x; }
++			Ctl ProcessEvent(const RE::TESHitEvent* e, RE::BSTEventSource<RE::TESHitEvent>*) override {
++				if (!e || !e->target || !e->target->IsPlayerRef() || !e->cause || e->cause->IsPlayerRef()) return Ctl::kContinue;
++				if (e->flags.any(RE::TESHitEvent::Flag::kHitBlocked)) return Ctl::kContinue;
++				if (auto* src = e->source ? RE::TESForm::LookupByID(e->source) : nullptr; src && !src->Is(RE::FormType::Weapon)) return Ctl::kContinue;
++				auto* a = e->cause->As<RE::Actor>();
++				if (!a) return Ctl::kContinue;
++				const RE::ActorHandle h = a->GetHandle();
++				const bool power = e->flags.any(RE::TESHitEvent::Flag::kPowerAttack);
++				SKSE::GetTaskInterface()->AddTask([h, power] { if (auto p = h.get()) OnHit(p.get(), power); });
++				return Ctl::kContinue;
++			}
++			Ctl ProcessEvent(const RE::TESMagicEffectApplyEvent* e, RE::BSTEventSource<RE::TESMagicEffectApplyEvent>*) override {
++				if (!e || !e->target || !e->target->IsPlayerRef() || !e->caster || e->caster->IsPlayerRef() || !e->caster->As<RE::Actor>())
++					return Ctl::kContinue;
++				auto it = g_byEffect.find(e->magicEffect);
++				if (it == g_byEffect.end()) return Ctl::kContinue;
++				auto spells = it->second;
++				const std::string who = e->caster->GetName() ? e->caster->GetName() : "";
++				SKSE::GetTaskInterface()->AddTask([spells, who] {
++					auto* pc = PC();
++					if (!pc) return;
++					for (auto* s : spells)
++						if (pc->HasSpell(s) && !g_had.contains(s)) {
++							pc->RemoveSpell(s);
++							logger::info("FlipDisease: random {} from {} taken back", Name(s), who);
++						}
++				});
++				return Ctl::kContinue;
++			}
++		};
++	}
++
++	void Init() {
++		g_on = IniOn("Disease");
++		if (!g_on) return;
++		CSimpleIniA ini;
++		ini.SetUnicode();
++		ini.SetMultiKey(false);
++		if (ini.LoadFile("Data/SKSE/Plugins/EquipmentDurability/Native.ini") >= 0) {
++			g_hit = static_cast<float>(ini.GetDoubleValue("Disease", "HitValue", 10.0));
++			g_power = static_cast<float>(ini.GetDoubleValue("Disease", "PowerMult", 1.5));
++			g_threshold = static_cast<float>(ini.GetDoubleValue("Disease", "Threshold", 100.0));
++			g_decay = static_cast<float>(ini.GetDoubleValue("Disease", "DecayPerHour", 10.0));
++			CSimpleIniA::TNamesDepend keys;
++			if (ini.GetAllKeys("DiseaseRaces", keys))
++				for (auto& k : keys) g_raceHit[Lower(k.pItem)] = static_cast<float>(ini.GetDoubleValue("DiseaseRaces", k.pItem, g_hit));
++			keys.clear();
++			if (ini.GetAllKeys("DiseaseThreshold", keys))
++				for (auto& k : keys) g_cap[Lower(k.pItem)] = static_cast<float>(ini.GetDoubleValue("DiseaseThreshold", k.pItem, g_threshold));
++			keys.clear();
++			std::unordered_map<std::string, RE::SpellItem*> extra;
++			if (ini.GetAllKeys("DiseaseCarriers", keys))
++				for (auto& k : keys)
++					if (auto* s = Parse(ini.GetValue("DiseaseCarriers", k.pItem, ""))) extra[Lower(k.pItem)] = s->As<RE::SpellItem>();
++			auto* dh = RE::TESDataHandler::GetSingleton();
++			int cut = 0;
++			for (auto* r : dh->GetFormArray<RE::TESRace>()) {
++				if (!r) continue;
++				if (r->attackDataMap)
++					for (auto& kv : r->attackDataMap->attackDataMap)
++						if (auto& ad = kv.second; ad && IsDisease(ad->data.attackSpell)) {
++							Add(r, ad->data.attackSpell);
++							ad->data.attackSpell = nullptr;   // no more random roll
++							++cut;
++						}
++				if (auto* sl = r->actorEffects; sl && sl->spells)
++					for (std::uint32_t i = 0; i < sl->numSpells; ++i)
++						if (IsDisease(sl->spells[i])) Add(r, sl->spells[i]);
++				if (const char* e = r->GetFormEditorID(); e && *e)
++					if (auto x = extra.find(Lower(e)); x != extra.end() && x->second) Add(r, x->second);
++			}
++			for (auto* s : dh->GetFormArray<RE::SpellItem>())
++				if (IsDisease(s))
++					for (auto* ef : s->effects)
++						if (ef && ef->baseEffect) g_byEffect[ef->baseEffect->GetFormID()].push_back(s);
++			logger::info("FlipDisease: on - hit {} (power x{}), threshold {}, fade {}/h; {} carrier races, {} random disease attacks cut",
++				g_hit, g_power, g_threshold, g_decay, g_carry.size(), cut);
++		}
++		auto* src = RE::ScriptEventSourceHolder::GetSingleton();
++		src->AddEventSink<RE::TESHitEvent>(Sinks::Get());
++		src->AddEventSink<RE::TESMagicEffectApplyEvent>(Sinks::Get());
++	}
++
++	void Tick() {
++		if (!g_on) return;
++		const double now = Now();
++		if (now - g_snap < 0.5) return;
++		g_snap = now;
++		auto* pc = PC();
++		if (!pc) return;
++		g_had.clear();
++		for (auto* s : pc->GetActorRuntimeData().addedSpells)
++			if (IsDisease(s)) g_had.insert(s);
++	}
++
++	void Save(SKSE::SerializationInterface* a_intfc) {
++		if (!a_intfc->OpenRecord('DISB', 1)) return;
++		Decay();
++		const auto n = static_cast<std::uint32_t>(g_build.size());
++		a_intfc->WriteRecordData(n);
++		for (auto& [id, v] : g_build) { a_intfc->WriteRecordData(id); a_intfc->WriteRecordData(v); }
++	}
++	void Load(SKSE::SerializationInterface* a_intfc, std::uint32_t) {
++		g_build.clear();
++		std::uint32_t n = 0;
++		if (!a_intfc->ReadRecordData(n)) return;
++		for (std::uint32_t i = 0; i < n && i < 256; ++i) {
++			RE::FormID id = 0, nid = 0;
++			float v = 0.f;
++			if (!a_intfc->ReadRecordData(id) || !a_intfc->ReadRecordData(v)) return;
++			if (a_intfc->ResolveFormID(id, nid)) g_build[nid] = v;
++		}
++		g_hours = -1.0;   // fading counts from the moment you're back in the game
++	}
++	void Revert() { g_build.clear(); g_hours = -1.0; g_had.clear(); }
++}
+diff --git a/src/FlipNative.h b/src/FlipNative.h
+index 213a47d..e70d738 100644
+--- a/src/FlipNative.h
++++ b/src/FlipNative.h
+@@ -92,3 +92,13 @@ namespace FlipSlow {
+ 	void Load(SKSE::SerializationInterface* a_intfc, std::uint32_t a_length);
+ 	void Revert();
+ }
++// FLIP Dec 9 (user: diseases build up with each hit instead of a random roll; resist disease slows it; each disease has
++// a threshold; the build fades with time). Native.ini [Disease], [DiseaseRaces], [DiseaseThreshold], [DiseaseCarriers].
++// Cosave 'DISB'.
++namespace FlipDisease {
++	void Init();
++	void Tick();
++	void Save(SKSE::SerializationInterface* a_intfc);
++	void Load(SKSE::SerializationInterface* a_intfc, std::uint32_t a_length);
++	void Revert();
++}
+diff --git a/src/Prefix.cpp b/src/Prefix.cpp
+index b9bb556..319c292 100644
+--- a/src/Prefix.cpp
++++ b/src/Prefix.cpp
+@@ -1113,6 +1113,7 @@ namespace Prefix {
+ 			FlipOutfit::Save(a_intfc); // 'WUOS'
+ 			FlipFav::Save(a_intfc);    // 'FAVS'
+ 			FlipSlow::Save(a_intfc);   // 'SLOW'
++			FlipDisease::Save(a_intfc); // 'DISB'
+ 		}
+ 
+ 		void Load(SKSE::SerializationInterface* a_intfc) {
+@@ -1132,9 +1133,10 @@ namespace Prefix {
+ 				else if (type == 'WUOS') FlipOutfit::Load(a_intfc, length);
+ 				else if (type == 'FAVS') FlipFav::Load(a_intfc, length);
+ 				else if (type == 'SLOW') FlipSlow::Load(a_intfc, length);
++				else if (type == 'DISB') FlipDisease::Load(a_intfc, length);
+ 		}
+ 
+-		void Revert(SKSE::SerializationInterface*) { g_applied = {}; g_oldHealRate = 0.0f; g_school = {}; g_spd = {}; FlipSave::Revert(); FlipTorch::Revert(); FlipLoot::Revert(); FlipPace::Revert(); FlipOutfit::Revert(); FlipFav::Revert(); FlipGuides::Revert(); FlipSlow::Revert(); }
++		void Revert(SKSE::SerializationInterface*) { g_applied = {}; g_oldHealRate = 0.0f; g_school = {}; g_spd = {}; FlipSave::Revert(); FlipTorch::Revert(); FlipLoot::Revert(); FlipPace::Revert(); FlipOutfit::Revert(); FlipFav::Revert(); FlipGuides::Revert(); FlipSlow::Revert(); FlipDisease::Revert(); }
+ 	}
+ 
+ 	bool Enabled() { return g_enabled; }
+diff --git a/src/main.cpp b/src/main.cpp
+index 8f6e752..b5d9133 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -47,6 +47,7 @@ static void SKSEMessageHandler(SKSE::MessagingInterface::Message* message)
+ 		FlipSnapWatch::Init();
+ 		FlipFPDir::Init();
+ 		FlipTools::Init();
++		FlipDisease::Init();
+ 		PlayerGraphEventHook::Install();
+ 		// Account for other plugins hat might add new temper recipes
+ 		SKSE::GetTaskInterface()->AddTask([] { Utility::GetSingleton()->CacheTemperRecipes(); });

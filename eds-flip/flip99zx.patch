@@ -1,0 +1,245 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index 4da1522..7b01f8b 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -3989,6 +3989,7 @@ namespace FlipNatives {
+ 		std::int32_t SellFish(RE::StaticFunctionTag*) { return FlipFish::Sell(); }
+ 		std::int32_t SellTrophySlot(RE::StaticFunctionTag*, std::int32_t a_slot) { return FlipTrophy::SellSlot(a_slot); }
+ 		std::int32_t SellFishSlot(RE::StaticFunctionTag*, std::int32_t a_slot) { return FlipFish::SellSlot(a_slot); }
++		void RefreshPerkTree(RE::StaticFunctionTag*) { FlipPerkTree::RefreshStars(); }
+ 	}
+ 	bool Register(RE::BSScript::IVirtualMachine* a_vm) {
+ 		a_vm->RegisterFunction("ToolLevel", "FLIP_Native", ToolLevel);
+@@ -3997,6 +3998,7 @@ namespace FlipNatives {
+ 		a_vm->RegisterFunction("SellFish", "FLIP_Native", SellFish);
+ 		a_vm->RegisterFunction("SellTrophySlot", "FLIP_Native", SellTrophySlot);
+ 		a_vm->RegisterFunction("SellFishSlot", "FLIP_Native", SellFishSlot);
++		a_vm->RegisterFunction("RefreshPerkTree", "FLIP_Native", RefreshPerkTree);
+ 		return true;
+ 	}
+ }
+@@ -4399,3 +4401,197 @@ namespace FlipDisease {
+ 	}
+ 	void Revert() { g_build.clear(); g_hours = -1.0; g_had.clear(); }
+ }
++
++// =====================================================================================================================
++// FlipPerkTree (Dec 9, user: newly reachable perks should turn blue at once after a level-up, without reopening the perk
++// menu; a hub star's ring of small stars should unlock one by one inside the menu, bottom first, each like a click, with
++// the controls locked while they play).
++// Game code (AE 1.6.1170, read from a memory copy of the running game):
++//  - StatsMenu::BuyPerk (52521) buys the selected star: menu+0x1C8 = StatsNode*, its tree node index at +0x48, the tree's
++//    actor value at +0x44, +0x40 = 0 for a perk star. It checks the perk's conditions, adds it, plays the select sound,
++//    takes one perk point and re-colours every star. Its only caller is the confirm box's yes (52592 +0x36).
++//  - The stars of the open tree: BSTArray<StatsNode*> at menu+0x2C0 (count +0x2D0). The re-colour pass is a functor
++//    (vtable 215987, second word null) run on each element; it sends each star its owned / available animation event.
++// Native.ini [PerkTree] Enabled, FirstDelay (s before the first small star), StepDelay (s between small stars),
++// OpenGlobal (0xID~Plugin: set to 1 only while a small star is being bought, so its lock condition lets it through).
++// [PerkClusters] <hub 0xID~Plugin> = <small star>, <small star>, ... in unlock order.
++namespace FlipPerkTree {
++	namespace {
++		bool g_on = false;
++		float g_first = 0.6f, g_step = 0.35f;
++		RE::TESGlobal* g_open = nullptr;
++		std::unordered_map<RE::BGSPerk*, std::vector<RE::BGSPerk*>> g_clusters;
++		std::atomic<bool> g_busy{ false };
++		std::atomic<std::uint32_t> g_run{ 0 };
++
++		RE::TESForm* Parse(std::string v) {   // 0xID~Plugin
++			while (!v.empty() && std::isspace(static_cast<unsigned char>(v.front()))) v.erase(0, 1);
++			while (!v.empty() && std::isspace(static_cast<unsigned char>(v.back()))) v.pop_back();
++			const auto t = v.find('~');
++			if (t == std::string::npos) return nullptr;
++			const auto id = static_cast<RE::FormID>(std::strtoul(v.substr(0, t).c_str(), nullptr, 16));
++			return RE::TESDataHandler::GetSingleton()->LookupForm(id, v.substr(t + 1));
++		}
++		RE::StatsMenu* Menu() {
++			auto* ui = RE::UI::GetSingleton();
++			if (!ui || !ui->IsMenuOpen(RE::StatsMenu::MENU_NAME)) return nullptr;
++			return ui->GetMenu<RE::StatsMenu>().get();
++		}
++		std::uint8_t* Bytes(void* p) { return reinterpret_cast<std::uint8_t*>(p); }
++		template <class T> T& At(void* p, std::size_t off) { return *reinterpret_cast<T*>(Bytes(p) + off); }
++		std::uint8_t** Stars(RE::StatsMenu* m, std::uint32_t& n) {
++			n = At<std::uint32_t>(m, 0x2D0);
++			auto** d = At<std::uint8_t**>(m, 0x2C0);
++			if (!d || n > 4096) { n = 0; return nullptr; }
++			return d;
++		}
++		RE::BGSSkillPerkTreeNode* FindNode(RE::BGSSkillPerkTreeNode* root, std::uint32_t idx) {
++			std::vector<RE::BGSSkillPerkTreeNode*> todo{ root };
++			std::unordered_set<RE::BGSSkillPerkTreeNode*> seen;
++			while (!todo.empty()) {
++				auto* n = todo.back();
++				todo.pop_back();
++				if (!n || !seen.insert(n).second) continue;
++				if (n->index == idx) return n;
++				for (auto* c : n->children) todo.push_back(c);
++			}
++			return nullptr;
++		}
++		RE::BGSPerk* StarPerk(std::uint8_t* s) {   // the perk (first rank) a star stands for
++			if (!s || At<std::uint32_t>(s, 0x40) != 0) return nullptr;
++			auto* avi = RE::ActorValueList::GetSingleton()->GetActorValueInfo(static_cast<RE::ActorValue>(At<std::uint32_t>(s, 0x44)));
++			if (!avi || !avi->perkTree) return nullptr;
++			auto* node = FindNode(avi->perkTree, At<std::uint32_t>(s, 0x48));
++			return node ? node->perk : nullptr;
++		}
++		void Recolour(RE::StatsMenu* m) {
++			std::uint32_t n = 0;
++			auto** d = Stars(m, n);
++			if (!d) return;
++			struct Fn { void* vtbl; void* tree; } f{ reinterpret_cast<void*>(REL::ID(215987).address()), nullptr };
++			using Call = std::uint32_t (*)(Fn*, std::uint8_t**);
++			const auto call = *reinterpret_cast<Call*>(f.vtbl);
++			for (std::uint32_t i = 0; i < n; ++i)
++				if (d[i]) call(&f, &d[i]);
++		}
++
++		struct BuyHook {
++			static void thunk(RE::StatsMenu* a_menu);
++			static inline REL::Relocation<decltype(thunk)> func;
++		};
++		struct InputHook {
++			static bool thunk(RE::MenuEventHandler* a_this, RE::InputEvent* a_event) {
++				if (g_busy) return false;   // a cluster is unlocking: no moving, no leaving
++				return func(a_this, a_event);
++			}
++			static inline REL::Relocation<decltype(thunk)> func;
++		};
++
++		// buy one small star the way a click does: select it, let its lock open, hand over the point it costs
++		void BuyOne(std::uint32_t a_run, RE::BGSPerk* a_perk) {
++			if (g_run != a_run) return;
++			auto* m = Menu();
++			auto* pc = PC();
++			if (!m || !pc) { g_busy = false; return; }
++			if (pc->HasPerk(a_perk)) return;
++			std::uint32_t n = 0;
++			auto** d = Stars(m, n);
++			std::uint8_t* star = nullptr;
++			for (std::uint32_t i = 0; d && i < n && !star; ++i)
++				if (StarPerk(d[i]) == a_perk) star = d[i];
++			if (!star) {   // not on the open tree: hand it over quietly
++				pc->AddPerk(a_perk);
++				Recolour(m);
++				logger::warn("FlipPerkTree: {:08X} has no star on the open tree, added without the animation", a_perk->GetFormID());
++				return;
++			}
++			auto& sel = At<std::uint8_t*>(m, 0x1C8);
++			auto* old = sel;
++			auto& pts = pc->GetGameStatsData().perkCount;
++			const auto before = pts;
++			pts = static_cast<std::int8_t>(before + 1);
++			if (g_open) g_open->value = 1.f;
++			sel = star;
++			BuyHook::func(m);
++			sel = old;
++			if (g_open) g_open->value = 0.f;
++			if (pts != before) pts = before;   // the purchase didn't take the point (or a mod gave one): no free points either way
++			if (!pc->HasPerk(a_perk)) {
++				pc->AddPerk(a_perk);
++				Recolour(m);
++				logger::warn("FlipPerkTree: {:08X} refused the menu purchase (conditions?), added directly", a_perk->GetFormID());
++			}
++		}
++		void Start(RE::BGSPerk* a_hub) {
++			auto it = g_clusters.find(a_hub);
++			if (it == g_clusters.end()) return;
++			std::vector<RE::BGSPerk*> todo;
++			for (auto* p : it->second)
++				if (p && !PC()->HasPerk(p)) todo.push_back(p);
++			if (todo.empty()) return;
++			const auto run = ++g_run;
++			g_busy = true;
++			logger::info("FlipPerkTree: {:08X} bought, unlocking {} small stars", a_hub->GetFormID(), todo.size());
++			std::thread([run, todo]() {
++				std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int>(g_first * 1000.f)));
++				for (auto* p : todo) {
++					if (g_run != run) return;
++					SKSE::GetTaskInterface()->AddUITask([run, p]() { BuyOne(run, p); });
++					std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int>(g_step * 1000.f)));
++				}
++				SKSE::GetTaskInterface()->AddUITask([run]() {
++					if (g_run == run) g_busy = false;
++				});
++			}).detach();
++		}
++		void BuyHook::thunk(RE::StatsMenu* a_menu) {
++			RE::BGSPerk* hub = nullptr;
++			if (g_on && !g_busy) {
++				auto* s = At<std::uint8_t*>(a_menu, 0x1C8);
++				for (auto* p = StarPerk(s); p; p = p->nextPerk)
++					if (g_clusters.contains(p)) { hub = p; break; }
++			}
++			func(a_menu);
++			if (hub && PC() && PC()->HasPerk(hub)) Start(hub);
++		}
++	}
++
++	void RefreshStars() {
++		if (!g_on) return;
++		SKSE::GetTaskInterface()->AddUITask([]() {
++			if (auto* m = Menu()) Recolour(m);
++		});
++	}
++
++	void Init() {
++		g_on = IniOn("PerkTree");
++		if (!g_on) return;
++		CSimpleIniA ini;
++		ini.SetUnicode();
++		ini.SetMultiKey(false);
++		if (ini.LoadFile("Data/SKSE/Plugins/EquipmentDurability/Native.ini") >= 0) {
++			g_first = static_cast<float>(ini.GetDoubleValue("PerkTree", "FirstDelay", 0.6));
++			g_step = static_cast<float>(ini.GetDoubleValue("PerkTree", "StepDelay", 0.35));
++			if (auto* f = Parse(ini.GetValue("PerkTree", "OpenGlobal", ""))) g_open = f->As<RE::TESGlobal>();
++			CSimpleIniA::TNamesDepend keys;
++			if (ini.GetAllKeys("PerkClusters", keys))
++				for (auto& k : keys) {
++					auto* hub = Parse(k.pItem);
++					auto* hp = hub ? hub->As<RE::BGSPerk>() : nullptr;
++					if (!hp) { logger::warn("FlipPerkTree: hub {} not found", k.pItem); continue; }
++					std::string list = ini.GetValue("PerkClusters", k.pItem, "");
++					std::size_t a = 0;
++					while (a <= list.size()) {
++						auto b = list.find(',', a);
++						if (b == std::string::npos) b = list.size();
++						if (auto* f = Parse(list.substr(a, b - a)); f && f->As<RE::BGSPerk>()) g_clusters[hp].push_back(f->As<RE::BGSPerk>());
++						a = b + 1;
++					}
++				}
++		}
++		BuyHook::func = SKSE::GetTrampoline().write_call<5>(REL::ID(52592).address() + 0x36, BuyHook::thunk);
++		REL::Relocation<std::uintptr_t> vt{ RE::VTABLE_StatsMenu[1] };
++		InputHook::func = vt.write_vfunc(0x1, InputHook::thunk);
++		logger::info("FlipPerkTree: on, {} clusters, open global {}", g_clusters.size(), g_open ? "set" : "none");
++	}
++}
+diff --git a/src/FlipNative.h b/src/FlipNative.h
+index 861fe26..c84cf02 100644
+--- a/src/FlipNative.h
++++ b/src/FlipNative.h
+@@ -136,3 +136,10 @@ namespace FlipDisease {
+ 	void Load(SKSE::SerializationInterface* a_intfc, std::uint32_t a_length);
+ 	void Revert();
+ }
++// FLIP Dec 9 (user): the open perk menu updates itself. RefreshStars re-colours every star the way a purchase does
++// (Static Skill Leveling raises skills behind the menu); star clusters: buying a hub star unlocks its small stars one by
++// one with the game's own purchase animation and sound, the menu ignoring input meanwhile. Native.ini [PerkTree].
++namespace FlipPerkTree {
++	void Init();
++	void RefreshStars();
++}
+diff --git a/src/main.cpp b/src/main.cpp
+index 4ce2bdd..01e5dda 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -86,6 +86,7 @@ static void SKSEMessageHandler(SKSE::MessagingInterface::Message* message)
+ 		FlipDisease::Init();
+ 		FlipTrophy::Init();
+ 		FlipFish::Init();
++		FlipPerkTree::Init();
+ 		PlayerGraphEventHook::Install();
+ 		// Account for other plugins hat might add new temper recipes
+ 		SKSE::GetTaskInterface()->AddTask([] { Utility::GetSingleton()->CacheTemperRecipes(); });

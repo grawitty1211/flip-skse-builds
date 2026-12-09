@@ -1,0 +1,31 @@
+diff --git a/src/FlipSave.cpp b/src/FlipSave.cpp
+index f01c7a4..1117b18 100644
+--- a/src/FlipSave.cpp
++++ b/src/FlipSave.cpp
+@@ -271,10 +271,25 @@ namespace FlipSave {
+ 			Ctl ProcessEvent(const RE::MenuOpenCloseEvent* e, RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override {
+ 				if (!e) return Ctl::kContinue;
+ 				if (e->menuName == RE::SleepWaitMenu::MENU_NAME && e->opening) {
++					// Dec 9b (user: still no save at the bed): the sleep menu opens before you lie down (sit state still normal),
++					// and a pending door autosave blocked it. A bed = the sit state, or the crosshair on furniture you can sleep
++					// in; the bed save takes over a pending autosave. Logged either way.
+ 					if (g_bedSave)
+ 						SKSE::GetTaskInterface()->AddTask([] {
+ 							auto* pc = PC();
+-							if (pc && pc->AsActorState()->GetSitSleepState() != RE::SIT_SLEEP_STATE::kNormal && !s.pending) DoSave("autosave: bed");
++							if (!pc) return;
++							const auto state = pc->AsActorState()->GetSitSleepState();
++							RE::TESObjectREFR* aim = nullptr;
++							if (auto* pick = RE::CrosshairPickData::GetSingleton())
++								aim = reinterpret_cast<RE::ObjectRefHandle*>(reinterpret_cast<std::uint8_t*>(pick) + 4)->get().get();
++							auto* furn = aim && aim->GetBaseObject() ? aim->GetBaseObject()->As<RE::TESFurniture>() : nullptr;
++							const bool bedAim = furn && furn->furnFlags.any(RE::TESFurniture::ActiveMarker::kCanSleep);
++							const bool bed = state != RE::SIT_SLEEP_STATE::kNormal || bedAim;
++							logger::info("Save Tokens: sleep menu, sit state {}, aiming at {:08X} ({}), pending {} -> {}", static_cast<int>(state),
++								aim ? aim->GetFormID() : 0, bedAim ? "bed" : "no bed", s.pending, bed ? "bed save" : "no save (waiting)");
++							if (!bed) return;
++							s.pending = false;
++							DoSave("autosave: bed");
+ 						});
+ 				} else if (e->menuName == RE::JournalMenu::MENU_NAME) {
+ 					const bool opening = e->opening;

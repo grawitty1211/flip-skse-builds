@@ -1,4 +1,7 @@
 // FlipPerkBook (Dec 10, user): the skills menu on parchment, flat, in place of the 3D star menu.
+// v21 (Dec 11, user): layers in an art tree, bottom up: the thick outer outline, the hover glows, the pictures (colour /
+// faint), the inner borders - so a glow never dims the perk it lights and always has the black outline round it; no tint
+// on the One-Handed page; the level badge is the vector badge again (badge4.svg, 256 px shown at 64 px).
 // v20 (Dec 11, user): the perks a hovered one opens get a steady faint silver glow (it flickered: Color.setTransform set the
 // alpha back to 100 every refresh while the blink pulled it down); the game's "increase Health?" box is replaced by a
 // confirmation card on the level-up card (cf: YES / NO banners; the answer goes to the hidden box's own buttonPress).
@@ -298,8 +301,8 @@ namespace FlipPerkTree {
 				return (hit[gy * 46 + gx] - 'a') * 2.0;
 			}
 			const char* AvIcon(std::uint32_t a_av);
-			int TintOf(std::uint32_t a_av) { return a_av == 6 ? 1 : 0; }      // tint frame (1 cool grey, 2 dark warm, 3 light; 0 none)
-			double TintAlpha(std::uint32_t a_av) { return a_av == 6 ? 40.0 : 0.0; }
+			int TintOf(std::uint32_t) { return 0; }      // tint frame (1 cool grey, 2 dark warm, 3 light; 0 none) - v21 (user): no tree is tinted
+			double TintAlpha(std::uint32_t) { return 0.0; }
 			RE::BSSoundHandle g_charge, g_ready;
 			namespace Snd {   // Skyrim.esm sound descriptors (UI sounds play in menus; the charge: MAGRestorationChargeSD, then MAGRestorationReadyLPSD)
 				constexpr RE::FormID kFocus = 0x3C759, kCancel = 0x3C752, kTick = 0x3C753, kCharge = 0x56622, kReady = 0x3F363, kForward = 0x604E7, kBack = 0x604E8,
@@ -572,10 +575,10 @@ namespace FlipPerkTree {
 								h.Invoke("loadMovie", nullptr, &u, 1);
 							}
 						}
-						SetNum(a_mv, c + ".rb.bd._x", -122.0);   // v18: the user's badge, 256 px, shown at 72 px round the level's centre
-						SetNum(a_mv, c + ".rb.bd._y", -38.0);
-						SetNum(a_mv, c + ".rb.bd._xscale", 72.0 / 256.0 * 100.0);
-						SetNum(a_mv, c + ".rb.bd._yscale", 72.0 / 256.0 * 100.0);
+						SetNum(a_mv, c + ".rb.bd._x", -118.0);   // v21: the vector badge, 256 px, shown at 64 px round the level's centre
+						SetNum(a_mv, c + ".rb.bd._y", -34.0);
+						SetNum(a_mv, c + ".rb.bd._xscale", 64.0 / 256.0 * 100.0);
+						SetNum(a_mv, c + ".rb.bd._yscale", 64.0 / 256.0 * 100.0);
 					}
 					if (IconOf(a)) SetNum(a_mv, c + ".icoG.m._yscale", std::clamp(static_cast<double>(base), 0.0, 100.0));   // the outline fills bottom-up by the level
 				}
@@ -845,11 +848,11 @@ namespace FlipPerkTree {
 					RE::GFxValue      u(url.c_str());
 					i.Invoke("loadMovie", nullptr, &u, 1);
 				};
-				RE::GFxValue ed = mc(art, "ed", 800.0), hl = mc(art, "hl", 900.0);
+				RE::GFxValue ed = mc(art, "ed", 800.0), hl = mc(art, "hl", 3.0);   // v21: glows under the pictures, over the outline (1)
 				for (int j = 0; j < static_cast<int>(t->secs.size()); ++j) {
 					const auto&       s = t->secs[j];
 					const std::string n = std::to_string(j);
-					RE::GFxValue      p = mc(art, "p" + n, 1.0 + j);
+					RE::GFxValue      p = mc(art, "p" + n, 10.0 + j);
 					if (p.IsDisplayObject()) {
 						pic(p, "c", 1.0, s.cx0, s.cy0, 1.0, "c" + n + ".dds", false);   // the colour pieces are full size, the rest half
 						pic(p, "g", 2.0, s.cx0, s.cy0, t->gS, "g" + n + ".dds", false);
@@ -857,8 +860,8 @@ namespace FlipPerkTree {
 					if (ed.IsDisplayObject()) pic(ed, "e" + n, 1.0 + j, s.ex0, s.ey0, t->eS, "e" + n + ".dds", true);
 					if (hl.IsDisplayObject()) pic(hl, "h" + n, 1.0 + j, s.hx0, s.hy0, t->hS, "h" + n + ".dds", false);
 				}
-				if (t->otiles.empty()) pic(art, "ol", 1000.0, 0.0, 0.0, 2.0, "ol.dds", true);
-				else if (RE::GFxValue ol = mc(art, "ol", 1000.0); ol.IsDisplayObject())   // v18: square tiles of one picture
+				if (t->otiles.empty()) pic(art, "ol", 1.0, 0.0, 0.0, 2.0, "ol.dds", true);
+				else if (RE::GFxValue ol = mc(art, "ol", 1.0); ol.IsDisplayObject())   // v18: square tiles of one picture
 					for (int n = 0; n < static_cast<int>(t->otiles.size()); ++n)
 						pic(ol, "o" + std::to_string(n), 1.0 + n, t->otiles[n].first, t->otiles[n].second, t->oS, "o" + std::to_string(n) + ".dds", true);
 				const int tint = TintOf(a_av) == 1 ? 1 : 0;   // v18: the page strips that fade the zoomed tree out, in its page's tint

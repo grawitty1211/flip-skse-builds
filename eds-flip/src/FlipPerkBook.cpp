@@ -1,4 +1,7 @@
 // FlipPerkBook (Dec 10, user): the skills menu on parchment, flat, in place of the 3D star menu.
+// v11: every skill card has its name on a ribbon with its level in a badge at the ribbon's left end, the ribbon over
+// the icon (it slides off when the icon grows into the tree); skills without art show the crafting menu's icon for now;
+// zoomed cards stack by how far they're grown (one shrinking back stays above the resting ones: no pop behind).
 // v10: the One-Handed skill is hovered through its sword's shape (in within 6 px, out only past 30 px), glows and bobs
 // with eased starts and stops; no underline under the skills; its level sits clear of the hilt; the grow into the tree
 // swaps pictures right at the icon (ease-out); the hold hums like a restoration spell charging (no more gasps).
@@ -100,6 +103,7 @@ namespace FlipPerkTree {
 				std::string title, text, icon;
 				double      flip = 0.0;
 				bool        iconDone = false;
+				int         depth = 0;   // its depth in the cards clip (1 + index resting, 30+ while grown)
 			};
 			std::vector<Card> g_cards;
 			struct Line
@@ -115,6 +119,7 @@ namespace FlipPerkTree {
 			double            g_trans = 0.0, g_px = 0.0, g_py = 0.0, g_capAt = 0.0;
 			bool              g_fitted = false, g_iconsLoaded = false, g_capCan = false, g_bigLoaded = false;
 			int               g_iconOn = -1;      // the skill whose icon shape the mouse is on (-1: none)
+			int               g_piFit = 0;        // skill cards whose placeholder icon is fitted (bits)
 			std::array<double, 18> g_bob{};      // per skill card: its icon's hover (0..1, eased): bob, grow, glow
 			std::atomic<bool> g_lmb{ false };     // the left mouse button went down
 			constexpr double  kTransTime = 0.6, kSC = 0.82, kSX = 960.0 - 110.5 * 0.82, kSY = 176.0 - 10.0 * 0.82, kIconK = 0.21173;
@@ -176,6 +181,7 @@ namespace FlipPerkTree {
 				if (gx < 0 || gy < 0 || gx >= 46 || gy >= 46) return 999.0;
 				return (kIconHit[gy * 46 + gx] - 'a') * 2.0;
 			}
+			const char* AvIcon(std::uint32_t a_av);
 			int TintOf(std::uint32_t a_av) { return a_av == 6 ? 1 : 0; }      // tint frame (1 cool grey, 2 dark warm, 3 light; 0 none)
 			double TintAlpha(std::uint32_t a_av) { return a_av == 6 ? 40.0 : 0.0; }
 			RE::BSSoundHandle g_charge, g_ready;
@@ -381,46 +387,38 @@ namespace FlipPerkTree {
 				Set(a_mv, r + "tPoints.htmlText", std::to_string(Points()));
 			}
 			void Cards(RE::GFxMovieView* a_mv, const std::string& r = "_root.") {
-				auto* pc = PC();
-				auto* av = pc->AsActorValueOwner();
-				auto* sk = pc->GetInfoRuntimeData().skills;
+				auto*      pc = PC();
+				auto*      av = pc->AsActorValueOwner();
 				const bool loading = r == "_root." && !g_iconsLoaded;
 				for (int i = 0; i < 18; ++i) {
 					const auto        a = kOrder[i];
 					const std::string c = r + "pageSkills.sk" + std::to_string(i);
 					const float       base = av->GetBaseActorValue(static_cast<RE::ActorValue>(a));
-					const float       mod = av->GetActorValue(static_cast<RE::ActorValue>(a)) - base;
-					std::string       lvl = Num(base);
-					if (std::lround(mod) != 0) lvl += std::string(mod > 0 ? "  (+" : "  (") + Num(mod) + ")";
+					const float       cur = av->GetActorValue(static_cast<RE::ActorValue>(a));
+					std::string       lvl = Num(cur);   // the badge: the level now (green when raised, red when lowered)
+					if (std::lround(cur) > std::lround(base)) lvl = "<font color='#A6D98A'>" + lvl + "</font>";
+					else if (std::lround(cur) < std::lround(base)) lvl = "<font color='#E08A6E'>" + lvl + "</font>";
 					std::string name = SkillName(a);
 					for (auto& ch : name) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-					Set(a_mv, c + ".tName.htmlText", name);
-					Set(a_mv, c + ".tLvl.htmlText", lvl);
-					double pct = 0.0;
-					if (sk && sk->data && a >= 6 && a - 6 < 18) {
-						const auto& d = sk->data->skills[a - 6];
-						if (d.levelThreshold > 0.f) pct = std::clamp(d.xp / d.levelThreshold, 0.f, 1.f) * 100.0;
-					}
-					SetNum(a_mv, c + ".bar._xscale", pct);
+					Set(a_mv, c + ".rb.tName.htmlText", name);
+					Set(a_mv, c + ".rb.tLvl.htmlText", lvl);
 					Goto(a_mv, c, r == "_root." && g_page == 0 && !IconOf(a) && g_hoverName == "sk" + std::to_string(i) ? 2 : 1);   // (art: its shape glows instead)
-					if (const char* ic = IconOf(a)) {   // its art: the outline, filled bottom-up by the level; the level by it
-						if (!g_iconsLoaded) {
-							for (const char* part : { "ln", "fl", "gw" }) {
-								RE::GFxValue      h;
-								const std::string hp = c + ".icoG." + part + ".i", url = std::string(ic) + (part[0] == 'l' ? "_line.dds" : (part[0] == 'f' ? "_fill.dds" : "_glow.dds"));
-								if (a_mv->GetVariable(&h, hp.c_str()) && h.IsDisplayObject()) {
-									RE::GFxValue u(url.c_str());
-									h.Invoke("loadMovie", nullptr, &u, 1);
-								}
+					if (loading) {   // the pictures, once per opening: ribbon, badge, the art (or the crafting menu's icon for now)
+						std::vector<std::pair<std::string, std::string>> loads{ { c + ".rb.r.i", "FLIP_PerkBook/ribbon.dds" }, { c + ".rb.bd.i", "FLIP_PerkBook/badge.dds" } };
+						if (const char* ic = IconOf(a))
+							for (const char* part : { "ln", "fl", "gw" })
+								loads.push_back({ c + ".icoG." + part + ".i", std::string(ic) + (part[0] == 'l' ? "_line.dds" : (part[0] == 'f' ? "_fill.dds" : "_glow.dds")) });
+						else
+							loads.push_back({ c + ".pi.i", "skyui/icons_item_psychosteve.swf" });
+						for (const auto& [hp, url] : loads) {
+							RE::GFxValue h;
+							if (a_mv->GetVariable(&h, hp.c_str()) && h.IsDisplayObject()) {
+								RE::GFxValue u(url.c_str());
+								h.Invoke("loadMovie", nullptr, &u, 1);
 							}
 						}
-						SetNum(a_mv, c + ".icoG.m._yscale", std::clamp(static_cast<double>(base), 0.0, 100.0));
-						SetBool(a_mv, c + ".bar._visible", false);
-						SetBool(a_mv, c + ".barBg._visible", false);
-						SetNum(a_mv, c + ".tLvl._x", -68.0);   // bottom left, clear of the hilt
-						SetNum(a_mv, c + ".tLvl._y", 98.0);
-						Set(a_mv, c + ".tLvl.htmlText", "<font size='30'>" + lvl + "</font>");
 					}
+					if (IconOf(a)) SetNum(a_mv, c + ".icoG.m._yscale", std::clamp(static_cast<double>(base), 0.0, 100.0));   // the outline fills bottom-up by the level
 				}
 				if (loading) g_iconsLoaded = true;
 			}
@@ -632,8 +630,8 @@ namespace FlipPerkTree {
 				{ "magicka", "Magicka", "potion_magic" }, { "stamina", "Stamina", "potion_stam" }, { "health", "Health", "potion_health" },
 				{ "fire", "Fire", "magic_fire" }, { "frost", "Frost", "magic_frost" }, { "shock", "Shock", "magic_shock" },
 				{ "armor", "Armor", "armor_body" } } };
-			const char* TreeIcon() {
-				switch (g_tree) {
+			const char* AvIcon(std::uint32_t a_av) {   // a skill's icon in the crafting menu's icon swf
+				switch (a_av) {
 				case 6: return "weapon_sword";
 				case 7: return "weapon_greatsword";
 				case 8: return "weapon_bow";
@@ -654,6 +652,7 @@ namespace FlipPerkTree {
 				default: return "soulgem_full";
 				}
 			}
+			const char* TreeIcon() { return AvIcon(g_tree); }
 			std::string Lower(std::string a_s) {
 				for (auto& ch : a_s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
 				return a_s;
@@ -737,6 +736,7 @@ namespace FlipPerkTree {
 					RE::GFxValue      cd, a[3]{ RE::GFxValue("card"), RE::GFxValue(name.c_str()), RE::GFxValue(1.0 + c) };
 					box.Invoke("attachMovie", &cd, a, 3);
 					if (!cd.IsDisplayObject()) continue;
+					g_cards[c].depth = 1 + c;
 					cd.SetMember("_alpha", RE::GFxValue(0.0));
 					Hook(a_mv, cd);
 					std::string title = g_cards[c].title;
@@ -789,13 +789,6 @@ namespace FlipPerkTree {
 				const bool f = FitOne(a_mv, CardPath(c) + ".fl.front.ico.i", g_cards[c].icon, 120.0);
 				const bool k = FitOne(a_mv, CardPath(c) + ".fl.back.icoB.i", g_cards[c].icon, 40.0);
 				g_cards[c].iconDone = f && k;
-			}
-			void Raise(RE::GFxMovieView* a_mv, int c, bool a_top) {   // the hovered card is drawn over the others
-				if (c < 0 || c >= static_cast<int>(g_cards.size())) return;
-				RE::GFxValue cd;
-				if (!a_mv->GetVariable(&cd, CardPath(c).c_str()) || !cd.IsDisplayObject()) return;
-				RE::GFxValue dp(a_top ? 100.0 : 1.0 + c);
-				cd.Invoke("swapDepths", nullptr, &dp, 1);
 			}
 			// the big card on the left of a zoomed perk: its name, rank and whole text
 			void BigCard(RE::GFxMovieView* a_mv) {
@@ -877,6 +870,22 @@ namespace FlipPerkTree {
 					SetBool(a_mv, cp + ".fl.back._visible", cd.flip >= 0.5);
 					if (!cd.iconDone) FitIcon(a_mv, c);
 				}
+				// stacking: the hovered card on top, then any still shrinking back (the larger above), then the resting ones
+				std::vector<int> order(n);
+				for (int c = 0; c < n; ++c) order[c] = c;
+				auto key = [&](int c) { return c == g_cardHover ? 2.0 : g_cards[c].flip; };
+				std::stable_sort(order.begin(), order.end(), [&](int x, int y) { return key(x) < key(y); });
+				for (int k = 0; k < n; ++k) {
+					const int c = order[k], want = key(c) > 0.0 ? 30 + k : 1 + c;
+					if (g_cards[c].depth == want) continue;
+					RE::GFxValue cd;
+					if (!a_mv->GetVariable(&cd, CardPath(c).c_str()) || !cd.IsDisplayObject()) continue;
+					RE::GFxValue dp(static_cast<double>(want));
+					cd.Invoke("swapDepths", nullptr, &dp, 1);
+					for (auto& o : g_cards)
+						if (o.depth == want) o.depth = g_cards[c].depth;   // whoever was there took its old place
+					g_cards[c].depth = want;
+				}
 			}
 			void ZoomIn(RE::GFxMovieView* a_mv, int k) {
 				if (k < 0 || k >= static_cast<int>(g_defs.size())) return;
@@ -930,7 +939,13 @@ namespace FlipPerkTree {
 				SetNum(a_mv, "_root.pageSkills._alpha", 100.0);
 				SetNum(a_mv, "_root.pageTree._alpha", 100.0);
 				SetNum(a_mv, "_root.tint._alpha", 0.0);
-				for (int i = 0; i < 18; ++i) SetNum(a_mv, "_root.pageSkills.sk" + std::to_string(i) + ".icoG._alpha", 100.0);
+				for (int i = 0; i < 18; ++i) {
+					const std::string c = "_root.pageSkills.sk" + std::to_string(i);
+					SetNum(a_mv, c + ".icoG._alpha", 100.0);
+					SetNum(a_mv, c + ".rb._alpha", 100.0);
+					SetNum(a_mv, c + ".rb._y", 152.0);
+					SetNum(a_mv, c + ".rb._xscale", 100.0);
+				}
 				Cards(a_mv);
 				Head(a_mv);
 			}
@@ -973,6 +988,13 @@ namespace FlipPerkTree {
 				SetNum(a_mv, "_root.pageSkills._alpha", 100.0 * std::clamp(1.0 - e * 1.8, 0.0, 1.0));
 				SetNum(a_mv, "_root.pageTree._alpha", 100.0 * std::clamp(e * 12.0, 0.0, 1.0));
 				SetNum(a_mv, "_root.pageSkills.sk" + std::to_string(std::max(g_transCard, 0)) + ".icoG._alpha", 100.0 * std::clamp(1.0 - e * 12.0, 0.0, 1.0));
+				{   // the moving card's ribbon slides down and fades first (by time: e is quick at the start)
+					const std::string rb = "_root.pageSkills.sk" + std::to_string(std::max(g_transCard, 0)) + ".rb";
+					const double      k = std::clamp(g_trans * 5.0, 0.0, 1.0), q = k * k * (3.0 - 2.0 * k);
+					SetNum(a_mv, rb + "._alpha", 100.0 * (1.0 - q));
+					SetNum(a_mv, rb + "._y", 152.0 + 26.0 * q);
+					SetNum(a_mv, rb + "._xscale", 100.0 - 25.0 * q);
+				}
 				SetNum(a_mv, "_root.tint._alpha", TintAlpha(g_tree) * e);
 			}
 			void EnterTree(RE::GFxMovieView* a_mv, int i) {
@@ -1196,6 +1218,9 @@ namespace FlipPerkTree {
 						SetNum(a_mv, ic + "._yscale", 100.0 + 6.0 * b);
 						SetNum(a_mv, ic + ".gw._alpha", 100.0 * b);
 					}
+					for (int i = 0; i < 18; ++i)   // skills without art yet: the crafting menu's icon, fitted once it has loaded
+						if (!IconOf(kOrder[i]) && !(g_piFit & (1 << i)) && FitOne(a_mv, "_root.pageSkills.sk" + std::to_string(i) + ".pi.i", AvIcon(kOrder[i]), 96.0))
+							g_piFit |= 1 << i;
 				}
 				if (++g_ticks % 20 == 0) {   // a level-up's skills are applied a moment after its window closes
 					Head(a_mv);
@@ -1256,8 +1281,6 @@ namespace FlipPerkTree {
 					const int c = hov.size() > 1 && hov[0] == 'c' && std::isdigit(static_cast<unsigned char>(hov[1])) ? std::atoi(hov.c_str() + 1) : -1;
 					if (c != g_cardHover) {
 						if (c >= 0) Play(Snd::kFocus);
-						Raise(a_mv, g_cardHover, false);
-						Raise(a_mv, c, true);
 						g_cardHover = c;
 					}
 					if (wheel < 0 && g_zoomIn && !Locked(now)) ZoomOut();
@@ -1313,6 +1336,7 @@ namespace FlipPerkTree {
 					g_transDir = 0;
 					g_fitted = g_iconsLoaded = g_bigLoaded = false;
 					g_iconOn = -1;
+					g_piFit = 0;
 					g_bob.fill(0.0);
 					g_lmb = false;
 					g_hoverName.clear();

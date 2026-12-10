@@ -1,4 +1,6 @@
 // FlipPerkBook (Dec 10, user): the skills menu on parchment, flat, in place of the 3D star menu.
+// v17: a long upright picture (sword, key, potion, lyre) lies tilted on its skill card (tree.txt 'tilt -45 k') and turns
+// upright as it grows into the tree; helms, crest, star stay upright.
 // v16: trees drawn from the user's own pictures, cut along the PSD layers he made, are data, not code:
 // Interface/FLIP_PerkBook/art/<actor value>/tree.txt lists the sections (one per perk RANK: a perk with two ranks is two
 // sections, the second higher up and not joined to the first), hit.bin is the hover map, and per section c<j> (colour),
@@ -147,7 +149,7 @@ namespace FlipPerkTree {
 			constexpr double  kTransTime = 0.6, kSC = 0.82, kSX = 960.0 - 110.5 * 0.82, kSY = 176.0 - 10.0 * 0.82, kIconK = 0.21173;
 			std::pair<double, double> CardCenter(int i) { return { 140.0 + (i % 6) * 278.0 + 125.0, 230.0 + (i / 6) * 230.0 + 74.0 }; }
 			// v16: a tree with art = Interface/FLIP_PerkBook/art/<av>/tree.txt (written by the art packer):
-			//   size W H / hit w h cell / icon <46 x 46 hover distances> / sec|plugin|0xID|rank|cx cy w h|ex ey w h|hx hy|mid x y|label x|side|key
+			//   size W H / hit w h cell / icon <46 x 46 hover distances> / tilt deg k (optional) / sec|plugin|0xID|rank|cx cy w h|ex ey w h|hx hy|mid x y|label x|side|key
 			struct ArtSec
 			{
 				std::string plugin, key;
@@ -162,6 +164,7 @@ namespace FlipPerkTree {
 				int                       hw = 0, hh = 0, cell = 8;
 				std::vector<std::uint8_t> hit;
 				std::string               icon;
+				double                    tilt = 0.0, iconK = 1.0;   // the card icon lies tilted (degrees) and shrunk by iconK
 				std::vector<ArtSec>       secs;
 			};
 			std::unordered_map<std::uint32_t, ArtTree> g_art;
@@ -177,6 +180,7 @@ namespace FlipPerkTree {
 						if (line.rfind("size ", 0) == 0) std::istringstream(line.substr(5)) >> t.W >> t.H;
 						else if (line.rfind("hit ", 0) == 0) std::istringstream(line.substr(4)) >> t.hw >> t.hh >> t.cell;
 						else if (line.rfind("icon ", 0) == 0) t.icon = line.substr(5);
+						else if (line.rfind("tilt ", 0) == 0) std::istringstream(line.substr(5)) >> t.tilt >> t.iconK;
 						else if (line.rfind("sec|", 0) == 0) {
 							std::vector<std::string> p;
 							std::size_t              a = 4;
@@ -1264,7 +1268,8 @@ namespace FlipPerkTree {
 				const bool art = IsArt(g_tree);
 				// from: the icon on the card (upright, 152 px for the art's 968 units), to: the tree in place
 				const double px = art ? 110.5 : 960.0, py = art ? 494.0 : 560.0;          // the clip point that travels
-				const double s0 = art ? 152.0 / 968.0 : 0.18, s1 = art ? kSC : 1.0, r0 = 0.0;
+				const ArtTree* at = art ? Art(g_tree) : nullptr;   // a long picture lies tilted on its card: it turns upright as it grows
+				const double s0 = at ? 152.0 / 968.0 * at->iconK : 0.18, s1 = art ? kSC : 1.0, r0 = at ? at->tilt : 0.0;
 				const double x1 = art ? kSX + px * kSC : 960.0, y1 = art ? kSY + py * kSC : 560.0;
 				const double s = s0 + (s1 - s0) * e, rot = r0 * (1.0 - e), cx = cx0 + (x1 - cx0) * e, cy = cy0 + (y1 - cy0) * e;
 				const double a = rot * 3.14159265358979 / 180.0;

@@ -72,6 +72,7 @@ namespace FlipPerkTree {
 			bool              g_want = false, g_suppress = false;
 			double            g_wantAt = 0.0;
 			bool              g_closing = false, g_logged = false;
+			int               g_moves = 0;
 			RE::IMenu*        g_self = nullptr;
 			int               g_ticks = 0;
 			std::uint32_t     g_tree = 0;
@@ -496,10 +497,12 @@ namespace FlipPerkTree {
 					menuFlags.set(RE::UI_MENU_FLAGS::kRequiresUpdate);
 					depthPriority = 9;
 					if (auto stats = RE::UI::GetSingleton()->GetMenu(RE::StatsMenu::MENU_NAME))
-						depthPriority = static_cast<decltype(depthPriority)>(stats->depthPriority + 1);   // right above the skills menu
+						depthPriority = stats->depthPriority;   // same depth as the skills menu and the level-up window (3): the game keeps
+						                                         // re-sorting the stack by depth, so only same-depth menus keep the order we set
 					inputContext = Context::kMenuMode;
 					g_self = this;
 					g_logged = false;
+					g_moves = 0;
 					g_want = false;
 					g_hoverName.clear();
 					ok = RE::BSScaleformManager::GetSingleton()->LoadMovie(this, uiMovie, kName, RE::GFxMovieView::ScaleModeType::kShowAll);
@@ -564,7 +567,7 @@ namespace FlipPerkTree {
 			}
 			void EnsureOrder() {
 				auto* ui = RE::UI::GetSingleton();
-				if (!ui || !g_self) return;
+				if (!ui || !g_self || g_moves > 6) return;   // the order keeps being put back: stop (no blinking)
 				int        iB = Index(ui, g_self);
 				const auto stats = ui->GetMenu(RE::StatsMenu::MENU_NAME);
 				const int  iS = Index(ui, stats.get());
@@ -577,6 +580,7 @@ namespace FlipPerkTree {
 				if (iS >= 0 && iB < iS) {
 					MoveTo(ui, iB, iS);
 					iB = iS;
+					++g_moves;
 					logger::info("FlipPerkBook: moved above the skills menu");
 				}
 				for (const char* name : { kLevelUp, "MessageBoxMenu" }) {
@@ -585,6 +589,7 @@ namespace FlipPerkTree {
 					if (iL >= 0 && iB > iL) {
 						MoveTo(ui, iB, iL);
 						iB = iL;
+						if (++g_moves > 6) logger::warn("FlipPerkBook: the menu order keeps being put back - stopped moving it");
 						logger::info("FlipPerkBook: {} moved above the book (its depth {})", name, static_cast<int>(m->depthPriority));
 					}
 				}

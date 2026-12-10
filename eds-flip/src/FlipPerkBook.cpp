@@ -1,4 +1,7 @@
 // FlipPerkBook (Dec 10, user): the skills menu on parchment, flat, in place of the 3D star menu.
+// v20 (Dec 11, user): the perks a hovered one opens get a steady faint silver glow (it flickered: Color.setTransform set the
+// alpha back to 100 every refresh while the blink pulled it down); the game's "increase Health?" box is replaced by a
+// confirmation card on the level-up card (cf: YES / NO banners; the answer goes to the hidden box's own buttonPress).
 // v19 (Dec 11, user): the level-up window is a parchment card too (namespace Lvl, Interface/levelupmenu.swf from FLIP -
 // Perk Trees over Norden UI's): banners with the skills' white icons, - n +, Health / Magicka / Stamina along the bottom.
 // v18 (Dec 11, user): a tree's pictures load when it opens, not while the mouse passes over the skills (that lagged);
@@ -722,8 +725,8 @@ namespace FlipPerkTree {
 				a_mv->CreateObject(&col, "Color", &clip, 1);
 				a_mv->CreateObject(&tr);
 				if (!col.IsObject() || !tr.IsObject()) return;
-				const std::array<std::pair<const char*, double>, 8> v{ { { "ra", a_on ? 62.0 : 100.0 }, { "rb", a_on ? 48.0 : 0.0 },
-					{ "ga", a_on ? 82.0 : 100.0 }, { "gb", a_on ? 50.0 : 0.0 }, { "ba", 100.0 }, { "bb", a_on ? 108.0 : 0.0 }, { "aa", 100.0 }, { "ab", 0.0 } } };
+				const std::array<std::pair<const char*, double>, 6> v{ { { "ra", a_on ? 62.0 : 100.0 }, { "rb", a_on ? 48.0 : 0.0 },
+					{ "ga", a_on ? 82.0 : 100.0 }, { "gb", a_on ? 50.0 : 0.0 }, { "ba", 100.0 }, { "bb", a_on ? 108.0 : 0.0 } } };
 				for (auto& [k, x] : v) tr.SetMember(k, RE::GFxValue(x));
 				col.Invoke("setTransform", nullptr, &tr, 1);
 			}
@@ -743,6 +746,7 @@ namespace FlipPerkTree {
 						SetBool(a_mv, hl + "._visible", hov || linked);
 						if (hov) SetNum(a_mv, hl + "._alpha", 100.0);
 						if (hov || linked) Silver(a_mv, hl, !hov);   // v18 (user): the perks it opens aren't yellow like the hovered one
+						if (linked && !hov) SetNum(a_mv, hl + "._alpha", 38.0);   // v20: steady and faint (no blink)
 						continue;
 					}
 					if (g_defs[k].key.empty()) {
@@ -1465,6 +1469,9 @@ namespace FlipPerkTree {
 				std::atomic<int>             g_clicks{ 0 };     // left clicks since the last look
 				RE::GFxMovieView*            g_mv = nullptr;
 				bool                         g_ready = false, g_done = false, g_dirty = true;
+				bool                         g_conf = false, g_yes = false;   // v20: our confirmation card is up / YES was clicked
+				int                          g_pickA = 0, g_confH = -1;
+				double                       g_pickAt = 0.0;
 				double                       g_t0 = 0.0;
 				int                          g_hover = -1, g_left = 0, g_total = 0, g_maxUp = 0, g_gain = 10;   // hover: banner 0..17, 100+ attribute
 				std::array<int, 18>          g_base{}, g_cap{}, g_add{};   // by actor value - 6
@@ -1510,6 +1517,12 @@ namespace FlipPerkTree {
 					if (auto* gs = RE::GameSettingCollection::GetSingleton())
 						if (auto* st = gs->GetSetting("iAVDhmsLevelUp")) g_gain = st->GetSInt();
 					Load(a_mv, "_root.card.i", "FLIP_PerkBook/lvl/card.dds");
+					Load(a_mv, "_root.cf.bg.i", "FLIP_PerkBook/lvl/confirm.dds");   // v20
+					for (const char* b : { "y", "n" }) Load(a_mv, std::string("_root.cf.") + b + ".bg.i", "FLIP_PerkBook/lvl/btn.dds");
+					Set(a_mv, "_root.cf.y.tx.htmlText", "YES");
+					Set(a_mv, "_root.cf.n.tx.htmlText", "NO");
+					SetBool(a_mv, "_root.cf._visible", false);
+					g_conf = g_yes = false;
 					for (int i = 0; i < 18; ++i) {
 						const std::string b = "_root.b" + std::to_string(i);
 						Load(a_mv, b + ".bg.i", "FLIP_PerkBook/lvl/banner.dds");
@@ -1602,8 +1615,62 @@ namespace FlipPerkTree {
 					const std::array<const char*, 3> cb{ "addHealth", "addMagicka", "addStamina" };
 					RE::GFxValue                      n(cb[a]);
 					Play(Snd::kForward);
+					g_pickA = a;
+					g_pickAt = Now();
 					a_mv->Invoke("_root.pick", nullptr, &n, 1);
 					logger::info("FlipPerkBook: level-up card: {}", cb[a]);
+				}
+				// v20: the game's own "increase ...?" box (MessageBoxMenu) stays open but off screen; our card asks instead and
+				// presses the box's button for the answer (gfx.io.GameDelegate.call("buttonPress", [i]); 0 = yes, 1 = no)
+				RE::GFxMovieView* Box() {
+					auto* ui = RE::UI::GetSingleton();
+					if (!ui) return nullptr;
+					auto b = ui->GetMenu("MessageBoxMenu");
+					return b ? b->uiMovie.get() : nullptr;
+				}
+				void HideBox(bool a_hide) {
+					if (auto* b = Box()) {
+						b->SetVariable("_root._x", RE::GFxValue(a_hide ? -4000.0 : 0.0));
+						b->SetVariable("_root._alpha", RE::GFxValue(a_hide ? 0.0 : 100.0));
+					}
+				}
+				bool Answer(int a_i) {
+					auto* b = Box();
+					if (!b) return false;
+					RE::GFxValue gd;
+					for (const char* path : { "_global.gfx.io.GameDelegate", "gfx.io.GameDelegate" })
+						if (b->GetVariable(&gd, path) && !gd.IsUndefined() && !gd.IsNull()) break;
+					if (gd.IsUndefined() || gd.IsNull()) {
+						logger::warn("FlipPerkBook: level-up card: the box's GameDelegate wasn't found - showing the box");
+						return false;
+					}
+					RE::GFxValue arr;
+					b->CreateArray(&arr);
+					arr.PushBack(RE::GFxValue(static_cast<double>(a_i)));
+					RE::GFxValue args[2]{ RE::GFxValue("buttonPress"), arr };
+					gd.Invoke("call", nullptr, args, 2);
+					logger::info("FlipPerkBook: level-up card: confirmation answered {}", a_i == 0 ? "yes" : "no");
+					return true;
+				}
+				void ShowConfirm(RE::GFxMovieView* a_mv, bool a_on) {
+					g_conf = a_on;
+					g_confH = -1;
+					SetBool(a_mv, "_root.cf._visible", a_on);
+					for (const char* b : { "y", "n" }) SetNum(a_mv, std::string("_root.cf.") + b + ".rim._alpha", 0.0);
+					if (!a_on) return;
+					const std::array<const char*, 3> n{ "HEALTH", "MAGICKA", "STAMINA" };
+					Set(a_mv, "_root.cf.tq.htmlText", std::string("Raise ") + n[g_pickA] + " by " + std::to_string(g_gain) + "?");
+					Set(a_mv, "_root.cf.ts.htmlText", "This finishes the level-up.");
+					HideBox(true);
+				}
+				// the box opened (menu event, UI thread): hide it at once, before it is drawn
+				void BoxOpened() {
+					if (!g_open || !g_done || g_conf || Now() - g_pickAt > 5.0 || !g_mv) return;
+					auto* ui = RE::UI::GetSingleton();
+					if (!ui) return;
+					auto m = ui->GetMenu(kLevelUp);
+					if (!m || m->uiMovie.get() != g_mv) return;
+					ShowConfirm(g_mv, true);
 				}
 				void Tick() {
 					auto* ui = RE::UI::GetSingleton();
@@ -1619,9 +1686,47 @@ namespace FlipPerkTree {
 					if (mv != g_mv || !mv->GetVariable(&init, "_root.flipInit") || !init.IsBool()) Start(mv);
 					if (!g_ready && !g_done) Data(mv);
 					RE::GFxValue mx, my;
-					int          part = 0, h = -1;
-					if (mv->GetVariable(&mx, "_root._xmouse") && mv->GetVariable(&my, "_root._ymouse") && mx.IsNumber() && my.IsNumber())
-						h = Hit(mx.GetNumber(), my.GetNumber(), part);
+					const bool   hasMouse = mv->GetVariable(&mx, "_root._xmouse") && mv->GetVariable(&my, "_root._ymouse") && mx.IsNumber() && my.IsNumber();
+					const bool   boxUp = ui->IsMenuOpen("MessageBoxMenu");
+					if (g_done && boxUp && !g_conf && !g_yes && Now() - g_pickAt < 5.0) ShowConfirm(mv, true);   // (missed the open event)
+					if (g_conf) {   // v20: only YES / NO now
+						if (!boxUp) {   // the box was answered another way (Esc / Enter)
+							ShowConfirm(mv, false);
+							if (!g_yes) g_done = false;   // a no: back to the card
+							g_dirty = true;
+							g_clicks = 0;
+						} else {
+							HideBox(true);
+							int ch = -1;
+							if (hasMouse) {
+								const double x = mx.GetNumber(), y = my.GetNumber(), by = 540.0 + 150.0 - 52.0 - 80.0;
+								if (y >= by && y <= by + 80.0) ch = x >= 670.0 && x <= 930.0 ? 0 : (x >= 990.0 && x <= 1250.0 ? 1 : -1);
+							}
+							if (ch != g_confH) {
+								g_confH = ch;
+								SetNum(mv, "_root.cf.y.rim._alpha", ch == 0 ? 100.0 : 0.0);
+								SetNum(mv, "_root.cf.n.rim._alpha", ch == 1 ? 100.0 : 0.0);
+								if (ch >= 0) Play(Snd::kFocus);
+							}
+							if (g_clicks.exchange(0) > 0 && ch >= 0) {
+								if (Answer(ch)) {
+									g_yes = ch == 0;
+									ShowConfirm(mv, false);
+									if (!g_yes) {
+										g_done = false;
+										g_dirty = true;
+									}
+									Play(ch == 0 ? Snd::kForward : Snd::kBack);
+								} else {   // couldn't press it: give the box back
+									ShowConfirm(mv, false);
+									HideBox(false);
+								}
+							}
+							return;
+						}
+					}
+					int part = 0, h = -1;
+					if (hasMouse) h = Hit(mx.GetNumber(), my.GetNumber(), part);
 					if (h != g_hover) {
 						g_hover = h;
 						g_dirty = true;
@@ -1807,7 +1912,7 @@ namespace FlipPerkTree {
 					SetNum(a_mv, "_root.pageTree.lv._alpha", 100.0 * f);
 					const double glow = 0.5 + 0.5 * std::sin(now * 5.5);   // the perks joined to the hovered one blink
 					for (int j : g_links) {
-						if (g_defs[j].art >= 0) SetNum(a_mv, "_root.pageTree.sw2.art.hl.h" + std::to_string(g_defs[j].art) + "._alpha", 20.0 + 45.0 * glow);   // (silver, softer)
+						if (g_defs[j].art >= 0) continue;   // v20: art trees: a steady faint glow (set in Paint), no blink
 						else if (!g_defs[j].key.empty()) SetNum(a_mv, "_root.pageTree.sw2.p_" + g_defs[j].key + ".hl._alpha", 15.0 + 75.0 * glow);
 						else
 							for (auto& c : g_defs[j].clips) SetNum(a_mv, "_root.pageTree." + c + "._alpha", 45.0 + 55.0 * glow);
@@ -2098,6 +2203,7 @@ namespace FlipPerkTree {
 						Lvl::g_open = false;   // v19
 					} else if (a_ev->opening && (a_ev->menuName == kName || a_ev->menuName == kLevelUp || a_ev->menuName == "MessageBoxMenu")) {
 						if (a_ev->menuName == kLevelUp) Lvl::g_open = true;
+						if (a_ev->menuName == "MessageBoxMenu" && Lvl::g_open) Lvl::BoxOpened();   // v20: hide it before it is drawn
 						if (auto* t = SKSE::GetTaskInterface()) t->AddUITask([] { EnsureOrder(); });
 					}
 					return Ctl::kContinue;

@@ -1,4 +1,7 @@
 // FlipPerkBook (Dec 10, user): the skills menu on parchment, flat, in place of the 3D star menu.
+// v12: the sword's parts follow its growth: the start at the pommel, up the grip, the guard and both blade edges, the
+// tips, and the sun disc at its heart last (Relentless, 100). Hovering a perk shows the level it needs beside it, and the
+// perks it opens (only those, not the ones before it) glow and show theirs smaller and fainter.
 // v11: every skill card has its name on a ribbon with its level in a badge at the ribbon's left end, the ribbon over
 // the icon (it slides off when the icon grows into the tree); skills without art show the crafting menu's icon for now;
 // zoomed cards stack by how far they're grown (one shrinking back stays above the resting ones: no pop behind).
@@ -57,24 +60,26 @@ namespace FlipPerkTree {
 				RE::FormID  id;
 				const char* key;   // the part's pictures: FLIP_PerkBook/1h/<key>_sk / _rd / _hl.dds, swf clip sw2.p_<key>
 				double      x, y;  // its centre in the picture (220 x 988)
+				double      lx;    // where its level label goes (x in the picture, beside the outline; y = its centre)
+				int         side;  // the label's side: 1 right, -1 left
 			};
 			const std::vector<SwordDef>& Sword() {
-				static const std::vector<SwordDef> d{
-					{ 0x96E, "wm", 111, 620 },    // Weapon Mastery: the sun disc and the guard's centre
-					{ 0x855, "bR1", 140, 474 },   // Weapon Focus: blade, right, lowest
-					{ 0xA8A, "bR2", 130, 325 },   // Thundering Blow
-					{ 0x858, "bR3", 129, 172 },   // Focus Mastery
-					{ 0xA8B, "tR", 128, 52 },    // Aftershock: tip, right
-					{ 0x85D, "tL", 93, 51 },    // Relentless: tip, left
-					{ 0xA8C, "bL1", 81, 474 },   // Spellsword: Spellblade (blade, left)
-					{ 0xA8D, "bL2", 91, 325 },   // Spellsword: Energy Roil
-					{ 0xA8E, "bL3", 92, 172 },   // Spellsword: Rend Resistances
-					{ 0x973, "a1", 110, 669 },    // Twin Blades: the ring's lower loops
-					{ 0x975, "a2", 111, 623 },    // Parrying Blades: the ring's sides
-					{ 0x976, "a3", 110, 574 },    // Twin Fang: the crest wings
-					{ 0x85B, "g1", 110, 752 },    // Duelist's Stance: collar and upper grip
-					{ 0x972, "g2", 110, 852 },    // Riposte: lower grip
-					{ 0x85A, "pm", 110, 935 }     // Final Stand: pommel
+				static const std::vector<SwordDef> d{   // (Dec 10, user) bottom up: the core is the last to light
+					{ 0x96E, "pm", 110, 935, 156, 1 },    // Weapon Mastery (the start): the pommel
+					{ 0x855, "g2", 110, 852, 143, 1 },    // Weapon Focus: the lower grip
+					{ 0xA8A, "g1", 110, 752, 143, 1 },    // Thundering Blow: the collar and upper grip
+					{ 0x973, "a1", 110, 669, 27, -1 },    // Twin Blades: the ring's lower loops
+					{ 0x975, "a2", 111, 623, 205, 1 },    // Parrying Blades: the ring's sides
+					{ 0x976, "a3", 110, 574, 190, 1 },    // Twin Fang: the crest wings
+					{ 0x85B, "bR1", 140, 474, 160, 1 },   // Duelist's Stance: blade, right, lowest
+					{ 0x972, "bR2", 130, 325, 157, 1 },   // Riposte
+					{ 0x85A, "bR3", 129, 172, 155, 1 },   // Final Stand
+					{ 0xA8C, "bL1", 81, 474, 60, -1 },    // Spellsword: Spellblade (blade, left)
+					{ 0xA8D, "bL2", 91, 325, 62, -1 },    // Spellsword: Energy Roil
+					{ 0xA8E, "bL3", 92, 172, 64, -1 },    // Spellsword: Rend Resistances
+					{ 0x858, "tL", 93, 51, 74, -1 },      // Focus Mastery: tip, left
+					{ 0xA8B, "tR", 128, 52, 145, 1 },     // Aftershock: tip, right
+					{ 0x85D, "wm", 111, 620, 16, -1 }     // Relentless (100, the last): the sun disc at the heart of the guard
 				};
 				return d;
 			}
@@ -85,6 +90,8 @@ namespace FlipPerkTree {
 				std::vector<std::string> clips;  // under _root.pageTree
 				std::string              key;    // One-Handed picture part ("" for the node trees)
 				double                   ax = 0.0, ay = 0.0;   // where it sits in its clip (the zoom centres on it)
+				double                   lx = 0.0, ly = 0.0;   // its level label on the tree page
+				int                      side = 1;             // the label's side (1 right, -1 left)
 			};
 
 			std::atomic<bool> g_open{ false };    // the book's movie is up: the stars below take no input
@@ -468,7 +475,7 @@ namespace FlipPerkTree {
 				if (!n0) return;
 				std::unordered_map<RE::BGSPerk*, int> byPerk;
 				for (int j = 0; j < static_cast<int>(g_defs.size()); ++j) byPerk[g_defs[j].first] = j;
-				for (const bool up : { true, false }) {
+				for (const bool up : { false }) {   // (Dec 10, user) only the perks it opens, not the ones before it
 					std::vector<RE::BGSSkillPerkTreeNode*>        todo;
 					std::unordered_set<RE::BGSSkillPerkTreeNode*> seen{ n0 };
 					auto next = [&](RE::BGSSkillPerkTreeNode* n) {
@@ -489,6 +496,31 @@ namespace FlipPerkTree {
 						if ((l.a == g_defs[k].first && l.b == g_defs[j].first) || (l.b == g_defs[k].first && l.a == g_defs[j].first)) g_linkLines.push_back(l.name);
 			}
 			bool Has(const std::vector<int>& a_v, int a_k) { return std::find(a_v.begin(), a_v.end(), a_k) != a_v.end(); }
+			// the level a perk needs, beside it: big for the hovered one, smaller and fainter for the ones it opens (reddish while
+			// the skill is still below it); nothing once it's all learned
+			void Labels(RE::GFxMovieView* a_mv) {
+				const int   k0 = g_zoomDef < 0 ? g_hover : -1;
+				const float lvl = PC()->AsActorValueOwner()->GetBaseActorValue(static_cast<RE::ActorValue>(g_tree));
+				for (int k = 0; k < static_cast<int>(g_defs.size()); ++k) {
+					const std::string q = "_root.pageTree.lv.q" + std::to_string(k);
+					const bool        main = k == k0;
+					std::string       txt;
+					if (main || Has(g_links, k)) {
+						const auto i = Get(g_defs[k].first);
+						if (i.next && i.req > 0.f) {
+							const char* col = lvl >= i.req ? "#3C2816" : "#8C3A22";
+							txt = std::string("<font color='") + col + "'>" + (main ? "<font size='15'>LV </font><font size='30'>" : "<font size='12'>LV </font><font size='21'>") +
+							      Num(i.req) + "</font></font>";
+						}
+					}
+					SetBool(a_mv, q + "._visible", !txt.empty());
+					if (txt.empty()) continue;
+					const bool left = g_defs[k].side < 0;
+					Set(a_mv, q + ".tx.htmlText", left ? "<p align='right'>" + txt + "</p>" : txt);
+					SetNum(a_mv, q + ".tx._x", left ? -140.0 : 0.0);
+					SetNum(a_mv, q + "._alpha", main ? 100.0 : 64.0);
+				}
+			}
 			void Paint(RE::GFxMovieView* a_mv) {
 				Links(g_zoomDef < 0 ? g_hover : -1);
 				for (auto& l : g_lines)
@@ -515,6 +547,7 @@ namespace FlipPerkTree {
 				if (g_tree == kOneHanded)
 					SetNum(a_mv, "_root.pageTree.sw2.lvM._yscale",
 						std::clamp(static_cast<double>(PC()->AsActorValueOwner()->GetBaseActorValue(RE::ActorValue::kOneHanded)), 0.0, 100.0));
+				Labels(a_mv);
 			}
 			void Hook(RE::GFxMovieView* a_mv, RE::GFxValue& a_clip) {   // the swf's own rollover / release reporters
 				RE::GFxValue f;
@@ -539,6 +572,23 @@ namespace FlipPerkTree {
 				for (auto& s : Sword())
 					for (const char* st : { "sk", "rd", "hl" }) load(std::string("p_") + s.key + "." + st, std::string(s.key) + "_" + st);
 			}
+			// a level label per perk (the exported 'lab'), beside it, all hidden until Labels shows some
+			void MakeLabels(RE::GFxMovieView* a_mv) {
+				RE::GFxValue page, lv;
+				if (!a_mv->GetVariable(&page, "_root.pageTree") || !page.IsDisplayObject()) return;
+				RE::GFxValue mk[2]{ RE::GFxValue("lv"), RE::GFxValue(46.0) };
+				page.Invoke("createEmptyMovieClip", &lv, mk, 2);
+				if (!lv.IsDisplayObject()) return;
+				for (int k = 0; k < static_cast<int>(g_defs.size()); ++k) {
+					const std::string name = "q" + std::to_string(k);
+					RE::GFxValue      q, a[3]{ RE::GFxValue("lab"), RE::GFxValue(name.c_str()), RE::GFxValue(1.0 + k) };
+					lv.Invoke("attachMovie", &q, a, 3);
+					if (!q.IsDisplayObject()) continue;
+					q.SetMember("_x", RE::GFxValue(g_defs[k].lx));
+					q.SetMember("_y", RE::GFxValue(g_defs[k].ly));
+					q.SetMember("_visible", RE::GFxValue(false));
+				}
+			}
 			void BuildTree(RE::GFxMovieView* a_mv) {
 				g_defs.clear();
 				g_lines.clear();
@@ -556,9 +606,13 @@ namespace FlipPerkTree {
 						auto* f = RE::TESDataHandler::GetSingleton()->LookupForm(s.id, kPlugin);
 						Def   d{ f ? f->As<RE::BGSPerk>() : nullptr, { std::string("sw2.p_") + s.key }, s.key, s.x, s.y };
 						if (!d.first) continue;
+						d.lx = kSX + s.lx * kSC;
+						d.ly = kSY + s.y * kSC;
+						d.side = s.side;
 						g_byClip[std::string("h_") + s.key] = static_cast<int>(g_defs.size());
 						g_defs.push_back(std::move(d));
 					}
+					MakeLabels(a_mv);
 					return;
 				}
 				// every other tree: flat from its perk layout (higher grid X is further left, like the stars)
@@ -612,8 +666,12 @@ namespace FlipPerkTree {
 					nd.SetMember("_y", RE::GFxValue(y));
 					Hook(a_mv, nd);
 					g_byClip[name] = static_cast<int>(g_defs.size());
-					g_defs.push_back(Def{ shown[k]->perk, { "tree." + name }, {}, x, y });
+					Def nd2{ shown[k]->perk, { "tree." + name }, {}, x, y };
+					nd2.lx = x + 24.0;
+					nd2.ly = y;
+					g_defs.push_back(std::move(nd2));
 				}
+				MakeLabels(a_mv);
 			}
 			// ---- looking closely at one perk: the tree zooms onto it, the rest dims, cards come out of it on the right ----
 			constexpr double kZoomTime = 0.35, kCardX = 1590.0, kCardY = 575.0;
@@ -829,6 +887,7 @@ namespace FlipPerkTree {
 				SetNum(a_mv, ZoomClip() + "._xscale", s * 100.0);
 				SetNum(a_mv, ZoomClip() + "._yscale", s * 100.0);
 				SetNum(a_mv, "_root.pageTree.tTitle._alpha", 0.0);   // the name is on the big card now
+				SetBool(a_mv, "_root.pageTree.lv._visible", g_zoomDef < 0);   // level labels only on the whole tree
 				SetNum(a_mv, "_root.pageTree.keyP._x", 1292.0 + (760.0 - 1292.0) * e);   // the key prompt goes under the perk
 				SetBool(a_mv, "_root.pageTree.big._visible", e > 0.001);   // the big card opens on the left and stays still
 				SetNum(a_mv, "_root.pageTree.big._alpha", 100.0 * e);
@@ -1022,6 +1081,7 @@ namespace FlipPerkTree {
 				Cards(a_mv);
 				g_transDir = -1;
 				g_trans = 1.0;
+				SetBool(a_mv, "_root.pageTree.lv._visible", false);
 				Morph(a_mv, 1.0);   // at once: the skills page was drawn fully for a frame (the flicker)
 			}
 			void StepTrans(RE::GFxMovieView* a_mv, double dt) {
@@ -1194,6 +1254,7 @@ namespace FlipPerkTree {
 					const double f = std::clamp((now - g_capAt) / 0.22, 0.0, 1.0);
 					SetNum(a_mv, "_root.pageTree.tState._alpha", 100.0 * f);
 					SetNum(a_mv, "_root.pageTree.keyP._alpha", (g_capCan ? 100.0 : 45.0) * f);
+					SetNum(a_mv, "_root.pageTree.lv._alpha", 100.0 * f);
 					const double glow = 0.5 + 0.5 * std::sin(now * 5.5);   // the perks joined to the hovered one blink
 					for (int j : g_links) {
 						if (!g_defs[j].key.empty()) SetNum(a_mv, "_root.pageTree.sw2.p_" + g_defs[j].key + ".hl._alpha", 15.0 + 75.0 * glow);

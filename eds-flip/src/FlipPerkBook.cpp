@@ -407,8 +407,28 @@ namespace FlipPerkTree {
 				if (a_mv->GetVariable(&v, a_path) && v.IsString() && v.GetString()) return v.GetString();
 				return {};
 			}
+			// Dec 10: the page showed zoomed in (only its top-left 1114 x 627 on screen = the upscaler's render size). The
+			// menu no longer asks to be the topmost rendered one (that skipped the frame the upscaler works on); if the
+			// movie still sees a smaller area than its 1920 x 1080 stage, the page is scaled down to fit it.
+			void Fit(RE::GFxMovieView* a_mv) {
+				const auto r = a_mv->GetVisibleFrameRect();
+				double     x = r.left, y = r.top, w = r.right - r.left, h = r.bottom - r.top;
+				if (w > 8000.0) { x /= 20.0; y /= 20.0; w /= 20.0; h /= 20.0; }   // twips
+				logger::info("FlipPerkBook: visible area {}x{} at {},{}", w, h, x, y);
+				if (w < 200.0 || h < 200.0) return;
+				const double s = std::min(w / 1920.0, h / 1080.0);
+				if (s > 0.98) return;
+				RE::GFxValue root;
+				if (!a_mv->GetVariable(&root, "_root") || !root.IsDisplayObject()) return;
+				root.SetMember("_xscale", RE::GFxValue(s * 100.0));
+				root.SetMember("_yscale", RE::GFxValue(s * 100.0));
+				root.SetMember("_x", RE::GFxValue(x + (w - 1920.0 * s) / 2.0));
+				root.SetMember("_y", RE::GFxValue(y + (h - 1080.0 * s) / 2.0));
+				logger::info("FlipPerkBook: page scaled to {:.3f}", s);
+			}
 			void Tick(RE::GFxMovieView* a_mv, bool a_first) {
 				if (a_first) {
+					Fit(a_mv);
 					ShowSkills(a_mv);
 					return;
 				}
@@ -465,7 +485,6 @@ namespace FlipPerkTree {
 					menuFlags.set(RE::UI_MENU_FLAGS::kUsesCursor);
 					menuFlags.set(RE::UI_MENU_FLAGS::kDisablePauseMenu);
 					menuFlags.set(RE::UI_MENU_FLAGS::kRequiresUpdate);
-					menuFlags.set(RE::UI_MENU_FLAGS::kTopmostRenderedMenu);
 					depthPriority = 9;
 					inputContext = Context::kMenuMode;
 					g_want = false;
@@ -540,19 +559,22 @@ namespace FlipPerkTree {
 					bg.SetMember("_yscale", RE::GFxValue(s * 100.0));
 					bg.SetMember("_x", RE::GFxValue((w - 1920.0 * s) / 2.0));
 					bg.SetMember("_y", RE::GFxValue((h - 1080.0 * s) / 2.0));
+					RE::GFxValue pg, b[2]{ RE::GFxValue("pg"), RE::GFxValue(1.0) };
+					bg.Invoke("createEmptyMovieClip", &pg, b, 2);   // loadMovie resets the clip it loads into: scale the outer one
+					if (!pg.IsDisplayObject()) return;
 					RE::GFxValue url("FLIP_PerkBook.swf");
-					bg.Invoke("loadMovie", nullptr, &url, 1);
+					pg.Invoke("loadMovie", nullptr, &url, 1);
 					g_bgDone = false;
 					logger::info("FlipPerkBook: level-up window on the parchment (stage {}x{})", w, h);
 					return;
 				}
 				if (g_bgDone) return;
 				RE::GFxValue page;
-				if (!mv->GetVariable(&page, "_root.flipBg.pageSkills") || !page.IsDisplayObject()) return;   // still loading
+				if (!mv->GetVariable(&page, "_root.flipBg.pg.pageSkills") || !page.IsDisplayObject()) return;   // still loading
 				g_bgDone = true;
-				Head(mv, "_root.flipBg.");
-				Cards(mv, "_root.flipBg.");
-				SetBool(mv, "_root.flipBg.pageTree._visible", false);
+				Head(mv, "_root.flipBg.pg.");
+				Cards(mv, "_root.flipBg.pg.");
+				SetBool(mv, "_root.flipBg.pg.pageTree._visible", false);
 			}
 			// the skills menu: show the book over it (checked on the UI thread every 150 ms). A level-up window comes first.
 			void Watch() {

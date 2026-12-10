@@ -309,3 +309,6 @@ namespace FlipPerkTree {
 		logger::info("FlipPerkBook: ready (One-Handed)");
 	}
 }
+
+// FlipNative.cpp declares this inside FlipPerkTree::Init; MSVC puts a block-scope declaration in the global namespace
+void FlipPerkBookInit() { FlipPerkTree::FlipPerkBookInit(); }

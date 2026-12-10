@@ -1,4 +1,7 @@
 // FlipPerkBook (Dec 10, user): the skills menu on parchment, flat, in place of the 3D star menu.
+// v10: the One-Handed skill is hovered through its sword's shape (in within 6 px, out only past 30 px), glows and bobs
+// with eased starts and stops; no underline under the skills; its level sits clear of the hilt; the grow into the tree
+// swaps pictures right at the icon (ease-out); the hold hums like a restoration spell charging (no more gasps).
 // v9: a zoomed perk sits in the middle with a big still card on the left (its name, rank and whole text); the right
 // cards are only what it's about (a sentence about two things goes on both; Fists get a fist), bigger, dark on the icon
 // face and light on the text face, the hovered one grows on top; texts shrink to fit; leaving a tree no longer flickers.
@@ -111,14 +114,73 @@ namespace FlipPerkTree {
 			int               g_transDir = 0, g_transCard = -1;   // +1 growing into a tree, -1 shrinking back to the skills
 			double            g_trans = 0.0, g_px = 0.0, g_py = 0.0, g_capAt = 0.0;
 			bool              g_fitted = false, g_iconsLoaded = false, g_capCan = false, g_bigLoaded = false;
+			int               g_iconOn = -1;      // the skill whose icon shape the mouse is on (-1: none)
+			std::array<double, 18> g_bob{};      // per skill card: its icon's hover (0..1, eased): bob, grow, glow
+			std::atomic<bool> g_lmb{ false };     // the left mouse button went down
 			constexpr double  kTransTime = 0.6, kSC = 0.82, kSX = 960.0 - 110.5 * 0.82, kSY = 176.0 - 10.0 * 0.82, kIconK = 0.21173;
 			std::pair<double, double> CardCenter(int i) { return { 140.0 + (i % 6) * 278.0 + 125.0, 230.0 + (i / 6) * 230.0 + 74.0 }; }
 			const char* IconOf(std::uint32_t a_av) { return a_av == 6 ? "FLIP_PerkBook/1h/icon" : nullptr; }   // skills with art so far
+			// the One-Handed icon's shape for the hover: distance to it / 2 px ('a' = on it) on 46 x 46 cells of 4 px, round the
+			// icon's centre (/home/claude/sw/art5.py -> icon_hit.txt)
+			constexpr const char* kIconHit =
+				"lkjiiiijklmnopqrtuwxyzzzzzzzzzzzzzzzzzzzzzzzzz"
+				"kihgggghijklmnpqrtuwxyzzzzzzzzzzzzzzzzzzzzzzzz"
+				"jhgeeeffghijlmnoqrtuwxyzzzzzzzzzzzzzzzzzzzzzzz"
+				"igedccdeefgijkmnoqrtuwxyzzzzzzzzzzzzzzzzzzzzzz"
+				"igecaabcdefghjkmnoqrtuwxyzzzzzzzzzzzzzzzzzzzzz"
+				"igecaaaabcdfghjkmnoqrtuwxyzzzzzzzzzzzzzzzzzzzz"
+				"jhfdbaaaabcdfghjkmnoqrtuwxyzzzzzzzzzzzzzzzzzzz"
+				"jhfecaaaaaacdfghjkmnoqrtuvxyzzzzzzzzzzzzzzzzzz"
+				"kigedbaaaaaacdfghjkmnoqrsuvxyzzzzzzzzzzzzzzzzz"
+				"ljhfecbaaaaaacdfghjkmnoqrsuvxyzzzzzzzzzzzzzzzz"
+				"mkigfecbaaaaaacdfghjkmnoqrsuvxyzzzzzzzzzzzzzzz"
+				"nljigfecbaaaaaacdfghjklnoqrsuvxyyzzzzzzzzzzzzz"
+				"omljigfdcbaaaaaacdfghiklnoqrsuvwwxyzzzzzzzzzzz"
+				"pnmljigfecbaaaaaacdeghiklnoqrstuvvwxyzzzzzzzzz"
+				"qpnmljhgfecaaaaaaacdeghiklnoqrrsttuvwyzzzzzzzz"
+				"sqpnmkjigfdcaaaaaaabdeghiklnopqqrstuvwxzzzzzzz"
+				"tsqpnmljhgfdcaaaaaaabdeghiklmnoopqrstvwxzzzzzz"
+				"vtrqpnmkjhgfdcaaaaaaabdeghikklmmnopqstvwyzzzzz"
+				"wutrqpnmkjhgfdcaaaaaaabdeghijjkllmopqstvwyzzzz"
+				"xwutrqonmkjhgfdcaaaaaaabdegghiijklmnpqsuvxzzzz"
+				"yxwutrqonmkjhgfdcaaaaaaabdeefgghijlmoprtvwyzzz"
+				"zzxwutrqonmkjhgfdcaaaaaaabcceeefgijlnoqsuwxzzz"
+				"zzyxwutrqonmkjhgfdcaaaaaaaabcccefgikmnprtvxzzz"
+				"zzzyxwutrqonmkjhgfdcaaaaaaaaaabcefhjlnpqsuwyzz"
+				"zzzzyxwutrqonmkjhgfdcaaaaaaaaaabdegikmoqsuwyzz"
+				"zzzzzyxwutrqonmkjhgfdcaaaaaaaaaacegikmoqsuvxyz"
+				"zzzzzzyxwutrqonmkjhgecaaaaaaaaaacegikmoqrsuvxy"
+				"zzzzzzzyxwutrqonmkigecbaaaaaaaaacegiklnoqrsuvw"
+				"zzzzzzzzyxwutrqomljhfecaaaaaaaaacefhiklnoqrsuv"
+				"zzzzzzzzzyxwutrpnlkigecaaaaaaaaabdeghiklnoqrst"
+				"zzzzzzzzzzyxvusqomkigfdbaaaaaaaaabdeghiklnopqr"
+				"zzzzzzzzzzzywusrpnljhgedbaaaaaaaaabdeghiklmopq"
+				"zzzzzzzzzzzzxvtrpomkjhgedcccccbaaaabdeghiklmno"
+				"zzzzzzzzzzzzywusqpnlkihgfeeeedcbaaaabdeghijkln"
+				"zzzzzzzzzzzzyxvtrqonlkjihggggfecbaaaabdefhhjkl"
+				"zzzzzzzzzzzzzywutrqonlkjjiiiigfecbaaaabcefghjk"
+				"zzzzzzzzzzzzzzxvusrqonmllkkkjigfecbaaaabcdegij"
+				"zzzzzzzzzzzzzzyxvusrqponmmmmljigfecbaaaaabdfhj"
+				"zzzzzzzzzzzzzzzyxvutrrqpooonmljigfecaaaaabdfhj"
+				"zzzzzzzzzzzzzzzzyxvutssrqqqpnmljigfdcaaaaacegi"
+				"zzzzzzzzzzzzzzzzzyxwvuttsssqpnmljigfdbaaabdfhj"
+				"zzzzzzzzzzzzzzzzzzzyxwvvuutsqpnmkjhfeccbbcefhj"
+				"zzzzzzzzzzzzzzzzzzzzzyxxwwvtsqpnmkigfedddefhik"
+				"zzzzzzzzzzzzzzzzzzzzzzzzyxwvtsqonljihgfffghikl"
+				"zzzzzzzzzzzzzzzzzzzzzzzzzzxwutrpomljiihhhhiklm"
+				"zzzzzzzzzzzzzzzzzzzzzzzzzzzxvusqpnmlkkjjjjklmo";
+			constexpr double kIconIn = 6.0, kIconOut = 30.0;
+			double IconDist(int i, double a_x, double a_y) {   // from the mouse (root coordinates) to skill card i's icon, px
+				const auto [cx, cy] = CardCenter(i);
+				const int gx = static_cast<int>(std::floor((a_x - cx + 92.0) / 4.0)), gy = static_cast<int>(std::floor((a_y - cy + 92.0) / 4.0));
+				if (gx < 0 || gy < 0 || gx >= 46 || gy >= 46) return 999.0;
+				return (kIconHit[gy * 46 + gx] - 'a') * 2.0;
+			}
 			int TintOf(std::uint32_t a_av) { return a_av == 6 ? 1 : 0; }      // tint frame (1 cool grey, 2 dark warm, 3 light; 0 none)
 			double TintAlpha(std::uint32_t a_av) { return a_av == 6 ? 40.0 : 0.0; }
-			RE::BSSoundHandle g_charge;
-			namespace Snd {   // Skyrim.esm sound descriptors (UI sounds play in menus)
-				constexpr RE::FormID kFocus = 0x3C759, kCancel = 0x3C752, kTick = 0x3C753, kCharge = 0xEE5, kForward = 0x604E7, kBack = 0x604E8,
+			RE::BSSoundHandle g_charge, g_ready;
+			namespace Snd {   // Skyrim.esm sound descriptors (UI sounds play in menus; the charge: MAGRestorationChargeSD, then MAGRestorationReadyLPSD)
+				constexpr RE::FormID kFocus = 0x3C759, kCancel = 0x3C752, kTick = 0x3C753, kCharge = 0x56622, kReady = 0x3F363, kForward = 0x604E7, kBack = 0x604E8,
 				                     kForge = 0x10C646, kMagic = 0xECF93, kThief = 0xC06CE;
 			}
 			void Play(RE::FormID a_id, RE::BSSoundHandle* a_keep = nullptr) {
@@ -127,8 +189,13 @@ namespace FlipPerkTree {
 				if (!f || !am) return;
 				RE::BSSoundHandle h;
 				am->BuildSoundDataFromDescriptor(h, f);
+				if (auto* pl = RE::PlayerCharacter::GetSingleton()) h.SetPosition(pl->GetPosition());   // (a 3D sound plays at the player)
 				h.Play();
 				if (a_keep) *a_keep = h;
+			}
+			void StopCharge() {
+				g_charge.Stop();
+				g_ready.Stop();
 			}
 			std::string KeyName() {   // the Activate key's label (keyboard)
 				auto* cm = RE::ControlMap::GetSingleton();
@@ -335,12 +402,12 @@ namespace FlipPerkTree {
 						if (d.levelThreshold > 0.f) pct = std::clamp(d.xp / d.levelThreshold, 0.f, 1.f) * 100.0;
 					}
 					SetNum(a_mv, c + ".bar._xscale", pct);
-					Goto(a_mv, c, r == "_root." && g_page == 0 && g_hoverName == "sk" + std::to_string(i) ? 2 : 1);
+					Goto(a_mv, c, r == "_root." && g_page == 0 && !IconOf(a) && g_hoverName == "sk" + std::to_string(i) ? 2 : 1);   // (art: its shape glows instead)
 					if (const char* ic = IconOf(a)) {   // its art: the outline, filled bottom-up by the level; the level by it
 						if (!g_iconsLoaded) {
-							for (const char* part : { "ln", "fl" }) {
+							for (const char* part : { "ln", "fl", "gw" }) {
 								RE::GFxValue      h;
-								const std::string hp = c + ".icoG." + part + ".i", url = std::string(ic) + (part[0] == 'l' ? "_line.dds" : "_fill.dds");
+								const std::string hp = c + ".icoG." + part + ".i", url = std::string(ic) + (part[0] == 'l' ? "_line.dds" : (part[0] == 'f' ? "_fill.dds" : "_glow.dds"));
 								if (a_mv->GetVariable(&h, hp.c_str()) && h.IsDisplayObject()) {
 									RE::GFxValue u(url.c_str());
 									h.Invoke("loadMovie", nullptr, &u, 1);
@@ -350,8 +417,8 @@ namespace FlipPerkTree {
 						SetNum(a_mv, c + ".icoG.m._yscale", std::clamp(static_cast<double>(base), 0.0, 100.0));
 						SetBool(a_mv, c + ".bar._visible", false);
 						SetBool(a_mv, c + ".barBg._visible", false);
-						SetNum(a_mv, c + ".tLvl._x", 72.0);
-						SetNum(a_mv, c + ".tLvl._y", 104.0);
+						SetNum(a_mv, c + ".tLvl._x", -68.0);   // bottom left, clear of the hilt
+						SetNum(a_mv, c + ".tLvl._y", 98.0);
 						Set(a_mv, c + ".tLvl.htmlText", "<font size='30'>" + lvl + "</font>");
 					}
 				}
@@ -675,7 +742,7 @@ namespace FlipPerkTree {
 					std::string title = g_cards[c].title;
 					for (auto& ch : title) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
 					Set(a_mv, CardPath(c) + ".fl.front.tN.htmlText", title);
-					FitText(a_mv, CardPath(c) + ".fl.back.tB", "<b>" + title + "</b><br>" + g_cards[c].text, 17, 11, 236.0);
+					FitText(a_mv, CardPath(c) + ".fl.back.tB", "<b>" + title + "</b><br>" + g_cards[c].text, 17, 11, 214.0);
 					SetBool(a_mv, CardPath(c) + ".fl.back._visible", false);
 					const std::string icon = g_cards[c].icon.find('/') != std::string::npos ? g_cards[c].icon + ".dds" : std::string("skyui/icons_item_psychosteve.swf");
 					const std::array<std::pair<const char*, std::string>, 4> loads{ { { ".fl.front.ico.i", icon }, { ".fl.back.icoB.i", icon },
@@ -751,7 +818,7 @@ namespace FlipPerkTree {
 				std::string text = Desc(shown);
 				if (auto it = g_parts.find(i.first); text.empty() && it != g_parts.end())   // a hub without its own text: its parts
 					for (auto* p : it->second) text += (text.empty() ? "" : "<br><br>") + std::string("<b>") + Name(p) + "</b><br>" + Desc(p);
-				FitText(a_mv, "_root.pageTree.big.bText", text, 21, 12, 410.0);
+				FitText(a_mv, "_root.pageTree.big.bText", text, 21, 12, 392.0);
 			}
 			std::string ZoomClip() { return g_tree == kOneHanded ? "_root.pageTree.sw2" : "_root.pageTree.tree"; }
 			void SetZoomTransform(RE::GFxMovieView* a_mv, double e) {
@@ -854,7 +921,7 @@ namespace FlipPerkTree {
 			void ShowSkills(RE::GFxMovieView* a_mv) {
 				if (g_zoomDef >= 0) ResetZoom(a_mv);
 				g_holding = false;
-				g_charge.Stop();
+				StopCharge();
 				g_page = 0;
 				g_hover = g_sel = -1;
 				g_transDir = 0;
@@ -880,7 +947,7 @@ namespace FlipPerkTree {
 				for (auto& ch : t) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
 				Set(a_mv, "_root.pageTree.tTree.htmlText", t);
 				g_holding = false;
-				g_charge.Stop();
+				StopCharge();
 				Paint(a_mv);
 				Panel(a_mv, -1);
 				Head(a_mv);
@@ -904,8 +971,8 @@ namespace FlipPerkTree {
 				SetNum(a_mv, ZoomClip() + "._x", cx - s * (px * std::cos(a) - py * std::sin(a)));
 				SetNum(a_mv, ZoomClip() + "._y", cy - s * (px * std::sin(a) + py * std::cos(a)));
 				SetNum(a_mv, "_root.pageSkills._alpha", 100.0 * std::clamp(1.0 - e * 1.8, 0.0, 1.0));
-				SetNum(a_mv, "_root.pageTree._alpha", 100.0 * std::clamp(e * 4.0, 0.0, 1.0));
-				SetNum(a_mv, "_root.pageSkills.sk" + std::to_string(std::max(g_transCard, 0)) + ".icoG._alpha", 100.0 * std::clamp(1.0 - e * 5.0, 0.0, 1.0));
+				SetNum(a_mv, "_root.pageTree._alpha", 100.0 * std::clamp(e * 12.0, 0.0, 1.0));
+				SetNum(a_mv, "_root.pageSkills.sk" + std::to_string(std::max(g_transCard, 0)) + ".icoG._alpha", 100.0 * std::clamp(1.0 - e * 12.0, 0.0, 1.0));
 				SetNum(a_mv, "_root.tint._alpha", TintAlpha(g_tree) * e);
 			}
 			void EnterTree(RE::GFxMovieView* a_mv, int i) {
@@ -920,7 +987,7 @@ namespace FlipPerkTree {
 			void LeaveTree(RE::GFxMovieView* a_mv) {
 				if (g_zoomDef >= 0) ResetZoom(a_mv);
 				g_holding = false;
-				g_charge.Stop();
+				StopCharge();
 				Play(Snd::kBack);
 				g_transCard = -1;
 				for (int i = 0; i < 18; ++i)
@@ -938,7 +1005,8 @@ namespace FlipPerkTree {
 			void StepTrans(RE::GFxMovieView* a_mv, double dt) {
 				if (g_transDir == 0) return;
 				g_trans = std::clamp(g_trans + g_transDir * dt / kTransTime, 0.0, 1.0);
-				Morph(a_mv, g_trans * g_trans * (3.0 - 2.0 * g_trans));
+				const double u = 1.0 - g_trans;
+				Morph(a_mv, 1.0 - u * u * u);   // ease-out: quick near the icon (the picture swap is hardly seen), slow into place
 				if (g_transDir > 0 && g_trans >= 1.0) {
 					g_transDir = 0;
 					SetBool(a_mv, "_root.pageSkills._visible", false);
@@ -1003,12 +1071,12 @@ namespace FlipPerkTree {
 					const double p = (a_now - g_holdAt) / kHold;
 					if (!down) {
 						g_holding = false;
-						g_charge.Stop();
+						StopCharge();
 						g_drain = p;
 						g_drainAt = a_now;
 					} else if (p >= 1.0) {
 						g_holding = false;
-						g_charge.Stop();
+						StopCharge();
 						Ring(a_mv, 1.0);
 						Learn(a_mv, g_holdDef);
 						const auto tr = g_tree;
@@ -1021,7 +1089,7 @@ namespace FlipPerkTree {
 						Ring(a_mv, p);
 						const int tick = static_cast<int>(std::pow(p, 1.8) * 14.0);
 						if (tick > g_tick) { g_tick = tick; Play(Snd::kTick); }
-						if (!g_swell2 && p > 0.55) { g_swell2 = true; Play(Snd::kCharge, &g_charge); }
+						if (!g_swell2 && p > 0.45) { g_swell2 = true; Play(Snd::kReady, &g_ready); }   // the charge runs into a held hum
 					}
 				} else if (pressed && g_page == 1) {
 					const int k = Target();
@@ -1087,6 +1155,7 @@ namespace FlipPerkTree {
 				if (g_transDir != 0) {   // growing into / out of a tree: no input meanwhile
 					a_mv->SetVariable("_root.clk", "");
 					g_wheel = 0;
+					g_lmb = false;
 					g_back = false;
 					g_lastT = now;
 					return;
@@ -1110,13 +1179,23 @@ namespace FlipPerkTree {
 							for (auto& c : g_defs[j].clips) SetNum(a_mv, "_root.pageTree." + c + "._alpha", 45.0 + 55.0 * glow);
 					}
 					for (auto& l : g_linkLines) SetNum(a_mv, "_root.pageTree.tree." + l + "._alpha", 30.0 + 70.0 * glow);
-				} else {   // the hovered skill's icon bobs
-					for (int i = 0; i < 18; ++i)
-						if (IconOf(kOrder[i])) {
-							const bool on = g_hoverName == "sk" + std::to_string(i);
-							SetNum(a_mv, "_root.pageSkills.sk" + std::to_string(i) + ".icoG._y", 74.0 + (on ? 4.0 * std::sin(now * 2.6) : 0.0));
-							SetNum(a_mv, "_root.pageSkills.sk" + std::to_string(i) + ".icoG._rotation", on ? 2.0 * std::sin(now * 1.7) : 0.0);
-						}
+				} else {   // skills with art: hovered through the icon's shape (in near it, out only well away), glow + bob, eased
+					RE::GFxValue mx, my;
+					const bool   hasMouse = a_mv->GetVariable(&mx, "_root._xmouse") && a_mv->GetVariable(&my, "_root._ymouse") && mx.IsNumber() && my.IsNumber();
+					for (int i = 0; i < 18; ++i) {
+						if (!IconOf(kOrder[i])) continue;
+						const double d = hasMouse ? IconDist(i, mx.GetNumber(), my.GetNumber()) : 999.0;
+						if (g_iconOn == i && d > kIconOut) g_iconOn = -1;
+						else if (g_iconOn < 0 && d < kIconIn) g_iconOn = i;
+						auto& b = g_bob[i];
+						b += ((g_iconOn == i ? 1.0 : 0.0) - b) * std::min(1.0, dt * 6.0);
+						const std::string ic = "_root.pageSkills.sk" + std::to_string(i) + ".icoG";
+						SetNum(a_mv, ic + "._y", 74.0 + 4.0 * b * std::sin(now * 2.6));
+						SetNum(a_mv, ic + "._rotation", 2.0 * b * std::sin(now * 1.7));
+						SetNum(a_mv, ic + "._xscale", 100.0 + 6.0 * b);
+						SetNum(a_mv, ic + "._yscale", 100.0 + 6.0 * b);
+						SetNum(a_mv, ic + ".gw._alpha", 100.0 * b);
+					}
 				}
 				if (++g_ticks % 20 == 0) {   // a level-up's skills are applied a moment after its window closes
 					Head(a_mv);
@@ -1128,18 +1207,24 @@ namespace FlipPerkTree {
 				if (auto* ui = RE::UI::GetSingleton(); ui->IsMenuOpen(kLevelUp) || ui->IsMenuOpen("MessageBoxMenu")) {
 					a_mv->SetVariable("_root.clk", "");   // that window is on top: it takes the clicks
 					g_wheel = 0;
+					g_lmb = false;
 					return;
 				}
 				Hold(a_mv, now);
 				const auto clk = Str(a_mv, "_root.clk");
 				const auto hov = Str(a_mv, "_root.hov");
 				const int  wheel = g_wheel.exchange(0);
+				const bool lmb = g_lmb.exchange(false);
 				if (!clk.empty()) {
 					a_mv->SetVariable("_root.clk", "");
 					logger::info("FlipPerkBook: click {}", clk);
 				}
 				if (g_page == 0) {
-					const std::string& on = !clk.empty() ? clk : (wheel > 0 ? hov : std::string());
+					// a skill with art counts as hovered only through its shape (g_iconOn), not its card's rectangle
+					auto artCard = [](const std::string& a_n) { return a_n.rfind("sk", 0) == 0 && IconOf(kOrder[std::clamp(std::atoi(a_n.c_str() + 2), 0, 17)]) != nullptr; };
+					const std::string hovE = g_iconOn >= 0 ? "sk" + std::to_string(g_iconOn) : (artCard(hov) ? std::string() : hov);
+					std::string       on = !clk.empty() && !artCard(clk) ? clk : (wheel > 0 ? hovE : std::string());
+					if (lmb && g_iconOn >= 0) on = hovE;
 					if (on.rfind("sk", 0) == 0) {   // click or scroll up on a skill: its tree
 						const int i = std::atoi(on.c_str() + 2);
 						if (i >= 0 && i < 18) {
@@ -1147,10 +1232,10 @@ namespace FlipPerkTree {
 							return;
 						}
 					}
-					if (hov != g_hoverName) {
-						g_hoverName = hov;
-						if (!hov.empty()) Play(Snd::kFocus);
-						if (hov.rfind("sk", 0) == 0 && kOrder[std::clamp(std::atoi(hov.c_str() + 2), 0, 17)] == kOneHanded) LoadArt(a_mv);   // get ready
+					if (hovE != g_hoverName) {
+						g_hoverName = hovE;
+						if (!hovE.empty()) Play(Snd::kFocus);
+						if (hovE.rfind("sk", 0) == 0 && kOrder[std::clamp(std::atoi(hovE.c_str() + 2), 0, 17)] == kOneHanded) LoadArt(a_mv);   // get ready
 						Cards(a_mv);
 					}
 					return;
@@ -1227,6 +1312,9 @@ namespace FlipPerkTree {
 					g_cards.clear();
 					g_transDir = 0;
 					g_fitted = g_iconsLoaded = g_bigLoaded = false;
+					g_iconOn = -1;
+					g_bob.fill(0.0);
+					g_lmb = false;
 					g_hoverName.clear();
 					ok = RE::BSScaleformManager::GetSingleton()->LoadMovie(this, uiMovie, kName, RE::GFxMovieView::ScaleModeType::kShowAll);
 					g_open = ok && uiMovie;
@@ -1234,7 +1322,7 @@ namespace FlipPerkTree {
 				}
 				~Menu() override {
 					g_open = false;
-					g_charge.Stop();
+					StopCharge();
 					if (g_self == this) g_self = nullptr;
 				}
 				static RE::IMenu* Create() { return new Menu(); }
@@ -1274,6 +1362,7 @@ namespace FlipPerkTree {
 						}
 						if (!b->IsDown()) continue;
 						const bool kb = dev == RE::INPUT_DEVICE::kKeyboard, mouse = dev == RE::INPUT_DEVICE::kMouse;
+						if (mouse && code == 0) g_lmb = true;
 						const int  step = (mouse && code == 8) || (kb && (code == 0x11 || code == 0xC8)) ? 1 :
 						                  ((mouse && code == 9) || (kb && (code == 0x1F || code == 0xD0)) ? -1 : 0);   // wheel, W / S, arrows
 						if (step != 0) {

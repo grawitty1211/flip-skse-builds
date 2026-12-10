@@ -1,4 +1,10 @@
 // FlipPerkBook (Dec 10, user): the skills menu on parchment, flat, in place of the 3D star menu.
+// v18 (Dec 11, user): a tree's pictures load when it opens, not while the mouse passes over the skills (that lagged);
+// the lines are sharp (tree.txt 'scales g e o h': art units per texel; the outer outline comes in square tiles
+// 'otile|x|y' = o<n>.dds); zoomed in, the outlines and borders stay fully black (only the other perks' pictures dim) and
+// page strips fade every tree out at the top and bottom; the hovered perk's name sits over its level, and level labels
+// on one side push apart instead of overlapping; the perks it opens shimmer pale silver, not the hovered one's yellow;
+// the level badge is the user's octagon (256 px, shown at 72 px).
 // v17: a long upright picture (sword, key, potion, lyre) lies tilted on its skill card (tree.txt 'tilt -45 k') and turns
 // upright as it grows into the tree; helms, crest, star stay upright.
 // v16: trees drawn from the user's own pictures, cut along the PSD layers he made, are data, not code:
@@ -165,6 +171,8 @@ namespace FlipPerkTree {
 				std::vector<std::uint8_t> hit;
 				std::string               icon;
 				double                    tilt = 0.0, iconK = 1.0;   // the card icon lies tilted (degrees) and shrunk by iconK
+				double                    gS = 2.0, eS = 2.0, oS = 2.0, hS = 2.0;   // v18: art units per texel (faint, borders, outline, glow)
+				std::vector<std::pair<double, double>> otiles;   // v18: the outer outline's tiles (o<n>.dds), top-left in art units
 				std::vector<ArtSec>       secs;
 			};
 			std::unordered_map<std::uint32_t, ArtTree> g_art;
@@ -181,6 +189,11 @@ namespace FlipPerkTree {
 						else if (line.rfind("hit ", 0) == 0) std::istringstream(line.substr(4)) >> t.hw >> t.hh >> t.cell;
 						else if (line.rfind("icon ", 0) == 0) t.icon = line.substr(5);
 						else if (line.rfind("tilt ", 0) == 0) std::istringstream(line.substr(5)) >> t.tilt >> t.iconK;
+						else if (line.rfind("scales ", 0) == 0) std::istringstream(line.substr(7)) >> t.gS >> t.eS >> t.oS >> t.hS;
+						else if (line.rfind("otile|", 0) == 0) {
+							const auto b = line.find('|', 6);
+							if (b != std::string::npos) t.otiles.emplace_back(std::atof(line.c_str() + 6), std::atof(line.c_str() + b + 1));
+						}
 						else if (line.rfind("sec|", 0) == 0) {
 							std::vector<std::string> p;
 							std::size_t              a = 4;
@@ -554,6 +567,10 @@ namespace FlipPerkTree {
 								h.Invoke("loadMovie", nullptr, &u, 1);
 							}
 						}
+						SetNum(a_mv, c + ".rb.bd._x", -122.0);   // v18: the user's badge, 256 px, shown at 72 px round the level's centre
+						SetNum(a_mv, c + ".rb.bd._y", -38.0);
+						SetNum(a_mv, c + ".rb.bd._xscale", 72.0 / 256.0 * 100.0);
+						SetNum(a_mv, c + ".rb.bd._yscale", 72.0 / 256.0 * 100.0);
 					}
 					if (IconOf(a)) SetNum(a_mv, c + ".icoG.m._yscale", std::clamp(static_cast<double>(base), 0.0, 100.0));   // the outline fills bottom-up by the level
 				}
@@ -632,25 +649,81 @@ namespace FlipPerkTree {
 			void Labels(RE::GFxMovieView* a_mv) {
 				const int   k0 = g_zoomDef < 0 ? g_hover : -1;
 				const float lvl = PC()->AsActorValueOwner()->GetBaseActorValue(static_cast<RE::ActorValue>(g_tree));
+				struct Box
+				{
+					int    k;
+					double y, top, bot;   // where it wants to be, and its extent round that
+				};
+				std::vector<Box> boxes[2];   // left, right
 				for (int k = 0; k < static_cast<int>(g_defs.size()); ++k) {
 					const std::string q = "_root.pageTree.lv.q" + std::to_string(k);
 					const bool        main = k == k0;
 					std::string       txt;
+					bool              lv = false;
 					if (main || Has(g_links, k)) {
 						const auto i = GetDef(k);
 						if (i.next && i.req > 0.f) {
 							const char* col = lvl >= i.req ? "#3C2816" : "#8C3A22";
 							txt = std::string("<font color='") + col + "'>" + (main ? "<font size='18'>LV </font><font size='40'>" : "<font size='14'>LV </font><font size='27'>") +
-							      Num(i.req) + "</font></font>";
+								  Num(i.req) + "</font></font>";
+							lv = true;
+						}
+						if (main) {   // v18 (user): the hovered perk's name over its level
+							std::string name = Name(i.next ? i.next : i.first);
+							if (i.ranks > 1) name += " (" + std::to_string(i.owned) + "/" + std::to_string(i.ranks) + ")";
+							txt = "<font size='21' color='#3C2816'>" + name + "</font>" + (lv ? "<br>" + txt : std::string());
 						}
 					}
 					SetBool(a_mv, q + "._visible", !txt.empty());
 					if (txt.empty()) continue;
-					const bool left = g_defs[k].side < 0;
+					const bool   left = g_defs[k].side < 0;
+					const double w = main ? 330.0 : 170.0, nameH = main ? 26.0 : 0.0;
 					Set(a_mv, q + ".tx.htmlText", left ? "<p align='right'>" + txt + "</p>" : txt);
-					SetNum(a_mv, q + ".tx._x", left ? -170.0 : 0.0);
+					SetNum(a_mv, q + ".tx._width", w);
+					SetNum(a_mv, q + ".tx._height", main ? 110.0 : 56.0);
+					SetNum(a_mv, q + ".tx._x", left ? -w : 0.0);
+					SetNum(a_mv, q + ".tx._y", -28.0 - nameH);
 					SetNum(a_mv, q + "._alpha", main ? 100.0 : 64.0);
+					boxes[left ? 0 : 1].push_back({ k, g_defs[k].ly, -28.0 - nameH, main ? (lv ? 18.0 : -2.0) : 4.0 });
 				}
+				// v18 (user: numbers overlapped): on each side the hovered one stays put, the others step aside (up if they sit
+				// above it, down if below), each past whatever it would cover
+				for (auto& side : boxes) {
+					std::stable_sort(side.begin(), side.end(), [&](const Box& a, const Box& b) {
+						if ((a.k == k0) != (b.k == k0)) return a.k == k0;
+						const double ya = g_defs[a.k].ly, yb = g_defs[b.k].ly;
+						return std::abs(ya - (k0 >= 0 ? g_defs[k0].ly : ya)) < std::abs(yb - (k0 >= 0 ? g_defs[k0].ly : yb));
+					});
+					std::vector<const Box*> placed;
+					for (auto& b : side) {
+						const double want = b.y;
+						for (int pass = 0; pass < 8; ++pass) {
+							bool moved = false;
+							for (const Box* o : placed) {
+								const double gap = 4.0;
+								if (b.y + b.top < o->y + o->bot + gap && b.y + b.bot > o->y + o->top - gap) {
+									b.y = want <= o->y ? o->y + o->top - gap - b.bot : o->y + o->bot + gap - b.top;
+									moved = true;
+								}
+							}
+							if (!moved) break;
+						}
+						placed.push_back(&b);
+						SetNum(a_mv, "_root.pageTree.lv.q" + std::to_string(b.k) + "._y", b.y);
+					}
+				}
+			}
+			// v18: a clip's colours through an AS2 Color: pale silver (the glow of a perk the hovered one opens) or as drawn
+			void Silver(RE::GFxMovieView* a_mv, const std::string& a_path, bool a_on) {
+				RE::GFxValue clip, col, tr;
+				if (!a_mv->GetVariable(&clip, a_path.c_str()) || !clip.IsDisplayObject()) return;
+				a_mv->CreateObject(&col, "Color", &clip, 1);
+				a_mv->CreateObject(&tr);
+				if (!col.IsObject() || !tr.IsObject()) return;
+				const std::array<std::pair<const char*, double>, 8> v{ { { "ra", a_on ? 62.0 : 100.0 }, { "rb", a_on ? 48.0 : 0.0 },
+					{ "ga", a_on ? 82.0 : 100.0 }, { "gb", a_on ? 50.0 : 0.0 }, { "ba", 100.0 }, { "bb", a_on ? 108.0 : 0.0 }, { "aa", 100.0 }, { "ab", 0.0 } } };
+				for (auto& [k, x] : v) tr.SetMember(k, RE::GFxValue(x));
+				col.Invoke("setTransform", nullptr, &tr, 1);
 			}
 			void Paint(RE::GFxMovieView* a_mv) {
 				Links(g_zoomDef < 0 ? g_hover : -1);
@@ -667,6 +740,7 @@ namespace FlipPerkTree {
 						SetBool(a_mv, "_root.pageTree.sw2.art.ed.e" + j + "._visible", i.owned == 0);
 						SetBool(a_mv, hl + "._visible", hov || linked);
 						if (hov) SetNum(a_mv, hl + "._alpha", 100.0);
+						if (hov || linked) Silver(a_mv, hl, !hov);   // v18 (user): the perks it opens aren't yellow like the hovered one
 						continue;
 					}
 					if (g_defs[k].key.empty()) {
@@ -725,6 +799,7 @@ namespace FlipPerkTree {
 					for (const char* st : { "sk", "rd", "hl" }) load(std::string("p_") + s.key + "." + st, std::string(s.key) + "_" + st);
 			}
 			std::uint32_t g_artBuilt = 0xFFFFFFFF;   // the tree whose art is in sw2 now
+			int           g_fadeTint = -1;           // v18: which page strips are loaded (-1 none, 0 plain, 1 One-Handed's tint)
 			double        g_artK = 1.0, g_artX = 0.0;   // that art inside sw2: its scale and left edge (sw2 units; top at 10, 968 tall)
 			// v16: an art tree's pictures, made inside sw2 (whose transform the zoom and the grow from the icon already drive):
 			// the sections (colour / faint), their borders, the hover glows, the outer outline on top. Once per tree per opening.
@@ -771,12 +846,28 @@ namespace FlipPerkTree {
 					RE::GFxValue      p = mc(art, "p" + n, 1.0 + j);
 					if (p.IsDisplayObject()) {
 						pic(p, "c", 1.0, s.cx0, s.cy0, 1.0, "c" + n + ".dds", false);   // the colour pieces are full size, the rest half
-						pic(p, "g", 2.0, s.cx0, s.cy0, 2.0, "g" + n + ".dds", false);
+						pic(p, "g", 2.0, s.cx0, s.cy0, t->gS, "g" + n + ".dds", false);
 					}
-					if (ed.IsDisplayObject()) pic(ed, "e" + n, 1.0 + j, s.ex0, s.ey0, 2.0, "e" + n + ".dds", true);
-					if (hl.IsDisplayObject()) pic(hl, "h" + n, 1.0 + j, s.hx0, s.hy0, 2.0, "h" + n + ".dds", false);
+					if (ed.IsDisplayObject()) pic(ed, "e" + n, 1.0 + j, s.ex0, s.ey0, t->eS, "e" + n + ".dds", true);
+					if (hl.IsDisplayObject()) pic(hl, "h" + n, 1.0 + j, s.hx0, s.hy0, t->hS, "h" + n + ".dds", false);
 				}
-				pic(art, "ol", 1000.0, 0.0, 0.0, 2.0, "ol.dds", true);
+				if (t->otiles.empty()) pic(art, "ol", 1000.0, 0.0, 0.0, 2.0, "ol.dds", true);
+				else if (RE::GFxValue ol = mc(art, "ol", 1000.0); ol.IsDisplayObject())   // v18: square tiles of one picture
+					for (int n = 0; n < static_cast<int>(t->otiles.size()); ++n)
+						pic(ol, "o" + std::to_string(n), 1.0 + n, t->otiles[n].first, t->otiles[n].second, t->oS, "o" + std::to_string(n) + ".dds", true);
+				const int tint = TintOf(a_av) == 1 ? 1 : 0;   // v18: the page strips that fade the zoomed tree out, in its page's tint
+				if (tint != g_fadeTint) {
+					g_fadeTint = tint;
+					for (const char* fd : { "fdT", "fdB" }) {
+						RE::GFxValue      c;
+						const std::string path = std::string("_root.pageTree.") + fd + ".i",
+										  url = std::string("FLIP_PerkBook/1h/") + (fd[2] == 'T' ? "fade_top" : "fade_bot") + (tint ? "" : "0") + ".dds";
+						if (a_mv->GetVariable(&c, path.c_str()) && c.IsDisplayObject()) {
+							RE::GFxValue u(url.c_str());
+							c.Invoke("loadMovie", nullptr, &u, 1);
+						}
+					}
+				}
 				logger::info("FlipPerkBook: art built for skill {} ({} sections)", a_av, t->secs.size());
 			}
 			// the section under the mouse (art trees, whole tree in view): the hover map, through sw2's resting transform
@@ -1118,7 +1209,7 @@ namespace FlipPerkTree {
 				SetNum(a_mv, "_root.pageTree.tTitle._alpha", 0.0);   // the name is on the big card now
 				SetBool(a_mv, "_root.pageTree.lv._visible", g_zoomDef < 0);   // level labels only on the whole tree
 				for (const char* fd : { "_root.pageTree.fdT", "_root.pageTree.fdB" }) {   // the zoomed sword fades into the page
-					SetBool(a_mv, std::string(fd) + "._visible", art && TintOf(g_tree) == 1 && e > 0.001);   // (the strips have that tint)
+					SetBool(a_mv, std::string(fd) + "._visible", art && e > 0.001);   // v18: every art tree (the strips are in its tint)
 					SetNum(a_mv, std::string(fd) + "._alpha", 100.0 * e);
 				}
 				SetNum(a_mv, "_root.pageTree.keyP._x", 1292.0 + (760.0 - 1292.0) * e);   // the key prompt goes under the perk
@@ -1131,9 +1222,9 @@ namespace FlipPerkTree {
 				SetNum(a_mv, ZoomClip() + "._y", y);
 				const double dim = 100.0 - 72.0 * e;
 				for (int k = 0; k < static_cast<int>(g_defs.size()); ++k)
-					for (auto& c : g_defs[k].clips) SetNum(a_mv, "_root.pageTree." + c + "._alpha", k == g_zoomDef ? 100.0 : dim);
-				if (art)
-					for (const char* c : { "base", "lvA", "lvB", "art.ol" }) SetNum(a_mv, std::string("_root.pageTree.sw2.") + c + "._alpha", 100.0 - 62.0 * e);
+					for (std::size_t c = 0; c < g_defs[k].clips.size(); ++c)
+						if (g_defs[k].art < 0 || c == 0)   // v18: an art tree's borders (clip 1) and outline stay fully black: only pictures dim
+							SetNum(a_mv, "_root.pageTree." + g_defs[k].clips[c] + "._alpha", k == g_zoomDef ? 100.0 : dim);
 				// cards fly out of the perk to their slots, bob a little, and flip to the hovered one's back
 				if (g_zoomDef < 0) return;
 				const auto&  d = g_defs[g_zoomDef];
@@ -1503,7 +1594,7 @@ namespace FlipPerkTree {
 					SetNum(a_mv, "_root.pageTree.lv._alpha", 100.0 * f);
 					const double glow = 0.5 + 0.5 * std::sin(now * 5.5);   // the perks joined to the hovered one blink
 					for (int j : g_links) {
-						if (g_defs[j].art >= 0) SetNum(a_mv, "_root.pageTree.sw2.art.hl.h" + std::to_string(g_defs[j].art) + "._alpha", 15.0 + 75.0 * glow);
+						if (g_defs[j].art >= 0) SetNum(a_mv, "_root.pageTree.sw2.art.hl.h" + std::to_string(g_defs[j].art) + "._alpha", 20.0 + 45.0 * glow);   // (silver, softer)
 						else if (!g_defs[j].key.empty()) SetNum(a_mv, "_root.pageTree.sw2.p_" + g_defs[j].key + ".hl._alpha", 15.0 + 75.0 * glow);
 						else
 							for (auto& c : g_defs[j].clips) SetNum(a_mv, "_root.pageTree." + c + "._alpha", 45.0 + 55.0 * glow);
@@ -1568,8 +1659,6 @@ namespace FlipPerkTree {
 					if (hovE != g_hoverName) {
 						g_hoverName = hovE;
 						if (!hovE.empty()) Play(Snd::kFocus);
-						if (hovE.rfind("sk", 0) == 0 && IsArt(kOrder[std::clamp(std::atoi(hovE.c_str() + 2), 0, 17)]))
-							BuildArt(a_mv, kOrder[std::clamp(std::atoi(hovE.c_str() + 2), 0, 17)]);   // get ready
 						Cards(a_mv);
 					}
 					return;
@@ -1635,6 +1724,7 @@ namespace FlipPerkTree {
 					g_want = false;
 					g_artLoaded = false;
 					g_artBuilt = 0xFFFFFFFF;
+					g_fadeTint = -1;
 					g_key = KeyName();
 					g_fDown = false;
 					g_wasDown = g_holding = false;

@@ -1,4 +1,7 @@
 // FlipPerkBook (Dec 10, user): the skills menu on parchment, flat, in place of the 3D star menu.
+// v9: a zoomed perk sits in the middle with a big still card on the left (its name, rank and whole text); the right
+// cards are only what it's about (a sentence about two things goes on both; Fists get a fist), bigger, dark on the icon
+// face and light on the text face, the hovered one grows on top; texts shrink to fit; leaving a tree no longer flickers.
 // v8: hovering a perk makes the perks joined to it blink (sword parts glow, nodes and their lines pulse); the hold is 2 s.
 // v7: the page floats over FWMF's backdrop with a little parallax; skills with art show their icon (outline, filled
 // bottom-up by the level) and bob on hover; opening a tree grows the icon into the tree (and back); a tree can tint
@@ -107,7 +110,7 @@ namespace FlipPerkTree {
 			std::vector<std::string> g_linkLines;   // the lines between them
 			int               g_transDir = 0, g_transCard = -1;   // +1 growing into a tree, -1 shrinking back to the skills
 			double            g_trans = 0.0, g_px = 0.0, g_py = 0.0, g_capAt = 0.0;
-			bool              g_fitted = false, g_iconsLoaded = false, g_capCan = false;
+			bool              g_fitted = false, g_iconsLoaded = false, g_capCan = false, g_bigLoaded = false;
 			constexpr double  kTransTime = 0.6, kSC = 0.82, kSX = 960.0 - 110.5 * 0.82, kSY = 176.0 - 10.0 * 0.82, kIconK = 0.21173;
 			std::pair<double, double> CardCenter(int i) { return { 140.0 + (i % 6) * 278.0 + 125.0, 230.0 + (i / 6) * 230.0 + 74.0 }; }
 			const char* IconOf(std::uint32_t a_av) { return a_av == 6 ? "FLIP_PerkBook/1h/icon" : nullptr; }   // skills with art so far
@@ -366,6 +369,7 @@ namespace FlipPerkTree {
 				return "Hold to learn";
 			}
 			int Target() { return g_zoomDef >= 0 ? g_zoomDef : g_hover; }   // what the hold works on
+			void BigCard(RE::GFxMovieView* a_mv);
 			// the caption under the tree (hovered perk), the header over the cards (zoomed perk), the hold prompt
 			void Panel(RE::GFxMovieView* a_mv, int) {
 				const int   k = Target();
@@ -380,6 +384,7 @@ namespace FlipPerkTree {
 					else cap = name;
 				}
 				Set(a_mv, "_root.pageTree.tTitle.htmlText", head);
+				BigCard(a_mv);
 				Set(a_mv, "_root.pageTree.tState.htmlText", cap);
 				SetBool(a_mv, "_root.pageTree.keyP._visible", k >= 0);
 				g_capCan = can;
@@ -546,14 +551,15 @@ namespace FlipPerkTree {
 				}
 			}
 			// ---- looking closely at one perk: the tree zooms onto it, the rest dims, cards come out of it on the right ----
-			constexpr double kZoomTime = 0.35, kCardX = 1400.0, kCardY = 600.0;
+			constexpr double kZoomTime = 0.35, kCardX = 1590.0, kCardY = 575.0;
 			struct Cat
 			{
 				const char* word;
 				const char* title;
-				const char* icon;   // a frame label in Interface/skyui/icons_item_psychosteve.swf (the crafting menu's icons)
+				const char* icon;   // a frame label in Interface/skyui/icons_item_psychosteve.swf (the crafting menu's icons), or a picture of ours (a path)
 			};
-			constexpr std::array<Cat, 15> kCats{ { { "dagger", "Daggers", "weapon_dagger" }, { "axe", "War Axes", "weapon_waraxe" },
+			constexpr std::array<Cat, 18> kCats{ { { "one-handed", "One-Handed", "weapon_sword" }, { "fist", "Fists", "FLIP_PerkBook/fist" },
+				{ "unarmed", "Fists", "FLIP_PerkBook/fist" }, { "dagger", "Daggers", "weapon_dagger" }, { "axe", "War Axes", "weapon_waraxe" },
 				{ "mace", "Maces", "weapon_mace" }, { "sword", "Swords", "weapon_sword" }, { "shield", "Shields", "armor_shield" },
 				{ "bow", "Bows", "weapon_bow" }, { "arrow", "Arrows", "weapon_arrow" }, { "spell", "Spells", "default_destruction" },
 				{ "magicka", "Magicka", "potion_magic" }, { "stamina", "Stamina", "potion_stam" }, { "health", "Health", "potion_health" },
@@ -585,24 +591,29 @@ namespace FlipPerkTree {
 				for (auto& ch : a_s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
 				return a_s;
 			}
-			const char* IconFor(const std::string& a_text) {
+			const char* Match(const std::string& a_text) {
 				const auto t = Lower(a_text);
 				for (auto& c : kCats)
 					if (t.find(c.word) != std::string::npos) return c.icon;
-				return TreeIcon();
+				return nullptr;
 			}
-			// a hub's cluster parts are its cards; otherwise its text is split by what each sentence is about
+			const char* IconFor(const std::string& a_text) {
+				const char* m = Match(a_text);
+				return m ? m : TreeIcon();
+			}
+			// the cards on the right: a hub's cluster parts; otherwise one card per thing its text is about (a sentence about two
+			// things goes on both). Its whole text is on the big card, so text about nothing in particular has no card of its own.
 			std::vector<Card> CardsFor(int k) {
 				std::vector<Card> out;
 				const auto        i = Get(g_defs[k].first);
-				auto*             shown = i.next ? i.next : i.first;
-				const std::string text = Desc(shown);
 				if (auto it = g_parts.find(i.first); it != g_parts.end() && !it->second.empty()) {
-					if (!text.empty()) out.push_back({ Name(shown), text, IconFor(text) });
-					for (auto* p : it->second) out.push_back({ Name(p), Desc(p), IconFor(Name(p) + " " + Desc(p)) });
+					for (auto* p : it->second) {   // its name first ('Fists' gets the fist even if its text says one-handed)
+						const char* ic = Match(Name(p));
+						out.push_back({ Name(p), Desc(p), ic ? ic : IconFor(Name(p) + " " + Desc(p)) });
+					}
 				} else {
-					std::vector<std::pair<int, std::string>> groups;   // category (-1 general) -> sentences
-					std::size_t a = 0;
+					const std::string text = Desc(i.next ? i.next : i.first);
+					std::size_t       a = 0;
 					while (a < text.size()) {
 						auto b = text.find(". ", a);
 						b = b == std::string::npos ? text.size() : b + 1;
@@ -610,38 +621,40 @@ namespace FlipPerkTree {
 						a = b;
 						while (a < text.size() && text[a] == ' ') ++a;
 						const auto low = Lower(sent);
-						int        cat = -1;
-						for (int c = 0; c < static_cast<int>(kCats.size()); ++c)
-							if (low.find(kCats[c].word) != std::string::npos) { cat = c; break; }
-						auto g = std::find_if(groups.begin(), groups.end(), [&](auto& e) { return e.first == cat; });
-						if (g == groups.end()) groups.push_back({ cat, sent });
-						else g->second += " " + sent;
+						for (const auto& c : kCats) {
+							if (low.find(c.word) == std::string::npos) continue;
+							auto g = std::find_if(out.begin(), out.end(), [&](const Card& e) { return e.title == c.title; });
+							if (g == out.end()) out.push_back({ c.title, sent, c.icon });
+							else if (g->text.find(sent) == std::string::npos) g->text += " " + sent;
+						}
 					}
-					if (groups.size() <= 1) out.push_back({ Name(shown), text, IconFor(text) });
-					else
-						for (auto& [cat, sents] : groups)
-							out.push_back({ cat < 0 ? Name(shown) : std::string(kCats[cat].title), sents, cat < 0 ? TreeIcon() : kCats[cat].icon });
 				}
-				if (out.empty()) out.push_back({ Name(shown), text, TreeIcon() });
 				if (out.size() > 6) out.resize(6);
 				return out;
 			}
-			// card slots round (kCardX, kCardY): 1 centre, 2 side by side, 3 a triangle, 4 a diamond, more a ring
+			// card slots round (kCardX, kCardY): 1 centre, 2 side by side, 3 a triangle, 4 a diamond, 5-6 two columns
 			std::pair<double, double> Slot(int i, int n, double& a_scale) {
-				a_scale = n <= 3 ? 0.9 : 0.75;
+				a_scale = n <= 3 ? 0.95 : (n == 4 ? 0.74 : 0.72);
 				if (n == 1) return { 0.0, 0.0 };
-				if (n == 2) return { i == 0 ? -125.0 : 125.0, 0.0 };
+				if (n == 2) return { i == 0 ? -124.0 : 124.0, 0.0 };
 				if (n == 3) {
-					constexpr std::array<std::pair<double, double>, 3> t{ { { 0.0, -150.0 }, { -125.0, 140.0 }, { 125.0, 140.0 } } };
+					constexpr std::array<std::pair<double, double>, 3> t{ { { 0.0, -175.0 }, { -124.0, 175.0 }, { 124.0, 175.0 } } };
 					return t[i];
 				}
 				if (n == 4) {
-					constexpr std::array<std::pair<double, double>, 4> d{ { { 0.0, -185.0 }, { -165.0, 0.0 }, { 165.0, 0.0 }, { 0.0, 185.0 } } };
+					constexpr std::array<std::pair<double, double>, 4> d{ { { 0.0, -250.0 }, { -120.0, 0.0 }, { 120.0, 0.0 }, { 0.0, 250.0 } } };
 					return d[i];
 				}
-				a_scale = 0.68;
-				const double a = -1.5707963 + 6.2831853 * i / n;
-				return { 205.0 * std::cos(a), 205.0 * std::sin(a) };
+				if (n == 5 && i == 4) return { 0.0, 255.0 };
+				return { i % 2 == 0 ? -100.0 : 100.0, -255.0 + (i / 2) * 255.0 };
+			}
+			// a text field's html at the largest font size (a_size down to a_min) whose text fits a_maxH
+			void FitText(RE::GFxMovieView* a_mv, const std::string& a_path, const std::string& a_html, int a_size, int a_min, double a_maxH) {
+				for (int z = a_size; z >= a_min; --z) {
+					Set(a_mv, a_path + ".htmlText", "<font size='" + std::to_string(z) + "'>" + a_html + "</font>");
+					RE::GFxValue h;
+					if (!a_mv->GetVariable(&h, (a_path + ".textHeight").c_str()) || !h.IsNumber() || h.GetNumber() <= a_maxH) return;
+				}
 			}
 			std::string CardPath(int i) { return "_root.pageTree.cards.c" + std::to_string(i); }
 			void BuildCards(RE::GFxMovieView* a_mv, int k) {
@@ -662,16 +675,16 @@ namespace FlipPerkTree {
 					std::string title = g_cards[c].title;
 					for (auto& ch : title) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
 					Set(a_mv, CardPath(c) + ".fl.front.tN.htmlText", title);
-					Set(a_mv, CardPath(c) + ".fl.back.tB.htmlText", "<b>" + title + "</b><br>" + g_cards[c].text);
+					FitText(a_mv, CardPath(c) + ".fl.back.tB", "<b>" + title + "</b><br>" + g_cards[c].text, 17, 11, 236.0);
 					SetBool(a_mv, CardPath(c) + ".fl.back._visible", false);
-					const std::array<std::pair<const char*, const char*>, 4> loads{ { { ".fl.front.ico.i", "skyui/icons_item_psychosteve.swf" },
-						{ ".fl.back.icoB.i", "skyui/icons_item_psychosteve.swf" }, { ".fl.front.bg.i", "FLIP_PerkBook/card_front.dds" },
-						{ ".fl.back.bg.i", "FLIP_PerkBook/card_back.dds" } } };
+					const std::string icon = g_cards[c].icon.find('/') != std::string::npos ? g_cards[c].icon + ".dds" : std::string("skyui/icons_item_psychosteve.swf");
+					const std::array<std::pair<const char*, std::string>, 4> loads{ { { ".fl.front.ico.i", icon }, { ".fl.back.icoB.i", icon },
+						{ ".fl.front.bg.i", "FLIP_PerkBook/card_dark.dds" }, { ".fl.back.bg.i", "FLIP_PerkBook/card_light.dds" } } };
 					for (const auto& [hp, url] : loads) {
 						RE::GFxValue      ic;
 						const std::string ip = CardPath(c) + hp;
 						if (a_mv->GetVariable(&ic, ip.c_str()) && ic.IsDisplayObject()) {
-							RE::GFxValue u(url);
+							RE::GFxValue u(url.c_str());
 							ic.Invoke("loadMovie", nullptr, &u, 1);
 						}
 					}
@@ -681,8 +694,10 @@ namespace FlipPerkTree {
 			bool FitOne(RE::GFxMovieView* a_mv, const std::string& a_path, const std::string& a_label, double a_size) {
 				RE::GFxValue ic;
 				if (!a_mv->GetVariable(&ic, a_path.c_str()) || !ic.IsDisplayObject()) return false;
-				RE::GFxValue lbl(a_label.c_str());
-				if (!ic.Invoke("gotoAndStop", nullptr, &lbl, 1)) return false;
+				if (a_label.find('/') == std::string::npos) {   // a frame of the icon swf (a picture of ours is only fitted)
+					RE::GFxValue lbl(a_label.c_str());
+					if (!ic.Invoke("gotoAndStop", nullptr, &lbl, 1)) return false;
+				}
 				ic.SetMember("_xscale", RE::GFxValue(100.0));
 				ic.SetMember("_yscale", RE::GFxValue(100.0));
 				RE::GFxValue b;
@@ -704,9 +719,39 @@ namespace FlipPerkTree {
 			}
 			// once the icon swf is in: its frame for this card, fitted round the holders (front 110 px, back 52 px)
 			void FitIcon(RE::GFxMovieView* a_mv, int c) {
-				const bool f = FitOne(a_mv, CardPath(c) + ".fl.front.ico.i", g_cards[c].icon, 110.0);
-				const bool k = FitOne(a_mv, CardPath(c) + ".fl.back.icoB.i", g_cards[c].icon, 52.0);
+				const bool f = FitOne(a_mv, CardPath(c) + ".fl.front.ico.i", g_cards[c].icon, 120.0);
+				const bool k = FitOne(a_mv, CardPath(c) + ".fl.back.icoB.i", g_cards[c].icon, 40.0);
 				g_cards[c].iconDone = f && k;
+			}
+			void Raise(RE::GFxMovieView* a_mv, int c, bool a_top) {   // the hovered card is drawn over the others
+				if (c < 0 || c >= static_cast<int>(g_cards.size())) return;
+				RE::GFxValue cd;
+				if (!a_mv->GetVariable(&cd, CardPath(c).c_str()) || !cd.IsDisplayObject()) return;
+				RE::GFxValue dp(a_top ? 100.0 : 1.0 + c);
+				cd.Invoke("swapDepths", nullptr, &dp, 1);
+			}
+			// the big card on the left of a zoomed perk: its name, rank and whole text
+			void BigCard(RE::GFxMovieView* a_mv) {
+				if (g_zoomDef < 0) return;
+				if (!g_bigLoaded) {
+					RE::GFxValue h;
+					if (a_mv->GetVariable(&h, "_root.pageTree.big.bg.i") && h.IsDisplayObject()) {
+						RE::GFxValue u("FLIP_PerkBook/card_big.dds");
+						h.Invoke("loadMovie", nullptr, &u, 1);
+						g_bigLoaded = true;
+					}
+				}
+				const auto  i = Get(g_defs[g_zoomDef].first);
+				auto*       shown = i.next ? i.next : i.first;
+				std::string name = Name(shown);
+				for (auto& ch : name) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+				FitText(a_mv, "_root.pageTree.big.bName", name, 32, 22, 90.0);
+				Set(a_mv, "_root.pageTree.big.bRank.htmlText", i.ranks > 1 ? "RANK " + std::to_string(i.owned) + " / " + std::to_string(i.ranks) :
+				                                                (i.owned > 0 ? std::string("LEARNED") : std::string("NOT LEARNED YET")));
+				std::string text = Desc(shown);
+				if (auto it = g_parts.find(i.first); text.empty() && it != g_parts.end())   // a hub without its own text: its parts
+					for (auto* p : it->second) text += (text.empty() ? "" : "<br><br>") + std::string("<b>") + Name(p) + "</b><br>" + Desc(p);
+				FitText(a_mv, "_root.pageTree.big.bText", text, 21, 12, 410.0);
 			}
 			std::string ZoomClip() { return g_tree == kOneHanded ? "_root.pageTree.sw2" : "_root.pageTree.tree"; }
 			void SetZoomTransform(RE::GFxMovieView* a_mv, double e) {
@@ -715,7 +760,7 @@ namespace FlipPerkTree {
 				double       s = bs, x = bx, y = by;
 				if (g_zoomDef >= 0) {
 					const auto&  d = g_defs[g_zoomDef];
-					const double zs = art ? 1.8 : 2.0, tx = 620.0 - d.ax * zs, ty = 560.0 - d.ay * zs;
+					const double zs = art ? 1.8 : 2.0, tx = 960.0 - d.ax * zs, ty = 560.0 - d.ay * zs;   // the perk in the middle
 					s = bs + (zs - bs) * e;
 					x = bx + (tx - bx) * e;
 					y = by + (ty - by) * e;
@@ -723,8 +768,13 @@ namespace FlipPerkTree {
 				SetNum(a_mv, ZoomClip() + "._rotation", 0.0);
 				SetNum(a_mv, ZoomClip() + "._xscale", s * 100.0);
 				SetNum(a_mv, ZoomClip() + "._yscale", s * 100.0);
-				SetNum(a_mv, "_root.pageTree.tTitle._alpha", 100.0 * e);
-				SetNum(a_mv, "_root.pageTree.tTitle._y", 150.0 + (1.0 - e) * 24.0);
+				SetNum(a_mv, "_root.pageTree.tTitle._alpha", 0.0);   // the name is on the big card now
+				SetNum(a_mv, "_root.pageTree.keyP._x", 1292.0 + (760.0 - 1292.0) * e);   // the key prompt goes under the perk
+				SetBool(a_mv, "_root.pageTree.big._visible", e > 0.001);   // the big card opens on the left and stays still
+				SetNum(a_mv, "_root.pageTree.big._alpha", 100.0 * e);
+				SetNum(a_mv, "_root.pageTree.big._x", 300.0 + 40.0 * e);
+				SetNum(a_mv, "_root.pageTree.big._xscale", 90.0 + 10.0 * e);
+				SetNum(a_mv, "_root.pageTree.big._yscale", 90.0 + 10.0 * e);
 				SetNum(a_mv, ZoomClip() + "._x", x);
 				SetNum(a_mv, ZoomClip() + "._y", y);
 				const double dim = 100.0 - 72.0 * e;
@@ -738,20 +788,23 @@ namespace FlipPerkTree {
 				const double px = x + d.ax * s, py = y + d.ay * s, t = Now();
 				const int    n = static_cast<int>(g_cards.size());
 				for (int c = 0; c < n; ++c) {
-					double       sc = 1.0;
-					const auto   [sx, sy] = Slot(c, n, sc);
-					const double ec0 = std::clamp(e * 1.35 - c * 0.07, 0.0, 1.0), ec = ec0 * ec0 * (3.0 - 2.0 * ec0);
-					const double bob = 7.0 * std::sin(t * 1.7 + c * 1.3) * ec;
-					const auto   cp = CardPath(c);
-					SetNum(a_mv, cp + "._x", px + (kCardX + sx - px) * ec);
-					SetNum(a_mv, cp + "._y", py + (kCardY + sy - py) * ec + bob);
-					SetNum(a_mv, cp + "._rotation", 1.4 * std::sin(t * 1.1 + c * 2.1) * ec);
-					SetNum(a_mv, cp + "._xscale", sc * (0.25 + 0.75 * ec) * 100.0);
-					SetNum(a_mv, cp + "._yscale", sc * (0.25 + 0.75 * ec) * 100.0);
-					SetNum(a_mv, cp + "._alpha", 100.0 * ec);
 					auto&        cd = g_cards[c];
 					const double want = c == g_cardHover ? 1.0 : 0.0, step = std::min(t - g_lastT, 0.1) * 3.5;
 					cd.flip = cd.flip < want ? std::min(want, cd.flip + step) : std::max(want, cd.flip - step);
+					double       sc = 1.0;
+					const auto   [sx, sy] = Slot(c, n, sc);
+					const double ec0 = std::clamp(e * 1.35 - c * 0.07, 0.0, 1.0), ec = ec0 * ec0 * (3.0 - 2.0 * ec0);
+					const double grow = cd.flip * cd.flip * (3.0 - 2.0 * cd.flip), k = sc * (0.25 + 0.75 * ec) * (1.0 + 0.3 * grow);   // the hovered one grows
+					const double bob = 7.0 * std::sin(t * 1.7 + c * 1.3) * ec * (1.0 - grow);
+					const double hw = 120.0 * k, hh = 168.0 * k;   // and stays on the page
+					const double cx = std::clamp(kCardX + sx, 1345.0 + hw, 1840.0 - hw), cy = std::clamp(kCardY + sy, 195.0 + hh, 960.0 - hh);
+					const auto   cp = CardPath(c);
+					SetNum(a_mv, cp + "._x", px + (cx - px) * ec);
+					SetNum(a_mv, cp + "._y", py + (cy - py) * ec + bob);
+					SetNum(a_mv, cp + "._rotation", 1.4 * std::sin(t * 1.1 + c * 2.1) * ec * (1.0 - grow));
+					SetNum(a_mv, cp + "._xscale", k * 100.0);
+					SetNum(a_mv, cp + "._yscale", k * 100.0);
+					SetNum(a_mv, cp + "._alpha", 100.0 * ec);
 					SetNum(a_mv, cp + ".fl._xscale", std::abs(std::cos(cd.flip * 3.14159265)) * 100.0);
 					SetBool(a_mv, cp + ".fl.front._visible", cd.flip < 0.5);
 					SetBool(a_mv, cp + ".fl.back._visible", cd.flip >= 0.5);
@@ -880,6 +933,7 @@ namespace FlipPerkTree {
 				Cards(a_mv);
 				g_transDir = -1;
 				g_trans = 1.0;
+				Morph(a_mv, 1.0);   // at once: the skills page was drawn fully for a frame (the flicker)
 			}
 			void StepTrans(RE::GFxMovieView* a_mv, double dt) {
 				if (g_transDir == 0) return;
@@ -1117,6 +1171,8 @@ namespace FlipPerkTree {
 					const int c = hov.size() > 1 && hov[0] == 'c' && std::isdigit(static_cast<unsigned char>(hov[1])) ? std::atoi(hov.c_str() + 1) : -1;
 					if (c != g_cardHover) {
 						if (c >= 0) Play(Snd::kFocus);
+						Raise(a_mv, g_cardHover, false);
+						Raise(a_mv, c, true);
 						g_cardHover = c;
 					}
 					if (wheel < 0 && g_zoomIn && !Locked(now)) ZoomOut();
@@ -1170,7 +1226,7 @@ namespace FlipPerkTree {
 					g_zoom = 0.0;
 					g_cards.clear();
 					g_transDir = 0;
-					g_fitted = g_iconsLoaded = false;
+					g_fitted = g_iconsLoaded = g_bigLoaded = false;
 					g_hoverName.clear();
 					ok = RE::BSScaleformManager::GetSingleton()->LoadMovie(this, uiMovie, kName, RE::GFxMovieView::ScaleModeType::kShowAll);
 					g_open = ok && uiMovie;

@@ -1,4 +1,6 @@
 // FlipPerkBook (Dec 10, user): the skills menu on parchment, flat, in place of the 3D star menu.
+// v19 (Dec 11, user): the level-up window is a parchment card too (namespace Lvl, Interface/levelupmenu.swf from FLIP -
+// Perk Trees over Norden UI's): banners with the skills' white icons, - n +, Health / Magicka / Stamina along the bottom.
 // v18 (Dec 11, user): a tree's pictures load when it opens, not while the mouse passes over the skills (that lagged);
 // the lines are sharp (tree.txt 'scales g e o h': art units per texel; the outer outline comes in square tiles
 // 'otile|x|y' = o<n>.dds); zoomed in, the outlines and borders stay fully black (only the other perks' pictures dim) and
@@ -1448,6 +1450,217 @@ namespace FlipPerkTree {
 				if (a_mv->GetVariable(&v, a_path) && v.IsString() && v.GetString()) return v.GetString();
 				return {};
 			}
+			// ---- v19 (Dec 11, user): the level-up window as a parchment card. Interface/levelupmenu.swf (FLIP - Perk Trees, over
+			// Norden UI's): 18 dark banners in columns of 4 / 5 / 5 / 4 (the book's skill order), each with the skill's white
+			// icon, its level and - n +; the hovered skill's name and what the next point costs on the header line; Health /
+			// Magicka / Stamina along the bottom (picking one finishes the level-up). Static Skill Leveling still does the
+			// points: its script calls _root.LevelUpMenu_mc.setSkillCaps / setLevelingSettings / setPlayer (kept as strings
+			// capsS / lvsS by the swf); the pick sends SSL's own mod event SSL_SkillsDistributionCompleted ("d0;...;d17" in
+			// actor value order from One-Handed, points left) and then the game's addHealth / addMagicka / addStamina, as Norden
+			// UI's window did. Driven here from the mouse position (UI task every 16 ms while the window is open).
+			namespace Lvl {
+				constexpr double             kCX = 160.0, kCY = 96.0, kCW = 1600.0, kCH = 888.0, kBW = 336.0, kBH = 88.0, kGap = 16.0, kAW = 420.0, kAH = 92.0;
+				constexpr std::array<int, 4> kRows{ 4, 5, 5, 4 };
+				std::atomic<bool>            g_open{ false };   // the level-up window is open
+				std::atomic<int>             g_clicks{ 0 };     // left clicks since the last look
+				RE::GFxMovieView*            g_mv = nullptr;
+				bool                         g_ready = false, g_done = false, g_dirty = true;
+				double                       g_t0 = 0.0;
+				int                          g_hover = -1, g_left = 0, g_total = 0, g_maxUp = 0, g_gain = 10;   // hover: banner 0..17, 100+ attribute
+				std::array<int, 18>          g_base{}, g_cap{}, g_add{};   // by actor value - 6
+				std::array<int, 4>           g_cost{};
+				std::pair<double, double>    Pos(int i) {   // banner i (book order) top-left
+					int c = 0, r = i;
+					while (c < 3 && r >= kRows[c]) r -= kRows[c++];
+					const double y0 = kCY + 168.0 + std::floor((5 - kRows[c]) * (kBH + kGap) / 2.0);
+					return { kCX + 96.0 + c * (kBW + 32.0), y0 + r * (kBH + kGap) };
+				}
+				std::pair<double, double> APos(int a) { return { 960.0 - (3.0 * kAW + 80.0) / 2.0 + a * (kAW + 40.0), kCY + kCH - 58.0 - kAH }; }
+				int Cost(int v) { return v < 25 ? g_cost[0] : v < 50 ? g_cost[1] : v < 75 ? g_cost[2] : g_cost[3]; }
+				int Val(int s) { return g_base[s] + g_add[s]; }
+				bool CanUp(int s) { return g_ready && !g_done && Cost(Val(s)) <= g_left && g_add[s] < g_maxUp && Val(s) < g_cap[s]; }
+				std::vector<int> Ints(const std::string& a_s) {
+					std::vector<int> v;
+					std::stringstream ss(a_s);
+					for (std::string t; std::getline(ss, t, ',');) v.push_back(std::atoi(t.c_str()));
+					return v;
+				}
+				void Load(RE::GFxMovieView* a_mv, const std::string& a_path, const std::string& a_url) {
+					RE::GFxValue h;
+					if (!a_mv->GetVariable(&h, a_path.c_str()) || !h.IsDisplayObject()) return;
+					RE::GFxValue u(a_url.c_str());
+					h.Invoke("loadMovie", nullptr, &u, 1);
+				}
+				void ReadBase() {
+					auto* av = PC()->AsActorValueOwner();
+					for (int s = 0; s < 18; ++s) g_base[s] = static_cast<int>(std::lround(av->GetBaseActorValue(static_cast<RE::ActorValue>(s + 6))));
+				}
+				void Start(RE::GFxMovieView* a_mv) {   // a new window: pictures, fresh state
+					g_mv = a_mv;
+					a_mv->SetVariable("_root.flipInit", RE::GFxValue(true));
+					g_ready = g_done = false;
+					g_dirty = true;
+					g_add.fill(0);
+					g_cap.fill(100);
+					g_hover = -1;
+					g_left = g_total = 0;
+					g_t0 = Now();
+					g_clicks = 0;
+					ReadBase();
+					if (auto* gs = RE::GameSettingCollection::GetSingleton())
+						if (auto* st = gs->GetSetting("iAVDhmsLevelUp")) g_gain = st->GetSInt();
+					Load(a_mv, "_root.card.i", "FLIP_PerkBook/lvl/card.dds");
+					for (int i = 0; i < 18; ++i) {
+						const std::string b = "_root.b" + std::to_string(i);
+						Load(a_mv, b + ".bg.i", "FLIP_PerkBook/lvl/banner.dds");
+						Load(a_mv, b + ".ic.i", "FLIP_PerkBook/art/" + std::to_string(kOrder[i]) + "/icon_solid.dds");
+					}
+					const std::array<const char*, 3> names{ "HEALTH", "MAGICKA", "STAMINA" };
+					for (int a = 0; a < 3; ++a) {
+						Load(a_mv, "_root.a" + std::to_string(a) + ".bg.i", "FLIP_PerkBook/lvl/attr.dds");
+						Set(a_mv, "_root.a" + std::to_string(a) + ".tx.htmlText", std::string(names[a]) + "  +" + std::to_string(g_gain));
+					}
+					logger::info("FlipPerkBook: level-up card opened (level {})", PC()->GetLevel());
+				}
+				void Data(RE::GFxMovieView* a_mv) {   // Static Skill Leveling's numbers have come (its script waits for the last level-up's skills)
+					const auto caps = Ints(Str(a_mv, "_root.capsS")), lvs = Ints(Str(a_mv, "_root.lvsS"));
+					if (caps.size() < 18 || lvs.size() < 7) return;
+					for (int s = 0; s < 18; ++s) g_cap[s] = caps[s];
+					g_maxUp = lvs[1];
+					g_total = g_left = (std::max)(0, lvs[2]);
+					for (int k = 0; k < 4; ++k) g_cost[k] = (std::max)(1, lvs[3 + k]);
+					ReadBase();
+					g_ready = g_dirty = true;
+					logger::info("FlipPerkBook: level-up card: {} points, {} raises per skill, costs {}/{}/{}/{} (after {:.1f} s)", g_total, g_maxUp, g_cost[0], g_cost[1],
+						g_cost[2], g_cost[3], Now() - g_t0);
+				}
+				int Hit(double x, double y, int& a_part) {   // banner (0..17, part 1 minus, 2 plus) or attribute (100+)
+					a_part = 0;
+					for (int i = 0; i < 18; ++i) {
+						const auto [bx, by] = Pos(i);
+						if (x < bx || y < by || x > bx + kBW || y > by + kBH) continue;
+						if (std::abs(y - by - kBH / 2) < 32) {
+							if (std::abs(x - bx - 214) < 24) a_part = 1;
+							else if (std::abs(x - bx - 298) < 26) a_part = 2;
+						}
+						return i;
+					}
+					for (int a = 0; a < 3; ++a) {
+						const auto [ax, ay] = APos(a);
+						if (x >= ax && y >= ay && x <= ax + kAW && y <= ay + kAH) return 100 + a;
+					}
+					return -1;
+				}
+				void Paint(RE::GFxMovieView* a_mv) {
+					g_dirty = false;
+					Set(a_mv, "_root.tLevel.htmlText", "LEVEL " + std::to_string(PC()->GetLevel()));
+					Set(a_mv, "_root.tPts.htmlText", g_ready ? std::to_string(g_left) + " / " + std::to_string(g_total) : std::string("..."));
+					for (int i = 0; i < 18; ++i) {
+						const int         s = static_cast<int>(kOrder[i]) - 6;
+						const std::string b = "_root.b" + std::to_string(i), on = "#D6B274", off = "#6E5638";
+						Set(a_mv, b + ".tv.htmlText", "<font color='" + std::string(g_add[s] > 0 ? "#A6D98A" : "#F2E2BC") + "'>" + std::to_string(Val(s)) + "</font>");
+						Set(a_mv, b + ".tm.htmlText", "<font color='" + (g_add[s] > 0 && !g_done ? on : off) + "'>\xE2\x80\x93</font>");   // (an en dash)
+						Set(a_mv, b + ".tn.htmlText", std::to_string(g_add[s]));
+						Set(a_mv, b + ".tp.htmlText", "<font color='" + (CanUp(s) ? on : off) + "'>+</font>");
+						SetNum(a_mv, b + ".rim._alpha", g_hover == i ? 100.0 : 0.0);
+					}
+					for (int a = 0; a < 3; ++a) SetNum(a_mv, "_root.a" + std::to_string(a) + ".rim._alpha", g_hover == 100 + a ? 100.0 : 0.0);
+					std::string name, info;
+					if (g_hover >= 0 && g_hover < 18) {
+						const int s = static_cast<int>(kOrder[g_hover]) - 6, v = Val(s);
+						name = SkillName(kOrder[g_hover]);
+						for (auto& ch : name) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+						info = std::to_string(g_base[s]) + (g_add[s] > 0 ? "  >  " + std::to_string(v) : std::string());
+						if (!g_ready) info += "      checking...";
+						else if (v >= g_cap[s]) info += "      at its cap for now (" + std::to_string(g_cap[s]) + ")";
+						else if (g_add[s] >= g_maxUp) info += "      " + std::to_string(g_maxUp) + " per skill each level";
+						else if (Cost(v) > g_left) info += "      the next point costs " + std::to_string(Cost(v)) + ", not enough left";
+						else info += "      next point costs " + std::to_string(Cost(v));
+					} else if (g_hover >= 100) {
+						const std::array<const char*, 3> n{ "HEALTH", "MAGICKA", "STAMINA" };
+						name = n[g_hover - 100];
+						info = "+" + std::to_string(g_gain) + ", and this finishes the level-up";
+					}
+					Set(a_mv, "_root.tName.htmlText", name);
+					Set(a_mv, "_root.tInfo.htmlText", info);
+					Set(a_mv, "_root.tHint.htmlText", g_ready || g_done ? "Spend your points, then pick what grows: that finishes the level-up" : "Checking your skills...");
+				}
+				void Pick(RE::GFxMovieView* a_mv, int a) {
+					if (g_done) return;
+					if (!g_ready && Now() - g_t0 < 10.0) {   // Static Skill Leveling hasn't sent its numbers yet: picking now would lose the points
+						Play(Snd::kCancel);
+						return;
+					}
+					g_done = g_dirty = true;
+					if (g_ready) {
+						std::string d;
+						for (int s = 0; s < 18; ++s) d += (s ? ";" : "") + std::to_string(g_add[s]);
+						RE::GFxValue args[2]{ RE::GFxValue(d.c_str()), RE::GFxValue(static_cast<double>(g_left)) };
+						a_mv->Invoke("_root.send", nullptr, args, 2);
+						logger::info("FlipPerkBook: level-up card: skills {} ({} points left)", d, g_left);
+					}
+					const std::array<const char*, 3> cb{ "addHealth", "addMagicka", "addStamina" };
+					RE::GFxValue                      n(cb[a]);
+					Play(Snd::kForward);
+					a_mv->Invoke("_root.pick", nullptr, &n, 1);
+					logger::info("FlipPerkBook: level-up card: {}", cb[a]);
+				}
+				void Tick() {
+					auto* ui = RE::UI::GetSingleton();
+					if (!ui) return;
+					auto  m = ui->GetMenu(kLevelUp);
+					auto* mv = m ? m->uiMovie.get() : nullptr;
+					if (!mv) {
+						g_mv = nullptr;
+						return;
+					}
+					RE::GFxValue ours, init;
+					if (!mv->GetVariable(&ours, "_root.flipLU") || !ours.IsBool() || !ours.GetBool()) return;   // not our window (Norden UI's)
+					if (mv != g_mv || !mv->GetVariable(&init, "_root.flipInit") || !init.IsBool()) Start(mv);
+					if (!g_ready && !g_done) Data(mv);
+					RE::GFxValue mx, my;
+					int          part = 0, h = -1;
+					if (mv->GetVariable(&mx, "_root._xmouse") && mv->GetVariable(&my, "_root._ymouse") && mx.IsNumber() && my.IsNumber())
+						h = Hit(mx.GetNumber(), my.GetNumber(), part);
+					if (h != g_hover) {
+						g_hover = h;
+						g_dirty = true;
+						if (h >= 0) Play(Snd::kFocus);
+					}
+					for (int c = g_clicks.exchange(0); c > 0 && h >= 0 && !g_done; --c) {
+						if (h >= 100) {
+							Pick(mv, h - 100);
+							break;
+						}
+						const int s = static_cast<int>(kOrder[h]) - 6;
+						if (part == 2 && CanUp(s)) {
+							g_left -= Cost(Val(s));
+							++g_add[s];
+							Play(Snd::kTick);
+						} else if (part == 1 && g_add[s] > 0) {
+							--g_add[s];
+							g_left += Cost(Val(s));
+							Play(Snd::kTick);
+						} else if (part) Play(Snd::kCancel);
+						g_dirty = true;
+					}
+					if (g_dirty) Paint(mv);
+				}
+				class Clicks : public RE::BSTEventSink<RE::InputEvent*>
+				{
+				public:
+					static Clicks* Get() {
+						static Clicks c;
+						return &c;
+					}
+					Ctl ProcessEvent(RE::InputEvent* const* a_ev, RE::BSTEventSource<RE::InputEvent*>*) override {
+						if (!a_ev || !g_open) return Ctl::kContinue;
+						for (auto* ev = *a_ev; ev; ev = ev->next)
+							if (auto* b = ev->AsButtonEvent(); b && b->GetDevice() == RE::INPUT_DEVICE::kMouse && b->GetIDCode() == 0 && b->IsDown()) ++g_clicks;
+						return Ctl::kContinue;
+					}
+				};
+			}
 			// Dec 10: the page showed zoomed in (only its top-left 1114 x 627 on screen = the upscaler's render size). The
 			// menu no longer asks to be the topmost rendered one (that skipped the frame the upscaler works on); if the
 			// movie still sees a smaller area than its 1920 x 1080 stage, the page is scaled down to fit it.
@@ -1881,7 +2094,10 @@ namespace FlipPerkTree {
 							g_suppress = false;
 							if (!g_open && !g_want) Show();
 						} else if (g_open) Hide();
+					} else if (a_ev->menuName == kLevelUp && !a_ev->opening) {
+						Lvl::g_open = false;   // v19
 					} else if (a_ev->opening && (a_ev->menuName == kName || a_ev->menuName == kLevelUp || a_ev->menuName == "MessageBoxMenu")) {
+						if (a_ev->menuName == kLevelUp) Lvl::g_open = true;
 						if (auto* t = SKSE::GetTaskInterface()) t->AddUITask([] { EnsureOrder(); });
 					}
 					return Ctl::kContinue;
@@ -1891,6 +2107,7 @@ namespace FlipPerkTree {
 			void Watch() {
 				auto* ui = RE::UI::GetSingleton();
 				if (!ui) return;
+				if (Lvl::g_open) Lvl::Tick();   // v19: the level-up card (every 16 ms while it is open)
 				if (!g_open) g_closing = false;
 				if (!ui->IsMenuOpen(RE::StatsMenu::MENU_NAME)) {
 					g_suppress = false;
@@ -1922,13 +2139,14 @@ namespace FlipPerkTree {
 		RE::UI::GetSingleton()->Register(Book::kName, Book::Menu::Create);
 		std::thread([] {
 			for (;;) {
-				std::this_thread::sleep_for(std::chrono::milliseconds(150));
+				std::this_thread::sleep_for(std::chrono::milliseconds(Book::Lvl::g_open ? 16 : 150));   // v19: smooth while the level-up card is up
 				if (auto* t = SKSE::GetTaskInterface()) t->AddUITask([] { Book::Watch(); });
 			}
 		}).detach();
 		REL::Relocation<std::uintptr_t> vt1{ RE::VTABLE_StatsMenu[1] };
 		Book::StatsInput::func = vt1.write_vfunc(0x1, Book::StatsInput::thunk);
 		RE::BSInputDeviceManager::GetSingleton()->AddEventSink(static_cast<RE::BSTEventSink<RE::InputEvent*>*>(Book::Keys::Get()));
+		RE::BSInputDeviceManager::GetSingleton()->AddEventSink(static_cast<RE::BSTEventSink<RE::InputEvent*>*>(Book::Lvl::Clicks::Get()));
 		RE::UI::GetSingleton()->AddEventSink<RE::MenuOpenCloseEvent>(Book::Opens::Get());
 		logger::info("FlipPerkBook: ready ({} cluster hubs)", Book::g_parts.size());
 	}

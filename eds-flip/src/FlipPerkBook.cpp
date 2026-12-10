@@ -1,4 +1,8 @@
 // FlipPerkBook (Dec 10, user): the skills menu on parchment, flat, in place of the 3D star menu.
+// v15: the hold's sound is our own (FLIP - Perk Trees.esp SNDR FLIP_PerkBookCharge -> Sound/FX/FLIP/PerkBook_Charge.wav,
+// a dragon-soul swell cut to the 2 s hold, UI category = heard in menus) and fades out when let go early; a perk with
+// ranks shows the finished picture at owned/ranks opacity over the sketch; the zoomed sword fades into the page at top
+// and bottom (fdT / fdB); Esc fades the book out at once (the skills menu closes beneath); no keyboard focus boxes.
 // v14: bigger level numbers beside the perks (the swf's badge number is bigger too).
 // v12: the sword's parts follow its growth: the start at the pommel, up the grip, the guard and both blade edges, the
 // tips, and the sun disc at its heart last (Relentless, 100). Hovering a perk shows the level it needs beside it, and the
@@ -197,8 +201,9 @@ namespace FlipPerkTree {
 				constexpr RE::FormID kFocus = 0x3C759, kCancel = 0x3C752, kTick = 0x3C753, kCharge = 0x56622, kReady = 0x3F363, kForward = 0x604E7, kBack = 0x604E8,
 				                     kForge = 0x10C646, kMagic = 0xECF93, kThief = 0xC06CE;
 			}
-			void Play(RE::FormID a_id, RE::BSSoundHandle* a_keep = nullptr) {
-				auto* f = RE::TESDataHandler::GetSingleton()->LookupForm<RE::BGSSoundDescriptorForm>(a_id, "Skyrim.esm");
+			constexpr RE::FormID kChargeOwn = 0xCD4;   // FLIP_PerkBookCharge in FLIP - Perk Trees.esp
+			void Play(RE::FormID a_id, RE::BSSoundHandle* a_keep = nullptr, const char* a_file = "Skyrim.esm") {
+				auto* f = RE::TESDataHandler::GetSingleton()->LookupForm<RE::BGSSoundDescriptorForm>(a_id, a_file);
 				auto* am = RE::BSAudioManager::GetSingleton();
 				if (!f || !am) return;
 				RE::BSSoundHandle h;
@@ -207,8 +212,8 @@ namespace FlipPerkTree {
 				h.Play();
 				if (a_keep) *a_keep = h;
 			}
-			void StopCharge() {
-				g_charge.Stop();
+			void StopCharge() {   // (faded, never cut)
+				g_charge.FadeOutAndRelease(220);
 				g_ready.Stop();
 			}
 			std::string KeyName() {   // the Activate key's label (keyboard)
@@ -541,7 +546,8 @@ namespace FlipPerkTree {
 					const bool        avail = i.next && i.parentOk && i.condOk, hov = k == Target();
 					SetBool(a_mv, p + ".sk._visible", (avail && i.owned < i.ranks) || (i.owned > 0 && i.owned < i.ranks));
 					SetBool(a_mv, p + ".rd._visible", i.owned > 0);
-					SetNum(a_mv, p + ".mk._yscale", i.ranks > 0 ? 100.0 * i.owned / i.ranks : 0.0);
+					SetNum(a_mv, p + ".mk._yscale", i.owned > 0 ? 100.0 : 0.0);   // (Dec 10, user) ranks: the finished picture at owned/ranks opacity over the sketch
+					SetNum(a_mv, p + ".rd._alpha", i.ranks > 0 ? 100.0 * i.owned / i.ranks : 0.0);
 					SetBool(a_mv, p + ".hl._visible", hov || linked);
 					if (hov) SetNum(a_mv, p + ".hl._alpha", 100.0);
 				}
@@ -555,6 +561,8 @@ namespace FlipPerkTree {
 				if (a_mv->GetVariable(&f, "_root.fOver")) a_clip.SetMember("onRollOver", f);
 				if (a_mv->GetVariable(&f, "_root.fOut")) a_clip.SetMember("onRollOut", f);
 				if (a_mv->GetVariable(&f, "_root.fRel")) a_clip.SetMember("onRelease", f);
+				a_clip.SetMember("tabEnabled", RE::GFxValue(false));   // no keyboard focus (its yellow box)
+				a_clip.SetMember("_focusrect", RE::GFxValue(false));
 			}
 			// the One-Handed pictures: loaded once per opening of the book, when the tree opens or its skill is hovered
 			void LoadArt(RE::GFxMovieView* a_mv) {
@@ -570,6 +578,14 @@ namespace FlipPerkTree {
 				load("lvA", "lvl_hatch");
 				load("lvB", "lvl_ink");
 				load("base", "outline");
+				for (const char* fd : { "fdT", "fdB" }) {   // the page strips that fade the zoomed sword out at the top and bottom
+					RE::GFxValue      c;
+					const std::string path = std::string("_root.pageTree.") + fd + ".i", url = std::string("FLIP_PerkBook/1h/") + (fd[2] == 'T' ? "fade_top.dds" : "fade_bot.dds");
+					if (a_mv->GetVariable(&c, path.c_str()) && c.IsDisplayObject()) {
+						RE::GFxValue u(url.c_str());
+						c.Invoke("loadMovie", nullptr, &u, 1);
+					}
+				}
 				for (auto& s : Sword())
 					for (const char* st : { "sk", "rd", "hl" }) load(std::string("p_") + s.key + "." + st, std::string(s.key) + "_" + st);
 			}
@@ -889,6 +905,10 @@ namespace FlipPerkTree {
 				SetNum(a_mv, ZoomClip() + "._yscale", s * 100.0);
 				SetNum(a_mv, "_root.pageTree.tTitle._alpha", 0.0);   // the name is on the big card now
 				SetBool(a_mv, "_root.pageTree.lv._visible", g_zoomDef < 0);   // level labels only on the whole tree
+				for (const char* fd : { "_root.pageTree.fdT", "_root.pageTree.fdB" }) {   // the zoomed sword fades into the page
+					SetBool(a_mv, std::string(fd) + "._visible", art && e > 0.001);
+					SetNum(a_mv, std::string(fd) + "._alpha", 100.0 * e);
+				}
 				SetNum(a_mv, "_root.pageTree.keyP._x", 1292.0 + (760.0 - 1292.0) * e);   // the key prompt goes under the perk
 				SetBool(a_mv, "_root.pageTree.big._visible", e > 0.001);   // the big card opens on the left and stays still
 				SetNum(a_mv, "_root.pageTree.big._alpha", 100.0 * e);
@@ -1112,8 +1132,11 @@ namespace FlipPerkTree {
 				RefreshStars();
 				Head(a_mv);
 			}
+			std::atomic<bool> g_fadeOut{ false };   // closing: the book fades out (Tick) while the skills menu closes beneath it
+			double            g_fadeAt = 0.0;
 			void CloseAll() {
 				g_suppress = true;
+				g_fadeOut = true;
 				RE::UIMessageQueue::GetSingleton()->AddMessage("StatsMenu", RE::UI_MESSAGE_TYPE::kHide, nullptr);   // the book goes once it has closed
 			}
 			std::string Str(RE::GFxMovieView* a_mv, const char* a_path) {
@@ -1172,7 +1195,6 @@ namespace FlipPerkTree {
 						Ring(a_mv, p);
 						const int tick = static_cast<int>(std::pow(p, 1.8) * 14.0);
 						if (tick > g_tick) { g_tick = tick; Play(Snd::kTick); }
-						if (!g_swell2 && p > 0.45) { g_swell2 = true; Play(Snd::kReady, &g_ready); }   // the charge runs into a held hum
 					}
 				} else if (pressed && g_page == 1) {
 					const int k = Target();
@@ -1184,7 +1206,7 @@ namespace FlipPerkTree {
 						g_swell2 = false;
 						g_drain = -1.0;
 						g_doneAt = 0.0;
-						Play(Snd::kCharge, &g_charge);
+						Play(kChargeOwn, &g_charge, kPlugin);   // the swell (it fades in by itself)
 					} else Play(Snd::kCancel);
 				}
 				if (!g_holding && g_drain >= 0.0) {   // let go early: the ring runs back
@@ -1218,6 +1240,16 @@ namespace FlipPerkTree {
 					}
 					g_px = g_py = 0.0;
 					ShowSkills(a_mv);
+					g_lastT = now;
+					return;
+				}
+				if (g_fadeOut) {   // Esc: gone in a quarter second, nothing else happens meanwhile
+					if (g_fadeAt <= 0.0) {
+						g_fadeAt = now;
+						StopCharge();
+					}
+					SetNum(a_mv, "_root._alpha", 100.0 * std::clamp(1.0 - (now - g_fadeAt) / 0.25, 0.0, 1.0));
+					a_mv->SetVariable("_root.clk", "");
 					g_lastT = now;
 					return;
 				}
@@ -1401,6 +1433,8 @@ namespace FlipPerkTree {
 					g_piFit = 0;
 					g_bob.fill(0.0);
 					g_lmb = false;
+					g_fadeOut = false;
+					g_fadeAt = 0.0;
 					g_hoverName.clear();
 					ok = RE::BSScaleformManager::GetSingleton()->LoadMovie(this, uiMovie, kName, RE::GFxMovieView::ScaleModeType::kShowAll);
 					g_open = ok && uiMovie;

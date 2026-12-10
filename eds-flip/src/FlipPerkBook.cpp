@@ -5,8 +5,9 @@
 //  - a tree page: One-Handed is the user's sword (each part a perk), every other tree is drawn flat from its perk
 //    layout (exported 'node' / 'line' symbols). Hover a perk to read its full text (no length limit; a hub also lists
 //    its cluster parts), click it to choose it, click again to learn it.
-// Esc / Tab / B: tree page -> skills page -> closes the book and the skills menu. A level-up: the game's level-up window
-// (Static Skill Leveling) shows on the same parchment (the swf is loaded under it), then the book opens with the new values. The swf only reports _root.hov / _root.clk (AS2 rollover / release); everything else is done here.
+// Esc / Tab / B: tree page -> skills page -> closes the skills menu (the book goes once it's gone). The book opens the
+// moment the skills menu does (menu open event) and sits right above it; a level-up window or a message box goes above
+// the book. The page is Interface/FLIP_Parchment.dds (vector parchment under it if the picture is missing). The swf only reports _root.hov / _root.clk (AS2 rollover / release); everything else is done here.
 #include "SimpleIni.h"
 #include <algorithm>
 #include <array>
@@ -69,8 +70,9 @@ namespace FlipPerkTree {
 			std::atomic<bool> g_back{ false };    // Esc on a tree page
 			std::atomic<int>  g_page{ 0 };        // 0 skills, 1 tree
 			bool              g_want = false, g_suppress = false;
-			double            g_wantAt = 0.0, g_statsAt = 0.0, g_lvlAt = 0.0;
-			bool              g_hiding = false, g_bgDone = false;
+			double            g_wantAt = 0.0;
+			bool              g_closing = false, g_logged = false;
+			RE::IMenu*        g_self = nullptr;
 			int               g_ticks = 0;
 			std::uint32_t     g_tree = 0;
 			std::vector<Def>  g_defs;
@@ -398,9 +400,7 @@ namespace FlipPerkTree {
 			}
 			void CloseAll() {
 				g_suppress = true;
-				auto* q = RE::UIMessageQueue::GetSingleton();
-				q->AddMessage(kName, RE::UI_MESSAGE_TYPE::kHide, nullptr);
-				q->AddMessage("StatsMenu", RE::UI_MESSAGE_TYPE::kHide, nullptr);
+				RE::UIMessageQueue::GetSingleton()->AddMessage("StatsMenu", RE::UI_MESSAGE_TYPE::kHide, nullptr);   // the book goes once it has closed
 			}
 			std::string Str(RE::GFxMovieView* a_mv, const char* a_path) {
 				RE::GFxValue v;
@@ -429,6 +429,11 @@ namespace FlipPerkTree {
 			void Tick(RE::GFxMovieView* a_mv, bool a_first) {
 				if (a_first) {
 					Fit(a_mv);
+					RE::GFxValue img;
+					if (a_mv->GetVariable(&img, "_root.paperImg") && img.IsDisplayObject()) {
+						RE::GFxValue url("FLIP_Parchment.dds");   // Interface/FLIP_Parchment.dds
+						img.Invoke("loadMovie", nullptr, &url, 1);
+					}
 					ShowSkills(a_mv);
 					return;
 				}
@@ -440,6 +445,10 @@ namespace FlipPerkTree {
 					Head(a_mv);
 					if (g_page == 0) Cards(a_mv);
 					else Paint(a_mv);
+				}
+				if (auto* ui = RE::UI::GetSingleton(); ui->IsMenuOpen(kLevelUp) || ui->IsMenuOpen("MessageBoxMenu")) {
+					a_mv->SetVariable("_root.clk", "");   // that window is on top: it takes the clicks
+					return;
 				}
 				const auto clk = Str(a_mv, "_root.clk");
 				const auto hov = Str(a_mv, "_root.hov");
@@ -486,14 +495,21 @@ namespace FlipPerkTree {
 					menuFlags.set(RE::UI_MENU_FLAGS::kDisablePauseMenu);
 					menuFlags.set(RE::UI_MENU_FLAGS::kRequiresUpdate);
 					depthPriority = 9;
+					if (auto stats = RE::UI::GetSingleton()->GetMenu(RE::StatsMenu::MENU_NAME))
+						depthPriority = static_cast<decltype(depthPriority)>(stats->depthPriority + 1);   // right above the skills menu
 					inputContext = Context::kMenuMode;
+					g_self = this;
+					g_logged = false;
 					g_want = false;
 					g_hoverName.clear();
 					ok = RE::BSScaleformManager::GetSingleton()->LoadMovie(this, uiMovie, kName, RE::GFxMovieView::ScaleModeType::kShowAll);
 					g_open = ok && uiMovie;
 					logger::info("FlipPerkBook: open ({})", g_open ? "page loaded" : "Interface/FLIP_PerkBook.swf missing - closing");
 				}
-				~Menu() override { g_open = false; }
+				~Menu() override {
+					g_open = false;
+					if (g_self == this) g_self = nullptr;
+				}
 				static RE::IMenu* Create() { return new Menu(); }
 				void              AdvanceMovie(float a_interval, std::uint32_t a_currentTime) override {
                     RE::IMenu::AdvanceMovie(a_interval, a_currentTime);
@@ -518,6 +534,7 @@ namespace FlipPerkTree {
 				}
 				Ctl ProcessEvent(RE::InputEvent* const* a_ev, RE::BSTEventSource<RE::InputEvent*>*) override {
 					if (!a_ev || !g_open) return Ctl::kContinue;
+					if (auto* ui = RE::UI::GetSingleton(); ui->IsMenuOpen(kLevelUp) || ui->IsMenuOpen("MessageBoxMenu")) return Ctl::kContinue;
 					for (auto* ev = *a_ev; ev; ev = ev->next) {
 						auto* b = ev->AsButtonEvent();
 						if (!b || !b->IsDown()) continue;
@@ -533,77 +550,94 @@ namespace FlipPerkTree {
 				}
 			};
 
-			bool Pending() {   // enough xp for a level-up: the game opens its level-up window over the skills menu
-				auto* sk = PC()->GetInfoRuntimeData().skills;
-				return sk && sk->data && sk->data->levelThreshold > 0.f && sk->data->xp >= sk->data->levelThreshold;
+			// the menu stack (drawn bottom to top): the book right above the skills menu, under a level-up window or a message box
+			int Index(RE::UI* a_ui, RE::IMenu* a_m) {
+				if (!a_m) return -1;
+				for (std::uint32_t i = 0; i < a_ui->menuStack.size(); ++i)
+					if (a_ui->menuStack[i].get() == a_m) return static_cast<int>(i);
+				return -1;
 			}
-			// the level-up window: our swf loaded at the very bottom of its movie, so the window sits on the same parchment
-			void Backdrop(RE::UI* a_ui) {
-				auto menu = a_ui->GetMenu(kLevelUp);
-				if (!menu || !menu->uiMovie) return;
-				auto*        mv = menu->uiMovie.get();
-				RE::GFxValue bg;
-				if (!mv->GetVariable(&bg, "_root.flipBg") || !bg.IsDisplayObject()) {
-					RE::GFxValue root;
-					if (!mv->GetVariable(&root, "_root") || !root.IsDisplayObject()) return;
-					RE::GFxValue a[2]{ RE::GFxValue("flipBg"), RE::GFxValue(-16384.0) };
-					root.Invoke("createEmptyMovieClip", &bg, a, 2);
-					if (!bg.IsDisplayObject()) return;
-					double w = 1920.0, h = 1080.0;
-					if (auto* def = mv->GetMovieDef(); def && def->GetWidth() > 1.f && def->GetHeight() > 1.f) {
-						w = def->GetWidth();
-						h = def->GetHeight();
-					}
-					const double s = std::max(w / 1920.0, h / 1080.0);   // cover its whole stage
-					bg.SetMember("_xscale", RE::GFxValue(s * 100.0));
-					bg.SetMember("_yscale", RE::GFxValue(s * 100.0));
-					bg.SetMember("_x", RE::GFxValue((w - 1920.0 * s) / 2.0));
-					bg.SetMember("_y", RE::GFxValue((h - 1080.0 * s) / 2.0));
-					RE::GFxValue pg, b[2]{ RE::GFxValue("pg"), RE::GFxValue(1.0) };
-					bg.Invoke("createEmptyMovieClip", &pg, b, 2);   // loadMovie resets the clip it loads into: scale the outer one
-					if (!pg.IsDisplayObject()) return;
-					RE::GFxValue url("FLIP_PerkBook.swf");
-					pg.Invoke("loadMovie", nullptr, &url, 1);
-					g_bgDone = false;
-					logger::info("FlipPerkBook: level-up window on the parchment (stage {}x{})", w, h);
-					return;
+			void MoveTo(RE::UI* a_ui, int a_from, int a_to) {
+				auto& st = a_ui->menuStack;
+				for (; a_from < a_to; ++a_from) std::swap(st[static_cast<std::uint32_t>(a_from)], st[static_cast<std::uint32_t>(a_from + 1)]);
+				for (; a_from > a_to; --a_from) std::swap(st[static_cast<std::uint32_t>(a_from)], st[static_cast<std::uint32_t>(a_from - 1)]);
+			}
+			void EnsureOrder() {
+				auto* ui = RE::UI::GetSingleton();
+				if (!ui || !g_self) return;
+				int        iB = Index(ui, g_self);
+				const auto stats = ui->GetMenu(RE::StatsMenu::MENU_NAME);
+				const int  iS = Index(ui, stats.get());
+				if (iB < 0) return;
+				if (!g_logged) {
+					g_logged = true;
+					logger::info("FlipPerkBook: menu stack {} (skills menu #{} depth {}, book #{} depth {})", ui->menuStack.size(), iS,
+						stats ? static_cast<int>(stats->depthPriority) : -1, iB, static_cast<int>(g_self->depthPriority));
 				}
-				if (g_bgDone) return;
-				RE::GFxValue page;
-				if (!mv->GetVariable(&page, "_root.flipBg.pg.pageSkills") || !page.IsDisplayObject()) return;   // still loading
-				g_bgDone = true;
-				Head(mv, "_root.flipBg.pg.");
-				Cards(mv, "_root.flipBg.pg.");
-				SetBool(mv, "_root.flipBg.pg.pageTree._visible", false);
+				if (iS >= 0 && iB < iS) {
+					MoveTo(ui, iB, iS);
+					iB = iS;
+					logger::info("FlipPerkBook: moved above the skills menu");
+				}
+				for (const char* name : { kLevelUp, "MessageBoxMenu" }) {
+					const auto m = ui->GetMenu(name);
+					const int  iL = Index(ui, m.get());
+					if (iL >= 0 && iB > iL) {
+						MoveTo(ui, iB, iL);
+						iB = iL;
+						logger::info("FlipPerkBook: {} moved above the book (its depth {})", name, static_cast<int>(m->depthPriority));
+					}
+				}
 			}
-			// the skills menu: show the book over it (checked on the UI thread every 150 ms). A level-up window comes first.
+			void Show() {
+				g_want = true;
+				g_wantAt = Now();
+				RE::UIMessageQueue::GetSingleton()->AddMessage(kName, RE::UI_MESSAGE_TYPE::kShow, nullptr);
+			}
+			void Hide() {
+				if (g_closing) return;
+				g_closing = true;
+				RE::UIMessageQueue::GetSingleton()->AddMessage(kName, RE::UI_MESSAGE_TYPE::kHide, nullptr);
+			}
+			// the moment the skills menu opens, the book opens over it; it closes when the skills menu has closed
+			class Opens : public RE::BSTEventSink<RE::MenuOpenCloseEvent>
+			{
+			public:
+				static Opens* Get() {
+					static Opens o;
+					return &o;
+				}
+				Ctl ProcessEvent(const RE::MenuOpenCloseEvent* a_ev, RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override {
+					if (!a_ev) return Ctl::kContinue;
+					if (a_ev->menuName == "StatsMenu") {
+						if (a_ev->opening) {
+							g_suppress = false;
+							if (!g_open && !g_want) Show();
+						} else if (g_open) Hide();
+					} else if (a_ev->opening && (a_ev->menuName == kName || a_ev->menuName == kLevelUp || a_ev->menuName == "MessageBoxMenu")) {
+						if (auto* t = SKSE::GetTaskInterface()) t->AddUITask([] { EnsureOrder(); });
+					}
+					return Ctl::kContinue;
+				}
+			};
+			// the same, checked on the UI thread every 150 ms (in case an event was missed)
 			void Watch() {
 				auto* ui = RE::UI::GetSingleton();
 				if (!ui) return;
-				const double now = Now();
-				if (ui->IsMenuOpen(kLevelUp)) {
-					g_lvlAt = now;
-					Backdrop(ui);
-					if (g_open && !g_hiding) {   // the book steps aside for it (it was up before the window came)
-						g_hiding = true;
-						RE::UIMessageQueue::GetSingleton()->AddMessage(kName, RE::UI_MESSAGE_TYPE::kHide, nullptr);
-					}
-					return;
-				}
-				if (!g_open) g_hiding = false;
+				if (!g_open) g_closing = false;
 				if (!ui->IsMenuOpen(RE::StatsMenu::MENU_NAME)) {
 					g_suppress = false;
 					g_want = false;
-					g_statsAt = 0.0;
+					if (g_open) Hide();
 					return;
 				}
-				if (g_statsAt == 0.0) g_statsAt = now;
-				if (Pending() && now - std::max(g_statsAt, g_lvlAt) < 2.0) return;   // its level-up window is on the way
-				if (g_want && !g_open && now - g_wantAt > 3.0) g_want = false;      // the show didn't come: try again
-				if (g_open || g_want || g_suppress) return;
-				g_want = true;
-				g_wantAt = now;
-				RE::UIMessageQueue::GetSingleton()->AddMessage(kName, RE::UI_MESSAGE_TYPE::kShow, nullptr);
+				if (g_open) {
+					EnsureOrder();
+					return;
+				}
+				if (g_want && Now() - g_wantAt > 3.0) g_want = false;   // the show didn't come: try again
+				if (g_want || g_suppress) return;
+				Show();
 			}
 			struct StatsInput
 			{
@@ -628,6 +662,7 @@ namespace FlipPerkTree {
 		REL::Relocation<std::uintptr_t> vt1{ RE::VTABLE_StatsMenu[1] };
 		Book::StatsInput::func = vt1.write_vfunc(0x1, Book::StatsInput::thunk);
 		RE::BSInputDeviceManager::GetSingleton()->AddEventSink(static_cast<RE::BSTEventSink<RE::InputEvent*>*>(Book::Keys::Get()));
+		RE::UI::GetSingleton()->AddEventSink<RE::MenuOpenCloseEvent>(Book::Opens::Get());
 		logger::info("FlipPerkBook: ready ({} cluster hubs)", Book::g_parts.size());
 	}
 }

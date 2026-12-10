@@ -1,0 +1,9 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -4614,4 +4614,5 @@ namespace FlipPerkTree {
+ 		REL::Relocation<std::uintptr_t> vt{ RE::VTABLE_StatsMenu[1] };
+ 		InputHook::func = vt.write_vfunc(0x1, InputHook::thunk);
++		{ void FlipPerkBookInit(); FlipPerkBookInit(); }   // Dec 10: the One-Handed perk book (FlipPerkBook.cpp)
+ 		logger::info("FlipPerkTree: on, {} clusters, open global {}", g_clusters.size(), g_open ? "set" : "none");
+ 	}

@@ -5,6 +5,8 @@
 // book and leaves the star menu where it was; the book opens again the next time you zoom into One-Handed.
 // The swf reports _root.hov / _root.clk (AS2 rollover / release); everything else is done here.
 #include <atomic>
+#include <chrono>
+#include <thread>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -271,23 +273,30 @@ namespace FlipPerkTree {
 				}
 			};
 
-			// the star menu: open the book when it zooms into One-Handed; no star input while the book is up
-			struct StatsTick
-			{
-				static void thunk(RE::StatsMenu* a_this, float a_interval, std::uint32_t a_time) {
-					func(a_this, a_interval, a_time);
-					auto&      rd = a_this->GetRuntimeData();
-					const bool here = rd.zoomed && rd.selectedTree == kTreeAV;
-					if (!here) {
-						g_suppress = false;
-						return;
-					}
-					if (g_open || g_want || g_suppress) return;
-					g_want = true;
-					RE::UIMessageQueue::GetSingleton()->AddMessage(kName, RE::UI_MESSAGE_TYPE::kShow, nullptr);
+			// the star menu: open the book when it zooms into One-Handed (checked on the UI thread every 150 ms; the star
+			// menu has no per-frame AdvanceMovie of its own to hook); no star input while the book is up
+			double g_wantAt = 0.0;
+			double Now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+			void Watch() {
+				auto* ui = RE::UI::GetSingleton();
+				if (!ui) return;
+				auto m = ui->GetMenu<RE::StatsMenu>();
+				if (!m) { g_suppress = false; g_want = false; return; }
+				auto&                   rd = m->GetRuntimeData();
+				static int              lastZoom = -1;
+				static std::uint32_t    lastTree = 0xFFFFFFFF;
+				if (static_cast<int>(rd.zoomed) != lastZoom || rd.selectedTree != lastTree) {
+					lastZoom = rd.zoomed;
+					lastTree = rd.selectedTree;
+					logger::info("FlipPerkBook: stars zoomed {} tree {}", lastZoom, lastTree);
 				}
-				static inline REL::Relocation<decltype(thunk)> func;
-			};
+				if (!rd.zoomed || rd.selectedTree != kTreeAV) { g_suppress = false; return; }
+				if (g_want && !g_open && Now() - g_wantAt > 3.0) g_want = false;   // the show didn't come: try again
+				if (g_open || g_want || g_suppress) return;
+				g_want = true;
+				g_wantAt = Now();
+				RE::UIMessageQueue::GetSingleton()->AddMessage(kName, RE::UI_MESSAGE_TYPE::kShow, nullptr);
+			}
 			struct StatsInput
 			{
 				static bool thunk(RE::MenuEventHandler* a_this, RE::InputEvent* a_event) {
@@ -301,8 +310,12 @@ namespace FlipPerkTree {
 
 	void FlipPerkBookInit() {
 		RE::UI::GetSingleton()->Register(Book::kName, Book::Menu::Create);
-		REL::Relocation<std::uintptr_t> vt0{ RE::VTABLE_StatsMenu[0] };
-		Book::StatsTick::func = vt0.write_vfunc(0x5, Book::StatsTick::thunk);
+		std::thread([] {
+			for (;;) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(150));
+				if (auto* t = SKSE::GetTaskInterface()) t->AddUITask([] { Book::Watch(); });
+			}
+		}).detach();
 		REL::Relocation<std::uintptr_t> vt1{ RE::VTABLE_StatsMenu[1] };
 		Book::StatsInput::func = vt1.write_vfunc(0x1, Book::StatsInput::thunk);
 		RE::BSInputDeviceManager::GetSingleton()->AddEventSink(static_cast<RE::BSTEventSink<RE::InputEvent*>*>(Book::Keys::Get()));

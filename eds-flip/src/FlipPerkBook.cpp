@@ -1,4 +1,5 @@
 // FlipPerkBook (Dec 10, user): the skills menu on parchment, flat, in place of the 3D star menu.
+// v14: bigger level numbers beside the perks (the swf's badge number is bigger too).
 // v12: the sword's parts follow its growth: the start at the pommel, up the grip, the guard and both blade edges, the
 // tips, and the sun disc at its heart last (Relentless, 100). Hovering a perk shows the level it needs beside it, and the
 // perks it opens (only those, not the ones before it) glow and show theirs smaller and fainter.
@@ -509,7 +510,7 @@ namespace FlipPerkTree {
 						const auto i = Get(g_defs[k].first);
 						if (i.next && i.req > 0.f) {
 							const char* col = lvl >= i.req ? "#3C2816" : "#8C3A22";
-							txt = std::string("<font color='") + col + "'>" + (main ? "<font size='15'>LV </font><font size='30'>" : "<font size='12'>LV </font><font size='21'>") +
+							txt = std::string("<font color='") + col + "'>" + (main ? "<font size='18'>LV </font><font size='40'>" : "<font size='14'>LV </font><font size='27'>") +
 							      Num(i.req) + "</font></font>";
 						}
 					}
@@ -517,7 +518,7 @@ namespace FlipPerkTree {
 					if (txt.empty()) continue;
 					const bool left = g_defs[k].side < 0;
 					Set(a_mv, q + ".tx.htmlText", left ? "<p align='right'>" + txt + "</p>" : txt);
-					SetNum(a_mv, q + ".tx._x", left ? -140.0 : 0.0);
+					SetNum(a_mv, q + ".tx._x", left ? -170.0 : 0.0);
 					SetNum(a_mv, q + "._alpha", main ? 100.0 : 64.0);
 				}
 			}

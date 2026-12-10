@@ -1,0 +1,72 @@
+diff --git a/src/Events.cpp b/src/Events.cpp
+index 6b55407..7ae2bb5 100644
+--- a/src/Events.cpp
++++ b/src/Events.cpp
+@@ -9,6 +9,7 @@
+ #include "FlipCompass.h"
+ #include "FlipLoot.h"
+ #include "FlipNative.h"
++#include "FlipUpkeep.h"
+ #include <unordered_set>
+ #include <set>
+ #include <array>
+@@ -569,6 +570,7 @@ static std::int32_t OnUpdate() {
+ 		FlipSlow::Tick();
+ 		FlipDisease::Tick();
+ 		FlipCold::Tick();
++		FlipUpkeep::Tick();
+ 		FlipWeaponLock::Tick();
+ 		FlipSnapWatch::Tick();
+ 		Prefix::Tick();
+diff --git a/src/Prefix.cpp b/src/Prefix.cpp
+index b75afe7..2981168 100644
+--- a/src/Prefix.cpp
++++ b/src/Prefix.cpp
+@@ -12,6 +12,7 @@
+ #include "SimpleIni.h"
+ #include "FlipSave.h"
+ #include "FlipTorch.h"
++#include "FlipUpkeep.h"
+ #include "FlipLoot.h"
+ #include "FlipNative.h"
+ #include "Utility.h"
+@@ -1208,6 +1209,7 @@ namespace Prefix {
+ 			FlipTrophy::Save(a_intfc);  // 'TRPH'
+ 			FlipFish::Save(a_intfc);    // 'FSHB'
+ 			FlipDemand::Save(a_intfc);  // 'DMND'
++			FlipUpkeep::Save(a_intfc);  // 'UPKP'
+ 		}
+ 
+ 		void Load(SKSE::SerializationInterface* a_intfc) {
+@@ -1232,9 +1234,10 @@ namespace Prefix {
+ 				else if (type == 'TRPH') FlipTrophy::Load(a_intfc, length);
+ 				else if (type == 'FSHB') FlipFish::Load(a_intfc, length);
+ 				else if (type == 'DMND') FlipDemand::Load(a_intfc, length);
++				else if (type == 'UPKP') FlipUpkeep::Load(a_intfc, length);
+ 		}
+ 
+-		void Revert(SKSE::SerializationInterface*) { g_applied = {}; g_oldHealRate = 0.0f; g_school = {}; g_spd = {}; g_move = 0.0f; FlipSave::Revert(); FlipTorch::Revert(); FlipLoot::Revert(); FlipPace::Revert(); FlipOutfit::Revert(); FlipFav::Revert(); FlipGuides::Revert(); FlipSlow::Revert(); FlipDisease::Revert(); FlipTrophy::Revert(); FlipFish::Revert(); FlipDemand::Revert(); }
++		void Revert(SKSE::SerializationInterface*) { g_applied = {}; g_oldHealRate = 0.0f; g_school = {}; g_spd = {}; g_move = 0.0f; FlipSave::Revert(); FlipTorch::Revert(); FlipLoot::Revert(); FlipPace::Revert(); FlipOutfit::Revert(); FlipFav::Revert(); FlipGuides::Revert(); FlipSlow::Revert(); FlipDisease::Revert(); FlipTrophy::Revert(); FlipFish::Revert(); FlipDemand::Revert(); FlipUpkeep::Revert(); }
+ 	}
+ 
+ 	bool Enabled() { return g_enabled; }
+diff --git a/src/main.cpp b/src/main.cpp
+index 01e5dda..3bc9f83 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -13,6 +13,7 @@
+ #include "FlipCompass.h"
+ #include "FlipLoot.h"
+ #include "FlipNative.h"
++#include "FlipUpkeep.h"
+ #include <filesystem>
+ 
+ using namespace RE::BSScript;
+@@ -87,6 +88,7 @@ static void SKSEMessageHandler(SKSE::MessagingInterface::Message* message)
+ 		FlipTrophy::Init();
+ 		FlipFish::Init();
+ 		FlipPerkTree::Init();
++		FlipUpkeep::Init();
+ 		PlayerGraphEventHook::Install();
+ 		// Account for other plugins hat might add new temper recipes
+ 		SKSE::GetTaskInterface()->AddTask([] { Utility::GetSingleton()->CacheTemperRecipes(); });

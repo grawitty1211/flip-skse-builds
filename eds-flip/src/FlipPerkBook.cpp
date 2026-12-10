@@ -1,4 +1,5 @@
 // FlipPerkBook (Dec 10, user): the skills menu on parchment, flat, in place of the 3D star menu.
+// v8: hovering a perk makes the perks joined to it blink (sword parts glow, nodes and their lines pulse); the hold is 2 s.
 // v7: the page floats over FWMF's backdrop with a little parallax; skills with art show their icon (outline, filled
 // bottom-up by the level) and bob on hover; opening a tree grows the icon into the tree (and back); a tree can tint
 // the page; cards: braid-bordered pictures, a hit area that doesn't flip, the back dark with light icon + text;
@@ -80,7 +81,7 @@ namespace FlipPerkTree {
 			std::atomic<bool> g_open{ false };    // the book's movie is up: the stars below take no input
 			std::atomic<bool> g_fDown{ false };   // the Activate key is held
 			std::atomic<int>  g_wheel{ 0 };       // +1 scrolled up, -1 down (one step at most every kWheelGap)
-			constexpr double  kHold = 5.0, kAfter = 0.5, kWheelGap = 0.35;
+			constexpr double  kHold = 2.0, kAfter = 0.5, kWheelGap = 0.35;
 			double            g_wheelAt = 0.0, g_holdAt = 0.0, g_lockUntil = 0.0, g_drain = -1.0, g_drainAt = 0.0, g_doneAt = 0.0;
 			bool              g_holding = false, g_wasDown = false, g_swell2 = false, g_artLoaded = false;
 			int               g_holdDef = -1, g_tick = 0;
@@ -95,6 +96,15 @@ namespace FlipPerkTree {
 				bool        iconDone = false;
 			};
 			std::vector<Card> g_cards;
+			struct Line
+			{
+				std::string  name;   // under _root.pageTree.tree
+				RE::BGSPerk* a;
+				RE::BGSPerk* b;
+			};
+			std::vector<Line>        g_lines;       // a node tree's lines and the perks at their ends
+			std::vector<int>         g_links;       // the perks joined to the hovered one (they blink)
+			std::vector<std::string> g_linkLines;   // the lines between them
 			int               g_transDir = 0, g_transCard = -1;   // +1 growing into a tree, -1 shrinking back to the skills
 			double            g_trans = 0.0, g_px = 0.0, g_py = 0.0, g_capAt = 0.0;
 			bool              g_fitted = false, g_iconsLoaded = false, g_capCan = false;
@@ -380,12 +390,48 @@ namespace FlipPerkTree {
 				Set(a_mv, "_root.pageTree.tHint.htmlText", g_zoomDef >= 0 ? "Scroll down / S: step back      Esc: close" :
 				                                                               "Scroll up / W or click a perk: look closer      Scroll down / S: back      Esc: close");
 			}
+			// the perks joined to perk k in the tree, before and after it (hidden cluster parts are passed through)
+			void Links(int k) {
+				g_links.clear();
+				g_linkLines.clear();
+				auto* n0 = k >= 0 ? Node(g_tree, g_defs[k].first) : nullptr;
+				if (!n0) return;
+				std::unordered_map<RE::BGSPerk*, int> byPerk;
+				for (int j = 0; j < static_cast<int>(g_defs.size()); ++j) byPerk[g_defs[j].first] = j;
+				for (const bool up : { true, false }) {
+					std::vector<RE::BGSSkillPerkTreeNode*>        todo;
+					std::unordered_set<RE::BGSSkillPerkTreeNode*> seen{ n0 };
+					auto next = [&](RE::BGSSkillPerkTreeNode* n) {
+						for (auto* m : up ? n->parents : n->children)
+							if (m && seen.insert(m).second) todo.push_back(m);
+					};
+					next(n0);
+					while (!todo.empty()) {
+						auto* n = todo.back();
+						todo.pop_back();
+						const auto it = n->perk ? byPerk.find(n->perk) : byPerk.end();
+						if (it == byPerk.end()) next(n);
+						else if (it->second != k && std::find(g_links.begin(), g_links.end(), it->second) == g_links.end()) g_links.push_back(it->second);
+					}
+				}
+				for (auto& l : g_lines)
+					for (int j : g_links)
+						if ((l.a == g_defs[k].first && l.b == g_defs[j].first) || (l.b == g_defs[k].first && l.a == g_defs[j].first)) g_linkLines.push_back(l.name);
+			}
+			bool Has(const std::vector<int>& a_v, int a_k) { return std::find(a_v.begin(), a_v.end(), a_k) != a_v.end(); }
 			void Paint(RE::GFxMovieView* a_mv) {
+				Links(g_zoomDef < 0 ? g_hover : -1);
+				for (auto& l : g_lines)
+					if (std::find(g_linkLines.begin(), g_linkLines.end(), l.name) == g_linkLines.end()) SetNum(a_mv, "_root.pageTree.tree." + l.name + "._alpha", 100.0);
 				for (int k = 0; k < static_cast<int>(g_defs.size()); ++k) {
 					const auto i = Get(g_defs[k].first);
+					const bool linked = Has(g_links, k);
 					if (g_defs[k].key.empty()) {
-						const double f = Frame(i) + (k == Target() ? 3 : 0);
-						for (auto& c : g_defs[k].clips) Goto(a_mv, "_root.pageTree." + c, f);
+						const double f = Frame(i) + (k == Target() || linked ? 3 : 0);
+						for (auto& c : g_defs[k].clips) {
+							Goto(a_mv, "_root.pageTree." + c, f);
+							if (g_zoomDef < 0 && !linked) SetNum(a_mv, "_root.pageTree." + c + "._alpha", 100.0);
+						}
 						continue;
 					}
 					const std::string p = "_root.pageTree.sw2.p_" + g_defs[k].key;
@@ -393,7 +439,8 @@ namespace FlipPerkTree {
 					SetBool(a_mv, p + ".sk._visible", (avail && i.owned < i.ranks) || (i.owned > 0 && i.owned < i.ranks));
 					SetBool(a_mv, p + ".rd._visible", i.owned > 0);
 					SetNum(a_mv, p + ".mk._yscale", i.ranks > 0 ? 100.0 * i.owned / i.ranks : 0.0);
-					SetBool(a_mv, p + ".hl._visible", hov);
+					SetBool(a_mv, p + ".hl._visible", hov || linked);
+					if (hov) SetNum(a_mv, p + ".hl._alpha", 100.0);
 				}
 				if (g_tree == kOneHanded)
 					SetNum(a_mv, "_root.pageTree.sw2.lvM._yscale",
@@ -424,6 +471,9 @@ namespace FlipPerkTree {
 			}
 			void BuildTree(RE::GFxMovieView* a_mv) {
 				g_defs.clear();
+				g_lines.clear();
+				g_links.clear();
+				g_linkLines.clear();
 				g_byClip.clear();
 				RE::GFxValue page, tree;
 				a_mv->GetVariable(&page, "_root.pageTree");
@@ -476,6 +526,7 @@ namespace FlipPerkTree {
 						tree.Invoke("attachMovie", &ln, a, 3);
 						++depth;
 						if (!ln.IsDisplayObject()) continue;
+						g_lines.push_back({ lname, n->perk, c->perk });
 						ln.SetMember("_x", RE::GFxValue(x0));
 						ln.SetMember("_y", RE::GFxValue(y0));
 						ln.SetMember("_xscale", RE::GFxValue(std::hypot(x1 - x0, y1 - y0)));
@@ -998,6 +1049,13 @@ namespace FlipPerkTree {
 					const double f = std::clamp((now - g_capAt) / 0.22, 0.0, 1.0);
 					SetNum(a_mv, "_root.pageTree.tState._alpha", 100.0 * f);
 					SetNum(a_mv, "_root.pageTree.keyP._alpha", (g_capCan ? 100.0 : 45.0) * f);
+					const double glow = 0.5 + 0.5 * std::sin(now * 5.5);   // the perks joined to the hovered one blink
+					for (int j : g_links) {
+						if (!g_defs[j].key.empty()) SetNum(a_mv, "_root.pageTree.sw2.p_" + g_defs[j].key + ".hl._alpha", 15.0 + 75.0 * glow);
+						else
+							for (auto& c : g_defs[j].clips) SetNum(a_mv, "_root.pageTree." + c + "._alpha", 45.0 + 55.0 * glow);
+					}
+					for (auto& l : g_linkLines) SetNum(a_mv, "_root.pageTree.tree." + l + "._alpha", 30.0 + 70.0 * glow);
 				} else {   // the hovered skill's icon bobs
 					for (int i = 0; i < 18; ++i)
 						if (IconOf(kOrder[i])) {

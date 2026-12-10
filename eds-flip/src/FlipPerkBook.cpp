@@ -766,6 +766,22 @@ namespace FlipPerkTree {
 					}
 				}
 			}
+			// v22: how a hovered perk / level-up banner rises (pop.txt can retune it)
+			struct PopK
+			{
+				double grow, d0, d1, b0, b1, a0, a1;   // size gain at the top; shadow distance, blur (px), alpha: from just lifted to fully up
+			};
+			std::array<PopK, 2> g_popK{ { { 0.05, 1.0, 8.0, 2.0, 11.0, 0.55, 0.3 }, { 0.035, 1.0, 6.0, 2.0, 9.0, 0.5, 0.3 } } };   // perk, level-up card
+			void PopRead() {
+				std::ifstream f("Data/Interface/FLIP_PerkBook/pop.txt");
+				for (std::string line; f && std::getline(f, line);) {
+					std::istringstream ss(line);
+					std::string        k;
+					PopK               v{};
+					if (ss >> k >> v.grow >> v.d0 >> v.d1 >> v.b0 >> v.b1 >> v.a0 >> v.a1) g_popK[k == "card" ? 1 : 0] = v;
+				}
+			}
+			double Ease(double u) { return u * u * (3.0 - 2.0 * u); }
 			// v22: a clip drawn plain white through an AS2 Color (the faint fill of a perk the hovered one opens)
 			void White(RE::GFxMovieView* a_mv, const std::string& a_path) {
 				RE::GFxValue clip, col, tr;
@@ -929,21 +945,6 @@ namespace FlipPerkTree {
 			}
 			// v22 (user): the hovered perk pops out of the page: a little bigger, over the others, with a soft shadow down-left
 			// (the light comes from the top right) that slides out, blurs and fades as it rises
-			struct PopK
-			{
-				double grow, d0, d1, b0, b1, a0, a1;   // size gain at the top; shadow distance, blur (px), alpha: from just lifted to fully up
-			};
-			std::array<PopK, 2> g_popK{ { { 0.05, 1.0, 8.0, 2.0, 11.0, 0.55, 0.3 }, { 0.035, 1.0, 6.0, 2.0, 9.0, 0.5, 0.3 } } };   // perk, level-up card
-			void PopRead() {
-				std::ifstream f("Data/Interface/FLIP_PerkBook/pop.txt");
-				for (std::string line; f && std::getline(f, line);) {
-					std::istringstream ss(line);
-					std::string        k;
-					PopK               v{};
-					if (ss >> k >> v.grow >> v.d0 >> v.d1 >> v.b0 >> v.b1 >> v.a0 >> v.a1) g_popK[k == "card" ? 1 : 0] = v;
-				}
-			}
-			double Ease(double u) { return u * u * (3.0 - 2.0 * u); }
 			bool   g_shadowOk = true;
 			void   Shadow(RE::GFxMovieView* a_mv, RE::GFxValue& a_clip, double e, const PopK& k) {
 				RE::GFxValue arr;

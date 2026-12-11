@@ -741,7 +741,9 @@ namespace FlipStatsHud {
 			}
 			auto* av = pc->AsActorValueOwner();
 			for (int i = 0; i < kRes; ++i) s.res[i] = av->GetActorValue(kResist[i].av);
-			s.gold = pc->GetGoldAmount();
+			// Dec 12: not GetGoldAmount - its default-object lookup reads a bad slot on this game version (crashed twice, 0x160000)
+			static auto* goldForm = RE::TESForm::LookupByID<RE::TESBoundObject>(0xF);  // Gold001
+			s.gold = goldForm ? pc->GetItemCount(goldForm) : 0;
 			s.weight = av->GetActorValue(RE::ActorValue::kInventoryWeight);
 			s.carry = av->GetActorValue(RE::ActorValue::kCarryWeight);
 			s.bad = Effects(true, kFx);

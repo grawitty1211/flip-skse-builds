@@ -1,0 +1,11 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -4629,6 +4629,7 @@
+ 		REL::Relocation<std::uintptr_t> vt{ RE::VTABLE_StatsMenu[1] };
+ 		InputHook::func = vt.write_vfunc(0x1, InputHook::thunk);
+ 		{ void FlipPerkBookInit(); FlipPerkBookInit(); }   // Dec 10: the One-Handed perk book (FlipPerkBook.cpp)
++		{ void FlipStatsHudInit(); FlipStatsHudInit(); }   // Dec 11: meters only with the compass in hand (FlipStatsHud.cpp)
+ 		logger::info("FlipPerkTree: on, {} clusters, open global {}", g_clusters.size(), g_open ? "set" : "none");
+ 	}
+ }

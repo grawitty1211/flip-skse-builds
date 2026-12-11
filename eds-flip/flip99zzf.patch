@@ -1,0 +1,192 @@
+diff --git a/src/Prefix.cpp b/src/Prefix.cpp
+--- a/src/Prefix.cpp
++++ b/src/Prefix.cpp
+@@ -9,6 +9,7 @@
+ #include <format>
+ #include <random>
+ #include <span>
++#include <unordered_map>
+ #include "SimpleIni.h"
+ #include "FlipSave.h"
+ #include "FlipTorch.h"
+@@ -598,6 +599,118 @@
+ 			}
+ 		}
+ 
++		// Dec 11 (user: enemies' gear should give them everything it gives us): an NPC's worn / held prefixes become the
++		// same actor values the player gets (magicka, health, stamina, regen, healing received, staff cost / power, attack
++		// speed per hand, accessories' move speed); armor and accessories' damage / crit act at the hit (OnHit). Nearby
++		// actors are checked every 2 s, so a new roll, an equip or a load lands within 2 s; a dead one gives it back.
++		// What each NPC holds of ours is kept per actor (cosave 'PNPC').
++		struct NpcApplied {
++			std::array<float, kSlots> v{};
++			std::array<float, std::size(kSchoolAV)> school{};
++			std::array<float, 2> spd{};
++			float move = 0.0f;
++		};
++		std::unordered_map<RE::FormID, NpcApplied> g_npc;
++		float g_npcClock = 0.0f;
++
++		// the accessories an actor wears: % damage and crit chance on its weapon hits (the player's are g_accDmg / g_accCrit)
++		void AccOf(RE::Actor* a_actor, float& a_dmg, float& a_crit) {
++			a_dmg = a_crit = 0.0f;
++			ForEachWorn(a_actor, [&](RE::TESBoundObject* a_obj, RE::ExtraDataList* l) {
++				if (KindOf(a_obj) != Kind::kAcc) return;
++				if (auto* m0 = ModOf(Kind::kAcc, l)) {
++					const Mod lm = Lore(*m0);
++					a_dmg += lm.dmg;
++					a_crit += lm.spec;
++				}
++			});
++			a_crit *= 1.6f;
++		}
++
++		void RecalcNpc(RE::Actor* a_actor) {
++			if (!a_actor || a_actor->IsPlayerRef()) return;
++			const bool live = g_enabled && !a_actor->IsDead();
++			auto it = g_npc.find(a_actor->GetFormID());
++			if (it == g_npc.end() && !live) return;
++			std::array<float, kSlots> want{};
++			std::array<float, std::size(kSchoolAV)> school{};
++			std::array<float, 2> spdPct{};
++			float accMove = 0.0f, accAspd = 0.0f;
++			if (live) {
++				ForEachWorn(a_actor, [&](RE::TESBoundObject* a_obj, RE::ExtraDataList* l) {
++					const bool acc = KindOf(a_obj) == Kind::kAcc;
++					if (auto* m0 = ModOf(acc ? Kind::kAcc : Kind::kWear, l)) {
++						const Mod lm = Lore(*m0), *m = &lm;
++						const float v[kSlots] = { 0.0f, m->mag, m->hp, m->st, m->mreg, m->hreg, m->sreg };   // armor: at the hit
++						for (std::size_t i = 0; i < kSlots; ++i) want[i] += v[i];
++						if (acc) {
++							accMove += m->move * 1.5f;
++							accAspd += m->speed * 1.5f;
++						}
++					}
++				});
++				for (int h = 0; h < 2; ++h) {
++					auto* e = a_actor->GetEquippedEntryData(h == 1);
++					if (!e || !e->object) continue;
++					const Kind k = KindOf(e->object);
++					if (k == Kind::kStaff) {
++						if (auto* m0 = ModOf(Kind::kStaff, HandList(e, h == 1))) {
++							const Mod lm = Lore(*m0), *m = &lm;
++							want[1] += m->mag;
++							want[4] += m->mreg;
++							if (const int sc = StaffSchool(e->object); sc >= 0) {
++								school[sc] += m->cost;
++								school[5 + sc] += m->power;
++							}
++						}
++					} else if (k == Kind::kBlade || k == Kind::kBlunt || k == Kind::kRanged) {
++						if (auto* m = ModOf(k, HandList(e, h == 1))) spdPct[h] = m->speed;
++						if (k != Kind::kRanged) spdPct[h] += accAspd;
++					}
++				}
++			}
++			if (it == g_npc.end()) {   // nothing of ours on them yet: only start tracking once there's something to give
++				const auto nz = [](auto& a) { return std::any_of(a.begin(), a.end(), [](float x) { return std::abs(x) > 0.0001f; }); };
++				if (!nz(want) && !nz(school) && !nz(spdPct) && std::abs(accMove) < 0.0001f) return;
++			}
++			auto& ap = it != g_npc.end() ? it->second : g_npc[a_actor->GetFormID()];
++			auto* av = a_actor->AsActorValueOwner();
++			// a respawned (reset) actor no longer carries what we gave it: its temporary modifier is back at exactly 0
++			// ponytail: an exact 0 from other effects would make us re-give once; a per-actor stamp if that ever shows
++			auto put = [&](RE::ActorValue a_av, float& a_have, float a_want) {
++				if (std::abs(a_have) > 0.0001f && std::abs(a_actor->GetActorValueModifier(RE::ACTOR_VALUE_MODIFIER::kTemporary, a_av)) < 0.0001f)
++					a_have = 0.0f;
++				const float d = a_want - a_have;
++				if (std::abs(d) > 0.0001f) av->RestoreActorValue(RE::ACTOR_VALUE_MODIFIER::kTemporary, a_av, d);
++				a_have = a_want;
++			};
++			for (std::size_t i = 1; i < kSlots; ++i) put(kAV[i], ap.v[i], want[i]);
++			for (std::size_t i = 0; i < school.size(); ++i) put(kSchoolAV[i], ap.school[i], school[i]);
++			constexpr RE::ActorValue kSpdAV[2] = { RE::ActorValue::kWeaponSpeedMult, RE::ActorValue::kLeftWeaponSpeedMultiply };
++			for (int h = 0; h < 2; ++h) {
++				const float sp = spdPct[h];
++				const float other = av->GetActorValue(kSpdAV[h]) - ap.spd[h];
++				const float w = sp == 0.0f ? 0.0f : (std::abs(other) < 0.0001f ? 1.0f + sp / 100.0f : other * sp / 100.0f);
++				put(kSpdAV[h], ap.spd[h], w);
++			}
++			const float mv = ap.move;
++			put(RE::ActorValue::kSpeedMult, ap.move, accMove);
++			if (std::abs(mv - ap.move) > 0.0001f) {
++				av->ModActorValue(RE::ActorValue::kCarryWeight, 0.01f);
++				av->ModActorValue(RE::ActorValue::kCarryWeight, -0.01f);
++			}
++			if (!live) g_npc.erase(a_actor->GetFormID());
++		}
++
++		void NpcSweep() {
++			auto* pl = RE::ProcessLists::GetSingleton();
++			if (!pl) return;
++			pl->ForEachHighActor([](RE::Actor* a) {
++				if (a && !a->IsPlayerRef() && !a->IsDeleted() && a->Is3DLoaded()) RecalcNpc(a);
++				return RE::BSContainer::ForEachResult::kContinue;
++			});
++		}
++
+ 		// --- hits ------------------------------------------------------------------------
+ 		float Reduction(float a_armor) { return std::clamp(a_armor * g_armorScale / 100.0f, 0.0f, g_armorCap / 100.0f); }
+ 
+@@ -632,9 +745,14 @@
+ 				}
+ 			}
+ 			// Dec 9: your accessories: % damage and crit chance on every weapon hit you land
+-			if (a_hit->aggressor.get().get() == RE::PlayerCharacter::GetSingleton()) {
++			if (auto agg = a_hit->aggressor.get(); agg.get() == RE::PlayerCharacter::GetSingleton()) {
+ 				mult *= (std::max)(0.0f, 1.0f + g_accDmg / 100.0f);
+ 				crit += g_accCrit;
++			} else if (agg) {   // Dec 11: an NPC's accessories count for its hits too
++				float d = 0.0f, c = 0.0f;
++				AccOf(agg.get(), d, c);
++				mult *= (std::max)(0.0f, 1.0f + d / 100.0f);
++				crit += c;
+ 			}
+ 			if (crit > 0.0f && !a_hit->flags.any(RE::HitData::Flag::kPredictDamage) && Chance(crit / 100.0f)) {
+ 				mult *= (std::max)(1.0f, 1.5f + cdmg / 100.0f);
+@@ -1210,6 +1328,13 @@
+ 			FlipFish::Save(a_intfc);    // 'FSHB'
+ 			FlipDemand::Save(a_intfc);  // 'DMND'
+ 			FlipUpkeep::Save(a_intfc);  // 'UPKP'
++			if (!g_npc.empty() && a_intfc->OpenRecord('PNPC', 1)) {   // Dec 11: what NPCs hold of our prefix bonuses
++				a_intfc->WriteRecordData(static_cast<std::uint32_t>(g_npc.size()));
++				for (auto& [id, ap] : g_npc) {
++					a_intfc->WriteRecordData(id);
++					a_intfc->WriteRecordData(&ap, sizeof(ap));
++				}
++			}
+ 		}
+ 
+ 		void Load(SKSE::SerializationInterface* a_intfc) {
+@@ -1235,9 +1360,19 @@
+ 				else if (type == 'FSHB') FlipFish::Load(a_intfc, length);
+ 				else if (type == 'DMND') FlipDemand::Load(a_intfc, length);
+ 				else if (type == 'UPKP') FlipUpkeep::Load(a_intfc, length);
++				else if (type == 'PNPC') {
++					std::uint32_t n = 0;
++					if (!a_intfc->ReadRecordData(n) || n > 200000) continue;
++					for (std::uint32_t i = 0; i < n; ++i) {
++						RE::FormID id = 0, now = 0;
++						NpcApplied ap{};
++						if (!a_intfc->ReadRecordData(id) || !a_intfc->ReadRecordData(&ap, sizeof(ap))) break;
++						if (a_intfc->ResolveFormID(id, now)) g_npc[now] = ap;
++					}
++				}
+ 		}
+ 
+-		void Revert(SKSE::SerializationInterface*) { g_applied = {}; g_oldHealRate = 0.0f; g_school = {}; g_spd = {}; g_move = 0.0f; FlipSave::Revert(); FlipTorch::Revert(); FlipLoot::Revert(); FlipPace::Revert(); FlipOutfit::Revert(); FlipFav::Revert(); FlipGuides::Revert(); FlipSlow::Revert(); FlipDisease::Revert(); FlipTrophy::Revert(); FlipFish::Revert(); FlipDemand::Revert(); FlipUpkeep::Revert(); }
++		void Revert(SKSE::SerializationInterface*) { g_npc.clear(); g_applied = {}; g_oldHealRate = 0.0f; g_school = {}; g_spd = {}; g_move = 0.0f; FlipSave::Revert(); FlipTorch::Revert(); FlipLoot::Revert(); FlipPace::Revert(); FlipOutfit::Revert(); FlipFav::Revert(); FlipGuides::Revert(); FlipSlow::Revert(); FlipDisease::Revert(); FlipTrophy::Revert(); FlipFish::Revert(); FlipDemand::Revert(); FlipUpkeep::Revert(); }
+ 	}
+ 
+ 	bool Enabled() { return g_enabled; }
+@@ -1414,6 +1549,10 @@
+ 	// ponytail: player only (NPCs still get the reach); the same base item in both hands: the shield slot is the left one
+ 	void Tick() {
+ 		g_clock += RE::GetSecondsSinceLastFrame();
++		if (g_clock - g_npcClock >= 2.0f || g_clock < g_npcClock) {
++			g_npcClock = g_clock;
++			NpcSweep();
++		}
+ 		if (!g_stacks.empty() && g_stacks.front().until <= g_clock) {
+ 			std::erase_if(g_stacks, [](const Stack& s) { return s.until <= g_clock; });
+ 			Recalc();

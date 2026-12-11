@@ -212,7 +212,7 @@ namespace FlipAudio {
 	}
 }
 
-void FlipAudioEarly() { FlipAudio::Early(); }
+extern "C" void FlipAudioEarly() { FlipAudio::Early(); }  // C linkage: main.cpp declares it inside extern "C" SKSEPlugin_Load
 void FlipAudioMuffle(float a_cutoffHz, float a_gain) {
 	FlipAudio::g_cutoff.store(a_cutoffHz, std::memory_order_relaxed);
 	FlipAudio::g_gain.store(a_gain, std::memory_order_relaxed);

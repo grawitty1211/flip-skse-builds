@@ -1,4 +1,7 @@
 // FlipPerkBook (Dec 10, user): the skills menu on parchment, flat, in place of the 3D star menu.
+// v23 (Dec 11, user: stuck on "Raise Health?" - while the game's box is open our window gets no mouse, so YES never
+// lit up): our card asks first, while the mouse still reaches us; YES sends the choice and the game's box that follows is
+// answered yes at once, unseen (it shows itself if it can't be pressed). YES / NO are narrower (190 x 70 at the card's scale).
 // v22 (Dec 11, user): the book only takes over the 18 skills' menu: a perk menu of other trees (Custom Skills Framework's
 // Destiny from Subclasses of Skyrim, werewolf / vampire lord) stays the game's own (StatsMenu skillTrees outside 6..23).
 // A zoomed perk's big card tells its story (Interface/FLIP_PerkBook/flavour.txt: plugin|0xID|text, per perk chain) and the
@@ -1589,7 +1592,8 @@ namespace FlipPerkTree {
 				std::atomic<int>             g_clicks{ 0 };     // left clicks since the last look
 				RE::GFxMovieView*            g_mv = nullptr;
 				bool                         g_ready = false, g_done = false, g_dirty = true;
-				bool                         g_conf = false, g_yes = false;   // v20: our confirmation card is up / YES was clicked
+				bool                         g_conf = false, g_waitBox = false;   // our confirmation card is up / v23: YES sent, the game's box to answer
+				double                       g_boxAt = 0.0;
 				int                          g_pickA = 0, g_confH = -1;
 				double                       g_pickAt = 0.0;
 				double                       g_t0 = 0.0;
@@ -1648,7 +1652,7 @@ namespace FlipPerkTree {
 					Set(a_mv, "_root.cf.y.tx.htmlText", "YES");
 					Set(a_mv, "_root.cf.n.tx.htmlText", "NO");
 					SetBool(a_mv, "_root.cf._visible", false);
-					g_conf = g_yes = false;
+					g_conf = g_waitBox = false;
 					for (int i = 0; i < 18; ++i) {
 						const std::string b = "_root.b" + std::to_string(i);
 						Load(a_mv, b + ".bg.i", "FLIP_PerkBook/lvl/banner.dds");
@@ -1764,13 +1768,9 @@ namespace FlipPerkTree {
 						}
 					}
 				}
-				void Pick(RE::GFxMovieView* a_mv, int a) {
-					if (g_done) return;
-					if (!g_ready && Now() - g_t0 < 10.0) {   // Static Skill Leveling hasn't sent its numbers yet: picking now would lose the points
-						Play(Snd::kCancel);
-						return;
-					}
-					g_done = g_dirty = true;
+				void Commit(RE::GFxMovieView* a_mv, int a) {   // (v23: after YES on our card)
+					g_done = g_dirty = g_waitBox = true;
+					g_boxAt = 0.0;
 					if (g_ready) {
 						std::string d;
 						for (int s = 0; s < 18; ++s) d += (s ? ";" : "") + std::to_string(g_add[s]);
@@ -1827,16 +1827,20 @@ namespace FlipPerkTree {
 					const std::array<const char*, 3> n{ "HEALTH", "MAGICKA", "STAMINA" };
 					Set(a_mv, "_root.cf.tq.htmlText", std::string("Raise ") + n[g_pickA] + " by " + std::to_string(g_gain) + "?");
 					Set(a_mv, "_root.cf.ts.htmlText", "This finishes the level-up.");
-					HideBox(true);
 				}
-				// the box opened (menu event, UI thread): hide it at once, before it is drawn
+				void Ask(RE::GFxMovieView* a_mv, int a) {   // v23: an attribute clicked: our card asks first (nothing is sent yet)
+					if (g_done) return;
+					if (!g_ready && Now() - g_t0 < 10.0) {   // Static Skill Leveling hasn't sent its numbers yet: picking now would lose the points
+						Play(Snd::kCancel);
+						return;
+					}
+					g_pickA = a;
+					ShowConfirm(a_mv, true);
+					Play(Snd::kFocus);
+				}
+				// the game's box opened (menu event, UI thread) after our YES: hide it at once, before it is drawn
 				void BoxOpened() {
-					if (!g_open || !g_done || g_conf || Now() - g_pickAt > 5.0 || !g_mv) return;
-					auto* ui = RE::UI::GetSingleton();
-					if (!ui) return;
-					auto m = ui->GetMenu(kLevelUp);
-					if (!m || m->uiMovie.get() != g_mv) return;
-					ShowConfirm(g_mv, true);
+					if (g_open && g_waitBox) HideBox(true);
 				}
 				void Tick() {
 					auto* ui = RE::UI::GetSingleton();
@@ -1854,42 +1858,41 @@ namespace FlipPerkTree {
 					RE::GFxValue mx, my;
 					const bool   hasMouse = mv->GetVariable(&mx, "_root._xmouse") && mv->GetVariable(&my, "_root._ymouse") && mx.IsNumber() && my.IsNumber();
 					const bool   boxUp = ui->IsMenuOpen("MessageBoxMenu");
-					if (g_done && boxUp && !g_conf && !g_yes && Now() - g_pickAt < 5.0) ShowConfirm(mv, true);   // (missed the open event)
-					if (g_conf) {   // v20: only YES / NO now
-						if (!boxUp) {   // the box was answered another way (Esc / Enter)
-							ShowConfirm(mv, false);
-							if (!g_yes) g_done = false;   // a no: back to the card
-							g_dirty = true;
-							g_clicks = 0;
-						} else {
+					if (g_waitBox) {   // v23: YES was clicked on our card: the game's own box is answered yes, unseen
+						if (boxUp) {
 							HideBox(true);
-							int ch = -1;
-							if (hasMouse) {
-								const double x = mx.GetNumber(), y = my.GetNumber(), by = 540.0 + 150.0 - 52.0 - 80.0;
-								if (y >= by && y <= by + 80.0) ch = x >= 670.0 && x <= 930.0 ? 0 : (x >= 990.0 && x <= 1250.0 ? 1 : -1);
-							}
-							if (ch != g_confH) {
-								g_confH = ch;
-								SetNum(mv, "_root.cf.y.rim._alpha", ch == 0 ? 100.0 : 0.0);
-								SetNum(mv, "_root.cf.n.rim._alpha", ch == 1 ? 100.0 : 0.0);
-								if (ch >= 0) Play(Snd::kFocus);
-							}
-							if (g_clicks.exchange(0) > 0 && ch >= 0) {
-								if (Answer(ch)) {
-									g_yes = ch == 0;
-									ShowConfirm(mv, false);
-									if (!g_yes) {
-										g_done = false;
-										g_dirty = true;
-									}
-									Play(ch == 0 ? Snd::kForward : Snd::kBack);
-								} else {   // couldn't press it: give the box back
-									ShowConfirm(mv, false);
+							if (g_boxAt == 0.0) g_boxAt = Now();
+							if (Now() - g_boxAt > 0.05) {
+								if (Answer(0)) g_waitBox = false;
+								else if (Now() - g_boxAt > 1.5) {   // couldn't press it: the player answers the game's box
+									g_waitBox = false;
 									HideBox(false);
 								}
 							}
-							return;
+						} else if (Now() - g_pickAt > 4.0) g_waitBox = false;   // no box came
+						return;
+					}
+					if (g_conf) {   // our card: only YES / NO now (the mouse is still ours: the game's box isn't open yet)
+						int ch = -1;
+						if (hasMouse) {
+							const double x = mx.GetNumber(), y = my.GetNumber(), by = 572.0;   // (makelvl.py: buttons 190 x 70 at 750 / 980)
+							if (y >= by && y <= by + 70.0) ch = x >= 750.0 && x <= 940.0 ? 0 : (x >= 980.0 && x <= 1170.0 ? 1 : -1);
 						}
+						if (ch != g_confH) {
+							g_confH = ch;
+							SetNum(mv, "_root.cf.y.rim._alpha", ch == 0 ? 100.0 : 0.0);
+							SetNum(mv, "_root.cf.n.rim._alpha", ch == 1 ? 100.0 : 0.0);
+							if (ch >= 0) Play(Snd::kFocus);
+						}
+						if (g_clicks.exchange(0) > 0 && ch >= 0) {
+							ShowConfirm(mv, false);
+							if (ch == 0) Commit(mv, g_pickA);
+							else {
+								g_dirty = true;
+								Play(Snd::kBack);
+							}
+						}
+						return;
 					}
 					int part = 0, h = -1;
 					if (hasMouse) h = Hit(mx.GetNumber(), my.GetNumber(), part);
@@ -1900,7 +1903,7 @@ namespace FlipPerkTree {
 					}
 					for (int c = g_clicks.exchange(0); c > 0 && h >= 0 && !g_done; --c) {
 						if (h >= 100) {
-							Pick(mv, kAttr[h - 100]);
+							Ask(mv, kAttr[h - 100]);
 							break;
 						}
 						const int s = static_cast<int>(kOrder[h]) - 6;

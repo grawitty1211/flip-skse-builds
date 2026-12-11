@@ -764,7 +764,7 @@ namespace FlipStatsHud {
 			auto* ch = PC()->GetInventoryChanges();
 			if (!ch || !ch->entryList) return nullptr;
 			for (auto* e : *ch->entryList) {
-				if (!e || e->GetObject() != a_form || !e->extraLists) continue;
+				if (!e || e->object != a_form || !e->extraLists) continue;  // (GetObject is a Windows macro here)
 				for (auto* x : *e->extraLists)
 					if (x && x->HasType(a_type)) return x;
 			}

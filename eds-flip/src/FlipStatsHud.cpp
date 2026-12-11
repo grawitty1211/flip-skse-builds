@@ -20,9 +20,12 @@
 //   LowHealthImod (red, blurred edges) pulses with it; FLIP_CameraLife shakes the view (FLIP_CL_Hurt); all sound is
 //   low-passed (FlipAudio) - a mild muffle that deepens toward death, and a deep, brief deafness after a heavy blow while
 //   hurt or when you drop under a quarter, fading back over ~4.5 s.
+// Dec 11b (user, first test): fixed small size on screen (was near full screen in combat), magic-looking rings with motes,
+// a spark stream from the hand, gold + carry weight under the level, bars as 3D bands on the compass rim / torch grip, no
+// flicker from widgets re-showing, blinks only for effects the game lists.
 // Native.ini [StatsHud]: Enabled (1), EnemyHealth (0), TabKey (15, 0 = no hold), HoldSeconds (0.2), ClockSize (1.0),
-// RingSize (8 world units), RingLift (4), DialRing (0.8 of the compass's size), FovFix (1); [LowHealth] Enabled (1),
-// LowAt (0.35), Muffle (1).
+// RingScreen (0.09 = outer ring radius / screen height), DialRing (0.95 of the compass's size), TorchRing (6 world units),
+// TorchDrop (4 units below the grip), FovFix (1); [LowHealth] Enabled (1), LowAt (0.35), Muffle (1).
 #include "SimpleIni.h"
 #include <algorithm>
 #include <cctype>
@@ -48,7 +51,7 @@ namespace FlipStatsHud {
 		RE::TESForm* g_compass = nullptr;
 		RE::TESBoundObject* g_sigil = nullptr;
 		bool g_enemy = false, g_fovFix = true, g_low = true;
-		float g_hold = 0.2f, g_size = 1.0f, g_ringSize = 8.0f, g_ringLift = 4.0f, g_dial = 0.8f, g_lowAt = 0.35f;
+		float g_hold = 0.2f, g_size = 1.0f, g_ringScreen = 0.09f, g_dial = 0.95f, g_torchRing = 6.0f, g_torchDrop = 4.0f, g_lowAt = 0.35f;
 		std::uint32_t g_key = 15;
 
 		double Now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
@@ -166,7 +169,10 @@ namespace FlipStatsHud {
 		}
 
 		// ---- vanilla meters and the other HUD mods' menus ------------------------------------------------------------
+		// Dec 11b (user: a lot of flicker): SkyUI widgets re-show themselves (HUD mode changes) between scans, so the ones we
+		// hide are found every 2 s and kept hidden EVERY frame; STB menus are only touched when they differ.
 		double g_scan = 0.0;
+		std::vector<std::string> g_hideWidgets;
 
 		void Hide(RE::GFxMovieView* mv, bool a_rings, double a_now) {
 			const std::string base = "_root.HUDMovieBaseInstance.";
@@ -176,17 +182,22 @@ namespace FlipStatsHud {
 			Set(mv, "_root.shoutWidget._visible", GV(a_rings));  // STB's shout meter lives inside the HUD
 			auto* ui = RE::UI::GetSingleton();
 			struct W { const char* name; bool withRings; };
-			for (const W& w : { W{ "shoutWidget", true }, W{ "goldWidget", true }, W{ "weightWidget", true }, W{ "playtimeWidget", true },
+			for (const W& w : { W{ "shoutWidget", true }, W{ "playtimeWidget", true }, W{ "goldWidget", false }, W{ "weightWidget", false },
 					 W{ "equipWidget_STB", false }, W{ "lvlWidget", false }, W{ "resistWidget", false }, W{ "gametimeWidget", false },
 					 W{ "DurabilityMenu", false } }) {
 				const bool want = w.withRings && a_rings;
 				auto m = ui->GetMenu(w.name);
 				if (m && m->uiMovie && m->uiMovie->GetVisible() != want) m->uiMovie->SetVisible(want);
 			}
+			for (const auto& p : g_hideWidgets) {
+				Set(mv, p + "._visible", GV(false));
+				Set(mv, p + "._alpha", GV(0.0));
+			}
 			// SkyUI widgets in the HUD: the Active Effects icons (Biggie Traits' potion bottles among them) and the Witcher
 			// toxicity meter - the sigil's buff / harmful lists replace them. Our own (FLIP eyelids) and the rest stay.
 			if (a_now < g_scan) return;
-			g_scan = a_now + 1.0;
+			g_scan = a_now + 2.0;
+			g_hideWidgets.clear();
 			static bool logged = false;
 			std::string all;
 			for (int i = 0; i < 128; ++i) {
@@ -197,7 +208,7 @@ namespace FlipStatsHud {
 				std::string u = url.GetString();
 				std::ranges::transform(u, u.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
 				if (!logged) all += " " + u.substr(u.find_last_of("/\\") == std::string::npos ? 0 : u.find_last_of("/\\") + 1);
-				if (u.find("activeeffects") != std::string::npos || u.find("witchertoxicity") != std::string::npos) Set(mv, p + "._visible", GV(false));
+				if (u.find("activeeffects") != std::string::npos || u.find("witchertoxicity") != std::string::npos) g_hideWidgets.push_back(p);
 			}
 			if (!logged && !all.empty()) {
 				logged = true;
@@ -298,29 +309,50 @@ namespace FlipStatsHud {
 			Set(mv, "_root.FLIP_Clock._yscale", GV(s));
 		}
 
-		// ---- bars drawn on the things themselves (black, no fill, no outline) ---------------------------------------
-		// compass: a ring on the dial (the dial always faces you - a NiBillboardNode), from the top clockwise, shrinking
-		// back toward the top. Torch / enchanted weapon / staff: the front half of a ring around the grip, full from the
-		// left end to the right end; it empties from the right toward the left.
-		void Polyline(GV& c, const std::vector<std::pair<float, float>>& a_pts, float a_thick) {
-			if (a_pts.size() < 2) return;
-			Call(c, "lineStyle", { GV(static_cast<double>(a_thick)), GV(0.0), GV(85.0), GV(false), GV("normal"), GV("round"), GV("round") });
-			Call(c, "moveTo", { GV(static_cast<double>(a_pts[0].first)), GV(static_cast<double>(a_pts[0].second)) });
-			for (std::size_t i = 1; i < a_pts.size(); ++i) Call(c, "lineTo", { GV(static_cast<double>(a_pts[i].first)), GV(static_cast<double>(a_pts[i].second)) });
+		// ---- bars on the things themselves: flat bands in 3D, projected (black, no outline) --------------------------
+		// Dec 11b (user: a 3D plane, not a flat circle; the torch arc bigger, a short segment toward us at the lower grip):
+		// compass: a band on the dial's rim (DialRing x the compass's size), from its top round, emptying back; torch: the
+		// near 150 degrees of a band square to the shaft, TorchDrop below the grip, TorchRing wide; an enchanted weapon or a
+		// staff: the same flat around the hand. Arcs are full from their left end to the right and empty from the right.
+		using V3 = RE::NiPoint3;
+		V3 Col(const RE::NiAVObject* a_o, int a_c) {
+			const auto& R = a_o->world.rotate.entry;
+			return V3(R[0][a_c], R[1][a_c], R[2][a_c]);
 		}
 
-		void FrontArc(GV& c, float cx, float cy, float r, float a_frac) {
-			if (a_frac <= 0.0f || r < 2.0f) return;
+		void Band(GV& c, const Proj& pj, const V3& a_c, const V3& a_u, const V3& a_v, float a_r, float a_w, double a_a0, double a_a1, double a_alpha) {
+			const int n = std::max(3, static_cast<int>(std::abs(a_a1 - a_a0) / (kPi / 36.0)));
 			std::vector<std::pair<float, float>> pts;
-			const int n = std::max(2, static_cast<int>(28 * a_frac));
-			for (int i = 0; i <= n; ++i) {
-				const double a = kPi - kPi * a_frac * i / n;  // pi = the left end, 0 = the right end, through the near (lower) side
-				pts.emplace_back(cx + static_cast<float>(r * std::cos(a)), cy + static_cast<float>(r * 0.42 * std::sin(a)));
+			pts.reserve(2 * n + 2);
+			for (int k = 0; k <= 2 * n + 1; ++k) {
+				const bool outer = k <= n;
+				const int i = outer ? k : 2 * n + 1 - k;
+				const double a = a_a0 + (a_a1 - a_a0) * i / n;
+				const float r = outer ? a_r : a_r - a_w;
+				float x, y;
+				if (!pj.To(a_c + a_u * (r * static_cast<float>(std::cos(a))) + a_v * (r * static_cast<float>(std::sin(a))), x, y)) return;
+				pts.emplace_back(x, y);
 			}
-			Polyline(c, pts, std::max(1.5f, r * 0.09f));
+			Call(c, "lineStyle");  // no outline
+			Call(c, "beginFill", { GV(0.0), GV(a_alpha) });
+			Call(c, "moveTo", { GV(static_cast<double>(pts[0].first)), GV(static_cast<double>(pts[0].second)) });
+			for (std::size_t i = 1; i < pts.size(); ++i) Call(c, "lineTo", { GV(static_cast<double>(pts[i].first)), GV(static_cast<double>(pts[i].second)) });
+			Call(c, "endFill");
 		}
 
-		// a weapon's / staff's charge around the hand that holds it
+		void FrontBand(GV& c, const Proj& pj, const V3& a_c, const V3& a_u, const V3& a_v, float a_r, float a_frac) {
+			auto* cam = RE::PlayerCamera::GetSingleton();
+			if (a_frac <= 0.0f || !cam || !cam->cameraRoot) return;
+			const V3 d = cam->cameraRoot->world.translate - a_c;
+			const double mid = std::atan2(d.Dot(a_v), d.Dot(a_u));  // the side facing us
+			constexpr double half = 75.0 * kPi / 180.0;
+			double a0 = mid - half, a1 = mid + half;
+			auto at = [&](double a) { return a_c + a_u * (a_r * static_cast<float>(std::cos(a))) + a_v * (a_r * static_cast<float>(std::sin(a))); };
+			float x0, y0, x1, y1;
+			if (pj.To(at(a0), x0, y0) && pj.To(at(a1), x1, y1) && x1 < x0) std::swap(a0, a1);  // start on the left
+			Band(c, pj, a_c, a_u, a_v, a_r, a_r * 0.24f, a0, a0 + (a1 - a0) * a_frac, 85.0);
+		}
+
 		void Charge(GV& c, const Proj& pj, bool a_left) {
 			auto* pc = PC();
 			auto* w = pc->GetEquippedObject(a_left);
@@ -330,9 +362,7 @@ namespace FlipStatsHud {
 			const float mx = o->GetPermanentActorValue(av) + pc->GetActorValueModifier(RE::ACTOR_VALUE_MODIFIER::kTemporary, av);
 			if (mx <= 0.0f) return;  // not enchanted
 			auto* hand = Node(pj.fp, a_left ? "NPC L Hand [LHnd]" : "NPC R Hand [RHnd]");
-			float cx, cy;
-			if (!hand || !pj.To(hand->world.translate, cx, cy)) return;
-			FrontArc(c, cx, cy, pj.Px(hand->world.translate, 7.0f, cx, cy), std::clamp(o->GetActorValue(av) / mx, 0.0f, 1.0f));
+			if (hand) FrontBand(c, pj, hand->world.translate, V3(1, 0, 0), V3(0, 1, 0), g_torchRing * 0.8f, std::clamp(o->GetActorValue(av) / mx, 0.0f, 1.0f));
 		}
 
 		void Fuel(const Proj& pj, RE::TESForm* a_left) {
@@ -348,32 +378,46 @@ namespace FlipStatsHud {
 			if (f <= 0.0f || !a_left || !a_left->Is(RE::FormType::Light) || a_left == g_sigil) return;
 			RE::NiAVObject *needle = nullptr, *body = nullptr;
 			if (a_left == g_compass && Dial(pj.fp, needle, body)) {
-				const auto ctr = needle->world.translate;
-				float cx, cy;
-				if (!pj.To(ctr, cx, cy)) return;
-				const float r = pj.Px(ctr, std::max(body->worldBound.radius, 0.5f) * g_dial, cx, cy);
-				if (r < 2.0f) return;
-				std::vector<std::pair<float, float>> pts;
-				const int n = std::max(2, static_cast<int>(64 * f));
-				for (int i = 0; i <= n; ++i) {
-					const double a = 2.0 * kPi * f * i / n;
-					pts.emplace_back(cx + static_cast<float>(r * std::sin(a)), cy - static_cast<float>(r * std::cos(a)));
+				const auto* dial = needle->parent ? static_cast<RE::NiAVObject*>(needle->parent) : needle;
+				const V3 ctr = needle->world.translate, u = Col(dial, 0), v = Col(dial, 1);
+				const float r = std::max(body->worldBound.radius, 0.5f) * g_dial;
+				auto at = [&](double a) { return ctr + u * (r * static_cast<float>(std::cos(a))) + v * (r * static_cast<float>(std::sin(a))); };
+				double top = 0.0;  // start at the point highest on screen, run clockwise as you see it
+				float best = 1e9f, x0, y0, x1, y1;
+				for (int k = 0; k < 16; ++k) {
+					float x, y;
+					if (pj.To(at(k * kPi / 8.0), x, y) && y < best) {
+						best = y;
+						top = k * kPi / 8.0;
+					}
 				}
-				Polyline(c, pts, std::max(1.5f, r * 0.07f));
+				const double dir = pj.To(at(top), x0, y0) && pj.To(at(top + 0.3), x1, y1) && x1 < x0 ? -1.0 : 1.0;
+				Band(c, pj, ctr, u, v, r, r * 0.16f, top, top + dir * 2.0 * kPi * f, 85.0);
 			} else if (auto* t = Held3D(pj.fp)) {
-				const auto grip = t->world.translate;
-				float cx, cy;
-				if (pj.To(grip, cx, cy)) FrontArc(c, cx, cy, pj.Px(grip, std::max(3.0f, t->worldBound.radius * 0.3f), cx, cy), f);
+				const V3 axis = Col(t, 2);  // the torch model's own up: along the shaft
+				FrontBand(c, pj, t->world.translate - axis * g_torchDrop, Col(t, 0), Col(t, 1), g_torchRing, f);
 			}
 		}
 
 		// ---- the sigil's rings -------------------------------------------------------------------------------------
-		struct Ring { const char* name; double r; double color; RE::ActorValue av; double last = -1.0; };
-		Ring g_rings[3] = { { "h", 100.0, static_cast<double>(0xD8342C), RE::ActorValue::kHealth },
-			{ "s", 86.0, static_cast<double>(0x7FB03A), RE::ActorValue::kStamina }, { "m", 72.0, static_cast<double>(0x4F86F7), RE::ActorValue::kMagicka } };
-		std::string g_lv;
+		// Dec 11b (user: too big - near full screen in combat; flat solid lines; no magic coming out of the hand; gold and
+		// weight too): a fixed size on screen (RingScreen x the screen height for the outer radius), floating just above
+		// the hand; each ring is a soft halo down to a hot core with rune ticks and a broken hairline, three motes running
+		// along it and a spark at its end; a stream of sparks flows from the hand up into the rings.
+		struct Ring { const char* name; double r; double color; double light; RE::ActorValue av; double last = -1.0; };
+		Ring g_rings[3] = { { "h", 100.0, static_cast<double>(0xD8342C), static_cast<double>(0xFFA08A), RE::ActorValue::kHealth },
+			{ "s", 86.0, static_cast<double>(0x7FB03A), static_cast<double>(0xD2F09A), RE::ActorValue::kStamina },
+			{ "m", 72.0, static_cast<double>(0x4F86F7), static_cast<double>(0xB2CCFF), RE::ActorValue::kMagicka } };
+		std::string g_lv, g_gw;
 		double g_slow = 0.0;
-		constexpr int kIcons = 8, kRes = 7, kFx = 3, kBuffs = 4;
+		constexpr int kIcons = 8, kRes = 7, kFx = 3, kBuffs = 4, kMotes = 3, kSparks = 10;
+
+		bool Shown(const RE::ActiveEffect* a_ae) {
+			auto* base = a_ae ? a_ae->GetBaseObject() : nullptr;
+			if (!base || a_ae->duration <= 0.0f) return false;
+			if (a_ae->flags.any(RE::ActiveEffect::Flag::kInactive, RE::ActiveEffect::Flag::kDispelled)) return false;
+			return !base->data.flags.any(RE::EffectSetting::EffectSettingData::Flag::kHideInUI);  // background effects stay out
+		}
 
 		// timed effects on you: harmful (a_bad) or good, "Name  12s" / "Name  2:30", the same line only once
 		std::vector<std::string> Effects(bool a_bad, std::size_t a_max) {
@@ -382,9 +426,8 @@ namespace FlipStatsHud {
 			if (!list) return out;
 			for (auto* ae : *list) {
 				if (out.size() >= a_max) break;
-				auto* base = ae ? ae->GetBaseObject() : nullptr;
-				if (!base || base->IsDetrimental() != a_bad || ae->duration <= 0.0f) continue;
-				if (ae->flags.any(RE::ActiveEffect::Flag::kInactive, RE::ActiveEffect::Flag::kDispelled)) continue;
+				if (!Shown(ae) || ae->GetBaseObject()->IsDetrimental() != a_bad) continue;
+				auto* base = ae->GetBaseObject();
 				const char* nm = ae->spell && ae->spell->GetName() && *ae->spell->GetName() ? ae->spell->GetName() : base->GetName();
 				if (!nm || !*nm) continue;
 				const int left = static_cast<int>(std::max(0.0f, ae->duration - ae->elapsedSeconds));
@@ -402,6 +445,16 @@ namespace FlipStatsHud {
 			}
 		}
 
+		void Dot(GV& c, double a_color, double a_light, double a_r) {
+			Call(c, "lineStyle");
+			Call(c, "beginFill", { GV(a_color), GV(22.0) });
+			Circle(c, a_r * 2.6);
+			Call(c, "endFill");
+			Call(c, "beginFill", { GV(a_light), GV(95.0) });
+			Circle(c, a_r);
+			Call(c, "endFill");
+		}
+
 		// an arc from the top, clockwise, frac of a full turn
 		void Arc(GV& c, double r, double frac) {
 			if (frac <= 0.002) return;
@@ -415,21 +468,50 @@ namespace FlipStatsHud {
 			}
 		}
 
+		void DrawRing(GV& g, const Ring& a_r, double a_v) {
+			Call(g, "clear");
+			if (a_v <= 0.002) return;
+			const double layers[4][2] = { { 15.0, 8.0 }, { 9.0, 18.0 }, { 5.0, 45.0 }, { 2.0, 95.0 } };  // width, alpha: soft halo -> hot core
+			for (int i = 0; i < 4; ++i) {
+				Call(g, "lineStyle", { GV(layers[i][0]), GV(i == 3 ? a_r.light : a_r.color), GV(layers[i][1]), GV(false), GV("normal"), GV("round"), GV("round") });
+				Arc(g, a_r.r, a_v);
+			}
+			const double end = a_v * 2.0 * kPi;
+			Call(g, "lineStyle", { GV(1.2), GV(a_r.light), GV(55.0), GV(false), GV("normal"), GV("none"), GV("round") });
+			for (double a = 0.0; a < end; a += kPi / 15.0) {  // rune ticks across the ring
+				const double s = std::sin(a), co = std::cos(a);
+				Call(g, "moveTo", { GV((a_r.r - 5.0) * s), GV(-(a_r.r - 5.0) * co) });
+				Call(g, "lineTo", { GV((a_r.r + 5.0) * s), GV(-(a_r.r + 5.0) * co) });
+			}
+			Call(g, "lineStyle", { GV(0.8), GV(a_r.light), GV(40.0) });
+			for (double a = 0.05; a + 0.12 < end; a += 0.21) {  // a broken hairline just inside
+				const double rr = a_r.r - 8.0;
+				Call(g, "moveTo", { GV(rr * std::sin(a)), GV(-rr * std::cos(a)) });
+				Call(g, "lineTo", { GV(rr * std::sin(a + 0.12)), GV(-rr * std::cos(a + 0.12)) });
+			}
+		}
+
 		bool MakeRings(RE::GFxMovieView* mv) {
 			const std::string R = "_root.FLIP_Rings";
-			if (!Clip(mv, "_root", "FLIP_Rings", 31004)) return false;
+			if (!Clip(mv, "_root", "FLIP_Cast", 31005) || !Clip(mv, "_root", "FLIP_Rings", 31004)) return false;
+			Clip(mv, "_root.FLIP_Cast", "b", 1);
+			Set(mv, "_root.FLIP_Cast.blendMode", GV("add"));
+			for (int i = 0; i < kSparks; ++i) {
+				const std::string n = std::format("p{}", i);
+				GV p;
+				if (Clip(mv, "_root.FLIP_Cast", n, 10 + i) && Get(mv, "_root.FLIP_Cast." + n, p)) Dot(p, i % 2 ? g_rings[0].color : 0xF2C060, i % 2 ? g_rings[0].light : 0xFFF0C0, 1.6);
+			}
 			int d = 1;
 			for (auto& ring : g_rings) {
 				ring.last = -1.0;
-				Clip(mv, R, ring.name, d++);
 				const std::string p = R + "." + ring.name;
+				Clip(mv, R, ring.name, d++);
 				Set(mv, p + ".blendMode", GV("add"));
-				GV glow, arr;
-				GV ga[8] = { GV(ring.color), GV(0.9), GV(16.0), GV(16.0), GV(2.4), GV(2.0), GV(false), GV(false) };
-				mv->CreateObject(&glow, "flash.filters.GlowFilter", ga, 8);
-				mv->CreateArray(&arr);
-				arr.PushBack(glow);
-				Set(mv, p + ".filters", arr);
+				for (int k = 0; k < kMotes + 1; ++k) {  // three motes + the spark at the end ("o3")
+					const std::string n = std::format("o{}", k);
+					GV o;
+					if (Clip(mv, p, n, 10 + k) && Get(mv, p + "." + n, o)) Dot(o, ring.color, ring.light, k == kMotes ? 2.4 : 1.6);
+				}
 			}
 			// the level badge: a plain dark disc with a thin rim
 			Clip(mv, R, "lv", 5);
@@ -441,6 +523,7 @@ namespace FlipStatsHud {
 				Call(lv, "endFill");
 			}
 			Holder(mv, R, "lt", 6, -40.0, -15.0, 80.0, 32.0);
+			Holder(mv, R, "gw", 7, -60.0, 24.0, 120.0, 34.0);
 			for (int i = 0; i < kIcons; ++i) {
 				const std::string n = std::format("i{}", i);
 				Clip(mv, R, n, 10 + i);
@@ -453,6 +536,7 @@ namespace FlipStatsHud {
 			for (int i = 0; i < kFx; ++i) Holder(mv, R, std::format("e{}", i), 40 + i, -200.0, 0.0, 400.0, 22.0);
 			for (int i = 0; i < kBuffs; ++i) Holder(mv, R, std::format("b{}", i), 50 + i, -200.0, -22.0, 400.0, 22.0);
 			g_lv.clear();
+			g_gw.clear();
 			g_slow = 0.0;
 			return true;
 		}
@@ -495,6 +579,14 @@ namespace FlipStatsHud {
 				const float v = pc->AsActorValueOwner()->GetActorValue(res[i].av);
 				Text(mv, p, std::format("{} {:.0f}{}", res[i].name, v, res[i].pct ? "%" : ""), 12, res[i].color, "right");
 			}
+			// gold and what you carry, under the level
+			auto* av = pc->AsActorValueOwner();
+			const auto gw = std::format("{} gold<br>{:.0f} / {:.0f}", pc->GetGoldAmount(), av->GetActorValue(RE::ActorValue::kInventoryWeight),
+				av->GetActorValue(RE::ActorValue::kCarryWeight));
+			if (gw != g_gw) {
+				g_gw = gw;
+				Text(mv, R + ".gw", gw, 11, "#E8D9A8");
+			}
 			// harmful effects with their time left under the rings, good ones over them
 			const auto bad = Effects(true, kFx), good = Effects(false, kBuffs);
 			for (int i = 0; i < kFx; ++i) {
@@ -513,43 +605,87 @@ namespace FlipStatsHud {
 			}
 		}
 
+		// sparks from the hand (hx, hy) up into the rings' centre (cx, cy), on a slight curve, and a faint thread along it
+		void Cast(RE::GFxMovieView* mv, bool a_show, float hx, float hy, float cx, float cy, double t, double s) {
+			Set(mv, "_root.FLIP_Cast._visible", GV(a_show));
+			if (!a_show) return;
+			const double mx = (hx + cx) / 2.0 + (cy - hy) * 0.18, my = (hy + cy) / 2.0 - (cx - hx) * 0.18;
+			auto at = [&](double u, double& x, double& y) {
+				x = (1 - u) * (1 - u) * hx + 2 * u * (1 - u) * mx + u * u * cx;
+				y = (1 - u) * (1 - u) * hy + 2 * u * (1 - u) * my + u * u * cy;
+			};
+			GV b;
+			if (Get(mv, "_root.FLIP_Cast.b", b)) {
+				Call(b, "clear");
+				Call(b, "lineStyle", { GV(2.0 * s), GV(g_rings[0].color), GV(22.0 + 10.0 * std::sin(t * 9.0)) });
+				double x, y;
+				at(0.0, x, y);
+				Call(b, "moveTo", { GV(x), GV(y) });
+				for (int k = 1; k <= 10; ++k) {
+					at(k / 10.0 * 0.85, x, y);  // stops short of the badge
+					Call(b, "lineTo", { GV(x), GV(y) });
+				}
+			}
+			for (int i = 0; i < kSparks; ++i) {
+				const double u = std::fmod(t * 0.85 + i / static_cast<double>(kSparks) + 0.37 * std::sin(i * 2.1), 1.0) * 0.85;
+				double x, y;
+				at(u, x, y);
+				const std::string p = std::format("_root.FLIP_Cast.p{}", i);
+				Set(mv, p + "._x", GV(x + 3.0 * s * std::sin(t * 7.0 + i)));
+				Set(mv, p + "._y", GV(y));
+				Set(mv, p + "._alpha", GV(100.0 * std::sin(kPi * u / 0.85)));
+				Set(mv, p + "._xscale", GV(100.0 * s * (0.7 + 0.5 * u)));
+				Set(mv, p + "._yscale", GV(100.0 * s * (0.7 + 0.5 * u)));
+			}
+		}
+
 		void Rings(const Proj& pj, bool a_held) {
 			auto* mv = pj.mv;
 			const std::string R = "_root.FLIP_Rings";
 			GV c;
 			const bool have = Get(mv, R, c);
-			float x = 0, y = 0, px = 0;
+			float hx = 0, hy = 0;
 			bool show = false;
 			if (a_held) {
 				RE::NiAVObject* anchor = Held3D(pj.fp);
 				if (!anchor) anchor = Node(pj.fp, "SHIELD");
-				if (anchor) {
-					const auto ctr = anchor->world.translate + RE::NiPoint3(0, 0, g_ringLift);
-					show = pj.To(ctr, x, y);
-					if (show) px = pj.Px(ctr, g_ringSize, x, y);
-					show = show && px > 1.0f;
-				}
+				show = anchor && pj.To(anchor->world.translate, hx, hy);
 			}
 			if (!have && (!show || !MakeRings(mv))) return;
 			Set(mv, R + "._visible", GV(show));
-			if (!show) return;
-			const double s = std::clamp(px / kR * 100.0, 40.0, 600.0);
+			const double H = pj.rect.bottom - pj.rect.top, W = pj.rect.right - pj.rect.left;
+			const double rp = std::max(20.0, g_ringScreen * H);  // the outer ring's radius on screen
+			const double s = rp / kR;
+			const double x = std::clamp(static_cast<double>(hx), pj.rect.left + rp * 2.2, pj.rect.left + W - rp * 2.2);
+			const double y = std::clamp(static_cast<double>(hy) - rp * 1.45, pj.rect.top + rp * 1.7, pj.rect.top + H - rp * 1.7);
 			const double t = Now();
-			Set(mv, R + "._x", GV(static_cast<double>(x)));
-			Set(mv, R + "._y", GV(static_cast<double>(y)));
-			Set(mv, R + "._xscale", GV(s));
-			Set(mv, R + "._yscale", GV(s));
+			Cast(mv, show, hx, hy, static_cast<float>(x), static_cast<float>(y), t, s);
+			if (!show) return;
+			Set(mv, R + "._x", GV(x));
+			Set(mv, R + "._y", GV(y));
+			Set(mv, R + "._xscale", GV(s * 100.0));
+			Set(mv, R + "._yscale", GV(s * 100.0));
 			for (auto& ring : g_rings) {
 				const double v = Pct(ring.av);
 				const std::string p = R + "." + ring.name;
-				Set(mv, p + "._alpha", GV(82.0 + 18.0 * std::sin(t * 2.0 * kPi * 0.7 + ring.r)));  // a slow shimmer
+				Set(mv, p + "._alpha", GV(85.0 + 15.0 * std::sin(t * 2.0 * kPi * 0.7 + ring.r)));  // a slow shimmer
+				for (int k = 0; k <= kMotes; ++k) {
+					const std::string o = std::format("{}.o{}", p, k);
+					Set(mv, o + "._visible", GV(v > 0.002));
+					if (v <= 0.002) continue;
+					const double u = k == kMotes ? 1.0 : std::fmod(t * (0.16 + 0.05 * k) + k / static_cast<double>(kMotes), 1.0);
+					const double a = u * v * 2.0 * kPi;
+					Set(mv, o + "._x", GV(ring.r * std::sin(a)));
+					Set(mv, o + "._y", GV(-ring.r * std::cos(a)));
+					const double sc = k == kMotes ? 100.0 + 30.0 * std::sin(t * 8.0 + ring.r) : 100.0;
+					Set(mv, o + "._xscale", GV(sc));
+					Set(mv, o + "._yscale", GV(sc));
+					Set(mv, o + "._alpha", GV(k == kMotes ? 100.0 : 100.0 * std::sin(kPi * u)));
+				}
 				if (std::abs(v - ring.last) < 0.003) continue;
 				ring.last = v;
 				GV g;
-				if (!Get(mv, p, g)) continue;
-				Call(g, "clear");
-				Call(g, "lineStyle", { GV(7.0), GV(ring.color), GV(100.0), GV(false), GV("normal"), GV("round"), GV("round") });
-				Arc(g, ring.r, v);
+				if (Get(mv, p, g)) DrawRing(g, ring, v);
 			}
 			const auto lv = std::format("{}", PC()->GetLevel());
 			if (lv != g_lv) {
@@ -686,7 +822,7 @@ namespace FlipStatsHud {
 		// + the shrine blessing chime. The same spell's effect counts again only after 10 s without it (no spam from DoTs).
 		namespace Watch {
 			std::unordered_map<std::uint64_t, double> g_seen;
-			double g_next = 0.0, g_lastScan = 0.0;
+			double g_next = 0.0, g_lastScan = 0.0, g_flash = 0.0;
 			bool g_seeded = false;
 			RE::BGSSoundDescriptorForm *g_bad = nullptr, *g_good = nullptr;
 
@@ -709,9 +845,12 @@ namespace FlipStatsHud {
 				if (!list) return;
 				int bad = 0, good = 0;
 				for (auto* ae : *list) {
-					auto* base = ae ? ae->GetBaseObject() : nullptr;
-					if (!base || ae->duration < 2.0f) continue;
-					if (ae->flags.any(RE::ActiveEffect::Flag::kInactive, RE::ActiveEffect::Flag::kDispelled)) continue;
+					if (!Shown(ae) || ae->duration < 3.0f) continue;  // Dec 11b: only effects the game itself lists, 3 s and longer
+					auto* base = ae->GetBaseObject();
+					if (ae->spell) {
+						const auto ty = ae->spell->GetSpellType();
+						if (ty == RE::MagicSystem::SpellType::kAbility || ty == RE::MagicSystem::SpellType::kDisease) continue;
+					}
 					const std::uint64_t key = (static_cast<std::uint64_t>(ae->spell ? ae->spell->GetFormID() : 0) << 32) | base->GetFormID();
 					const auto it = g_seen.find(key);
 					const bool fresh = it == g_seen.end() || a_now - it->second > 10.0;
@@ -720,6 +859,8 @@ namespace FlipStatsHud {
 				}
 				g_seeded = true;
 				std::erase_if(g_seen, [a_now](const auto& kv) { return a_now - kv.second > 30.0; });
+				if ((bad || good) && a_now - g_flash < 3.0) return;  // one blink per 3 s at most
+				if (bad || good) g_flash = a_now;
 				if (bad) {
 					Edge::Flash(1);
 					Play(g_bad);
@@ -875,9 +1016,10 @@ namespace FlipStatsHud {
 			g_key = static_cast<std::uint32_t>(ini.GetLongValue("StatsHud", "TabKey", 15));
 			g_hold = static_cast<float>(ini.GetDoubleValue("StatsHud", "HoldSeconds", 0.2));
 			g_size = static_cast<float>(ini.GetDoubleValue("StatsHud", "ClockSize", 1.0));
-			g_ringSize = static_cast<float>(ini.GetDoubleValue("StatsHud", "RingSize", 8.0));
-			g_ringLift = static_cast<float>(ini.GetDoubleValue("StatsHud", "RingLift", 4.0));
-			g_dial = static_cast<float>(ini.GetDoubleValue("StatsHud", "DialRing", 0.8));
+			g_ringScreen = static_cast<float>(ini.GetDoubleValue("StatsHud", "RingScreen", 0.09));
+			g_dial = static_cast<float>(ini.GetDoubleValue("StatsHud", "DialRing", 0.95));
+			g_torchRing = static_cast<float>(ini.GetDoubleValue("StatsHud", "TorchRing", 6.0));
+			g_torchDrop = static_cast<float>(ini.GetDoubleValue("StatsHud", "TorchDrop", 4.0));
 			g_fovFix = ini.GetBoolValue("StatsHud", "FovFix", true);
 			g_low = ini.GetBoolValue("LowHealth", "Enabled", true);
 			g_lowAt = static_cast<float>(ini.GetDoubleValue("LowHealth", "LowAt", 0.35));

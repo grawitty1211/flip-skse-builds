@@ -224,7 +224,7 @@ namespace FlipStatsHud {
 		bool MakeClock(RE::GFxMovieView* mv) {
 			if (!Clip(mv, "_root", "FLIP_Clock", 31002)) return false;
 			Holder(mv, "_root.FLIP_Clock", "t", 1, -200.0, -40.0, 400.0, 40.0);  // bottom edge on its clip's origin
-			Set(mv, "_root.FLIP_Clock.t._y", GV(-(kR + 4.0)));
+			Set(mv, "_root.FLIP_Clock.t._y", GV(-(kR * 1.3)));  // Dec 11c: clear of the white band (to 1.2)
 			for (int i = 0; i < kChars; ++i) Holder(mv, "_root.FLIP_Clock", std::format("d{}", i), 10 + i, -20.0, 0.0, 40.0, 30.0);
 			g_time.clear();
 			g_date.clear();
@@ -251,7 +251,7 @@ namespace FlipStatsHud {
 				}
 				total += w[i] + (i ? 1.0 : 0.0);
 			}
-			const double R = kR + 4.0;
+			const double R = kR * 1.3;  // Dec 11c: outside the white band
 			double at = -total / 2.0;
 			for (int i = 0; i < n; ++i) {
 				const double a = (at + w[i] / 2.0) / R;  // 0 = straight down, negative = left

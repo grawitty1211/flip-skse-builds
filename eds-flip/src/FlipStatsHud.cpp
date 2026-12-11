@@ -28,6 +28,9 @@
 // wear it, outlined, filled with the durability HUD's colours and draining from the bottom; shield / weapon by the hands.
 // Dec 11f (user): no figure after all - the durability HUD's own icons in a row right of the rings (fill + colour live,
 // no numbers or letters); the resistances as the resistances widget's own icons next to the rings, numbers left of them.
+// Dec 12 (user crash log: holding Tab while the eyes opened after a load -> GetGoldAmount in Slow walked the inventory on
+// the HUD's UI job thread while the main thread was adding / equipping the sigil): everything that walks the inventory or
+// the active-effect list now runs on the main thread (an SKSE task every 0.25 s) into a snapshot the HUD only reads.
 // Native.ini [StatsHud]: Enabled (1), EnemyHealth (0), TabKey (15, 0 = no hold), HoldSeconds (0.2), ClockSize (1.0),
 // RingScreen (0.09 = outer ring radius / screen height), DialRing (1.2: the compass band's outer edge x the compass's size;
 // inner edge 1.05), TorchRing (6 world units), TorchDrop (0 units below the fire's base), FovFix (1); [LowHealth] Enabled (1), LowAt (0.35), Muffle (1).
@@ -36,6 +39,8 @@
 #include "ItemData/ItemStack.h"  // EDS: the item's SkyUI icon label
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <mutex>
 #include <cctype>
 #include <initializer_list>
 #include <chrono>
@@ -503,7 +508,7 @@ namespace FlipStatsHud {
 		// left (once per temper level, then the real durability). While the sigil is up: the piece it took the place of.
 		constexpr int kIcons = 6;
 		constexpr double kIconSize = 18.0;
-		struct IconState { std::string src, key; bool fit = false; };
+		struct IconState { std::string src, key, id, isrc, ilabel; bool fit = false; };
 		IconState g_icons[kIcons];
 
 		bool TwoHanded(RE::TESForm* a_f) {
@@ -563,10 +568,12 @@ namespace FlipStatsHud {
 			if (col.IsObject()) col.Invoke("setRGB", nullptr, &arg, 1);
 		}
 
-		void Icons(RE::GFxMovieView* mv) {
+		// one worn piece, read on the main thread (Gather below)
+		struct Piece { RE::TESForm* form = nullptr; double val = 100.0; bool brk = false; std::string label; };
+
+		void Icons(RE::GFxMovieView* mv, const std::vector<Piece>& a_pieces) {
 			static constexpr std::uint32_t kTiers[7] = { 0x9E3B36, 0xE0782E, 0xE8CF3A, 0x5DBB45, 0x3D7BE0, 0xF2F2F2, 0xB262E6 };  // durability HUD v6
-			auto worn = Worn();
-			const int n = std::min(static_cast<int>(worn.size()), kIcons);
+			const int n = std::min(static_cast<int>(a_pieces.size()), kIcons);
 			GV inj;
 			const bool haveInj = mv->GetVariable(&inj, "_global.skse.plugins.InventoryInjector") && inj.IsObject();
 			for (int i = 0; i < kIcons; ++i) {
@@ -576,37 +583,39 @@ namespace FlipStatsHud {
 					Set(mv, p + "._visible", GV(false));
 					continue;
 				}
-				FoundEquipData& e = worn[i];
+				const Piece& pc = a_pieces[i];
 				const double a = (90.0 + (i - (n - 1) / 2.0) * 22.0) * kPi / 180.0, r = kOut + 22.0;  // centred on 3 o'clock
 				Set(mv, p + "._x", GV(r * std::sin(a) - kIconSize / 2.0));
 				Set(mv, p + "._y", GV(-r * std::cos(a) - kIconSize / 2.0));
 				// the colour and the fill, as the durability HUD gets them
-				double val = 100.0;
-				bool brk = false;
-				if (e.objectData) {
-					val = std::max(std::round((e.GetItemHealthForWidget() - Degredation::kMinHealth) * 1000.0), 0.0);
-					auto* set = Settings::GetSingleton();
-					brk = set->GetBreakChance(e.baseForm) != 0.0 && val <= set->ED_BreakThreshold && e.CanBreak();
-				}
-				const int tier = std::clamp(static_cast<int>(std::floor((val - 100.0) / (2000.0 / 7.0))), 0, 6);
-				const double col = static_cast<double>(brk ? Settings::GetSingleton()->ED_Color_Broken : kTiers[tier]);
-				double v = val;
+				const int tier = std::clamp(static_cast<int>(std::floor((pc.val - 100.0) / (2000.0 / 7.0))), 0, 6);
+				const double col = static_cast<double>(pc.brk ? Settings::GetSingleton()->ED_Color_Broken : kTiers[tier]);
+				double v = pc.val;
 				while (v > 100.0) v -= 100.0;  // tempered: drains once per temper level
 				const double frac = std::clamp(v / 100.0, 0.0, 1.0);
-				// the icon: SkyUI's label, then whatever Inventory Injector sets for this item
-				I4Data::Items::ItemStack stack{ &e };
-				const char* lab = stack.GetData().iconLabel.value;
-				std::string label = lab && *lab ? lab : "default_armor", src = "skyui/icons_item_psychosteve.swf";
-				if (haveInj) {
-					GV data = stack.BuildDataObject(mv), m;
-					inj.Invoke("ProcessEntry", nullptr, &data, 1);
-					if (data.GetMember("iconSource", &m) && m.IsString() && *m.GetString()) src = m.GetString();
-					if (data.GetMember("iconLabel", &m) && m.IsString() && *m.GetString()) label = m.GetString();
+				// the icon: SkyUI's label, then whatever Inventory Injector sets for this item - asked only when the piece
+				// changes, from the form alone (no inventory data touched here)
+				const auto id = std::format("{}|{}", static_cast<const void*>(pc.form), pc.label);
+				if (id != st.id) {
+					st.id = id;
+					st.isrc = "skyui/icons_item_psychosteve.swf";
+					st.ilabel = pc.label;
+					if (haveInj) {
+						FoundEquipData fe(pc.form, nullptr);
+						I4Data::Items::ItemStack stack{ &fe };
+						GV data = stack.BuildDataObject(mv), m;
+						inj.Invoke("ProcessEntry", nullptr, &data, 1);
+						if (data.GetMember("iconSource", &m) && m.IsString() && *m.GetString()) st.isrc = m.GetString();
+						if (data.GetMember("iconLabel", &m) && m.IsString() && *m.GetString()) st.ilabel = m.GetString();
+					}
 				}
+				const std::string src = st.isrc, label = st.ilabel;
 				GV slot, b, f, mk;
 				if (!Get(mv, p, slot) || !Get(mv, p + ".b", b) || !Get(mv, p + ".f", f) || !Get(mv, p + ".m", mk)) continue;
 				if (src != st.src) {  // (re)load both copies; they are measured on the next pass, once they are in
-					st = IconState{ src };
+					st.src = src;
+					st.key.clear();
+					st.fit = false;
 					Call(b, "loadMovie", { GV(src.c_str()) });
 					Call(f, "loadMovie", { GV(src.c_str()) });
 					Set(mv, p + "._visible", GV(false));
@@ -699,6 +708,47 @@ namespace FlipStatsHud {
 				Set(mv, p + "._xscale", GV(kResScale));
 				Set(mv, p + "._yscale", GV(kResScale));
 			}
+		}
+
+		// ---- the snapshot (Dec 12): filled on the main thread, read by the HUD -------------------------------------------
+		struct Snap {
+			std::vector<Piece> pieces;
+			std::vector<std::string> bad, good;
+			float res[kRes]{};
+			std::int32_t gold = 0;
+			float weight = 0.0f, carry = 0.0f;
+			bool ready = false;
+		};
+		std::mutex g_snapLock;
+		Snap g_snap;
+		std::atomic<bool> g_taskQueued{ false };
+
+		void Gather() {
+			auto* pc = PC();
+			if (!pc) return;
+			Snap s;
+			for (auto& e : Worn()) {
+				Piece p{ e.baseForm };
+				if (e.objectData) {
+					p.val = std::max(std::round((e.GetItemHealthForWidget() - Degredation::kMinHealth) * 1000.0), 0.0);
+					auto* set = Settings::GetSingleton();
+					p.brk = set->GetBreakChance(e.baseForm) != 0.0 && p.val <= set->ED_BreakThreshold && e.CanBreak();
+				}
+				I4Data::Items::ItemStack stack{ &e };
+				const char* lab = stack.GetData().iconLabel.value;
+				p.label = lab && *lab ? lab : "default_armor";
+				s.pieces.push_back(std::move(p));
+			}
+			auto* av = pc->AsActorValueOwner();
+			for (int i = 0; i < kRes; ++i) s.res[i] = av->GetActorValue(kResist[i].av);
+			s.gold = pc->GetGoldAmount();
+			s.weight = av->GetActorValue(RE::ActorValue::kInventoryWeight);
+			s.carry = av->GetActorValue(RE::ActorValue::kCarryWeight);
+			s.bad = Effects(true, kFx);
+			s.good = Effects(false, kBuffs);
+			s.ready = true;
+			std::scoped_lock l(g_snapLock);
+			g_snap = std::move(s);
 		}
 
 		void DrawRing(GV& g, const Ring& a_r, double a_v) {
@@ -798,8 +848,13 @@ namespace FlipStatsHud {
 
 		void Slow(RE::GFxMovieView* mv) {
 			const std::string R = "_root.FLIP_Rings";
-			auto* pc = PC();
-			Icons(mv);
+			Snap sn;
+			{
+				std::scoped_lock l(g_snapLock);
+				if (!g_snap.ready) return;
+				sn = g_snap;
+			}
+			Icons(mv, sn.pieces);
 			// resistances: the number right-aligned just left of its icon
 			for (int i = 0; i < kRes; ++i) {
 				const std::string p = std::format("{}.r{}", R, i);
@@ -807,20 +862,19 @@ namespace FlipStatsHud {
 				ResPos(i, x, y);
 				Set(mv, p + "._x", GV(x - 12.0));
 				Set(mv, p + "._y", GV(y));
-				const float v = pc->AsActorValueOwner()->GetActorValue(kResist[i].av);
-				Text(mv, p, std::format("{:.0f}{}", v, kResist[i].pct ? "%" : ""), 12, kWhite, "right");
+				Text(mv, p, std::format("{:.0f}{}", sn.res[i], kResist[i].pct ? "%" : ""), 12, kWhite, "right");
 			}
 			// gold and what you carry, next to their icons under the rings
-			auto* av = pc->AsActorValueOwner();
-			const auto gold = std::format("{}", pc->GetGoldAmount());
-			const auto wt = std::format("{:.0f} / {:.0f}", av->GetActorValue(RE::ActorValue::kInventoryWeight), av->GetActorValue(RE::ActorValue::kCarryWeight));
+			const auto gold = std::format("{}", sn.gold);
+			const auto wt = std::format("{:.0f} / {:.0f}", sn.weight, sn.carry);
 			if (gold + "|" + wt != g_gw) {
 				g_gw = gold + "|" + wt;
 				Text(mv, R + ".gt", gold, 11, kWhite, "left");
 				Text(mv, R + ".wt", wt, 11, kWhite, "left");
 			}
 			// harmful effects with their time left under the rings, good ones over them
-			const auto bad = Effects(true, kFx), good = Effects(false, kBuffs);
+			const auto& bad = sn.bad;
+			const auto& good = sn.good;
 			for (int i = 0; i < kFx; ++i) {
 				const std::string p = std::format("{}.e{}", R, i);
 				Set(mv, p + "._visible", GV(i < static_cast<int>(bad.size())));
@@ -1117,7 +1171,15 @@ namespace FlipStatsHud {
 				const double now = Now();
 				Hide(mv, rings, now);
 				Edge::Tick(mv, now);
-				Watch::Tick(now);
+				static double nextTask = 0.0;
+				if (now >= nextTask && !g_taskQueued.exchange(true)) {  // the list-walking work, on the main thread
+					nextTask = now + 0.25;
+					SKSE::GetTaskInterface()->AddTask([rings] {
+						g_taskQueued = false;
+						Watch::Tick(Now());
+						if (rings) Gather();
+					});
+				}
 				const Proj pj = MakeProj(mv);
 				Rings(pj, rings);
 				Clock(pj, left && left == g_compass);

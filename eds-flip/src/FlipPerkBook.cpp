@@ -1,4 +1,8 @@
 // FlipPerkBook (Dec 10, user): the skills menu on parchment, flat, in place of the 3D star menu.
+// v24 (Dec 11, user: "the shadows don't draw at all and the size increase isn't looking good, the glow is the better
+// option, for every menu"): no pop and no shadow anywhere. A hovered perk's glow fades in under its pictures and over the
+// thick outline (the v21 layers); a hovered level-up banner / attribute / YES / NO gets a soft warm glow round it
+// (lvl/glow_*.dds in its 'gl' holder). The perks it opens keep their faint white fill; the level-up icons keep their sway.
 // v23 (Dec 11, user: stuck on "Raise Health?" - while the game's box is open our window gets no mouse, so YES never
 // lit up): our card asks first, while the mouse still reaches us; YES sends the choice and the game's box that follows is
 // answered yes at once, unseen (it shows itself if it can't be pressed). YES / NO are narrower (190 x 70 at the card's scale).
@@ -769,21 +773,6 @@ namespace FlipPerkTree {
 					}
 				}
 			}
-			// v22: how a hovered perk / level-up banner rises (pop.txt can retune it)
-			struct PopK
-			{
-				double grow, d0, d1, b0, b1, a0, a1;   // size gain at the top; shadow distance, blur (px), alpha: from just lifted to fully up
-			};
-			std::array<PopK, 2> g_popK{ { { 0.05, 1.0, 8.0, 2.0, 11.0, 0.55, 0.3 }, { 0.035, 1.0, 6.0, 2.0, 9.0, 0.5, 0.3 } } };   // perk, level-up card
-			void PopRead() {
-				std::ifstream f("Data/Interface/FLIP_PerkBook/pop.txt");
-				for (std::string line; f && std::getline(f, line);) {
-					std::istringstream ss(line);
-					std::string        k;
-					PopK               v{};
-					if (ss >> k >> v.grow >> v.d0 >> v.d1 >> v.b0 >> v.b1 >> v.a0 >> v.a1) g_popK[k == "card" ? 1 : 0] = v;
-				}
-			}
 			double Ease(double u) { return u * u * (3.0 - 2.0 * u); }
 			// v22: a clip drawn plain white through an AS2 Color (the faint fill of a perk the hovered one opens)
 			void White(RE::GFxMovieView* a_mv, const std::string& a_path) {
@@ -809,10 +798,9 @@ namespace FlipPerkTree {
 						SetBool(a_mv, p + ".c._visible", i.owned > 0);
 						SetBool(a_mv, p + ".g._visible", i.owned == 0 && avail);
 						SetBool(a_mv, "_root.pageTree.sw2.art.ed.e" + j + "._visible", i.owned == 0);
-						SetBool(a_mv, hl + "._visible", false);   // v22: no glows (the hovered one pops out, Pop)
-						const bool white = (linked && !hov && i.owned == 0) || (hov && i.owned == 0 && !avail);   // the perks it opens; a locked hovered one gets a little body
+						const bool white = linked && !hov && i.owned == 0;   // v22: the perks it opens, faint white (the hovered one glows: Pop)
 						SetBool(a_mv, p + ".w._visible", white);
-						if (white) SetNum(a_mv, p + ".w._alpha", hov ? 25.0 : 45.0);
+						if (white) SetNum(a_mv, p + ".w._alpha", 45.0);
 						continue;
 					}
 					if (g_defs[k].key.empty()) {
@@ -883,7 +871,6 @@ namespace FlipPerkTree {
 				if (!a_mv->GetVariable(&sw, "_root.pageTree.sw2") || !sw.IsDisplayObject()) return;
 				g_artBuilt = a_av;
 				g_pop.clear();   // v22
-				PopRead();
 				for (const char* c : { "lvA", "lvB", "lvM", "base" }) SetBool(a_mv, std::string("_root.pageTree.sw2.") + c + "._visible", false);
 				for (auto& s : Sword()) SetBool(a_mv, std::string("_root.pageTree.sw2.p_") + s.key + "._visible", false);   // the old sword
 				auto mc = [](RE::GFxValue& a_parent, const std::string& a_name, double a_depth) {
@@ -926,6 +913,7 @@ namespace FlipPerkTree {
 						White(a_mv, "_root.pageTree.sw2.art.p" + n + ".w");
 					}
 					if (ed.IsDisplayObject()) pic(ed, "e" + n, 1.0 + j, s.ex0, s.ey0, t->eS, "e" + n + ".dds", true);
+					if (hl.IsDisplayObject()) pic(hl, "h" + n, 1.0 + j, s.hx0, s.hy0, t->hS, "h" + n + ".dds", false);   // v24: the hover glows again
 				}
 				if (t->otiles.empty()) pic(art, "ol", 1.0, 0.0, 0.0, 2.0, "ol.dds", true);
 				else if (RE::GFxValue ol = mc(art, "ol", 1.0); ol.IsDisplayObject())   // v18: square tiles of one picture
@@ -946,25 +934,7 @@ namespace FlipPerkTree {
 				}
 				logger::info("FlipPerkBook: art built for skill {} ({} sections)", a_av, t->secs.size());
 			}
-			// v22 (user): the hovered perk pops out of the page: a little bigger, over the others, with a soft shadow down-left
-			// (the light comes from the top right) that slides out, blurs and fades as it rises
-			bool   g_shadowOk = true;
-			void   Shadow(RE::GFxMovieView* a_mv, RE::GFxValue& a_clip, double e, const PopK& k) {
-				RE::GFxValue arr;
-				a_mv->CreateArray(&arr);
-				if (e > 0.001 && g_shadowOk) {   // (it fades in over the first fifth of the rise: no dark edge popping up)
-					const double d = k.d0 + (k.d1 - k.d0) * e, bl = k.b0 + (k.b1 - k.b0) * e, al = (k.a0 + (k.a1 - k.a0) * e) * (std::min)(1.0, e * 5.0);
-					RE::GFxValue f, args[8]{ RE::GFxValue(d), RE::GFxValue(135.0), RE::GFxValue(static_cast<double>(0x1E140A)), RE::GFxValue(al), RE::GFxValue(bl),
-						RE::GFxValue(bl), RE::GFxValue(1.0), RE::GFxValue(2.0) };
-					a_mv->CreateObject(&f, "flash.filters.DropShadowFilter", args, 8);
-					if (f.IsObject()) arr.PushBack(f);
-					else {
-						g_shadowOk = false;
-						logger::warn("FlipPerkBook: no DropShadowFilter - the popped perk has no shadow");
-					}
-				}
-				a_clip.SetMember("filters", arr);
-			}
+			// v24: the hovered perk's glow fades in (0.18 s) and out (0.22 s), under its pictures and over the thick outline
 			void Pop(RE::GFxMovieView* a_mv, double a_dt) {
 				const auto* t = IsArt(g_tree) && g_artBuilt == g_tree ? Art(g_tree) : nullptr;
 				if (!t) return;
@@ -974,23 +944,9 @@ namespace FlipPerkTree {
 					const double want = j == hot ? 1.0 : 0.0, was = g_pop[j];
 					if (was == want) continue;
 					g_pop[j] = want > was ? (std::min)(want, was + a_dt / 0.18) : (std::max)(want, was - a_dt / 0.22);
-					const double u = g_pop[j], e = Ease(u), s = 1.0 + g_popK[0].grow * e;
-					const auto&  sec = t->secs[j];
-					const std::string n = std::to_string(j), ep = "_root.pageTree.sw2.art.ed.e" + n, pp = "_root.pageTree.sw2.art.p" + n;
-					RE::GFxValue      p;
-					if (a_mv->GetVariable(&p, pp.c_str()) && p.IsDisplayObject()) {   // the pictures, scaled round the section's middle
-						p.SetMember("_xscale", RE::GFxValue(s * 100.0));
-						p.SetMember("_yscale", RE::GFxValue(s * 100.0));
-						p.SetMember("_x", RE::GFxValue(sec.mx * (1.0 - s)));
-						p.SetMember("_y", RE::GFxValue(sec.my * (1.0 - s)));
-						RE::GFxValue dp(u > 0.0 ? (j == hot ? 700.0 : 600.0 + j) : 10.0 + j);   // over the others while it is up
-						p.Invoke("swapDepths", nullptr, &dp, 1);
-						Shadow(a_mv, p, e, g_popK[0]);
-					}
-					SetNum(a_mv, ep + "._x", sec.mx + (sec.ex0 - sec.mx) * s);   // its borders with it
-					SetNum(a_mv, ep + "._y", sec.my + (sec.ey0 - sec.my) * s);
-					SetNum(a_mv, ep + "._xscale", t->eS * 100.0 * s);
-					SetNum(a_mv, ep + "._yscale", t->eS * 100.0 * s);
+					const std::string h = "_root.pageTree.sw2.art.hl.h" + std::to_string(j);
+					SetBool(a_mv, h + "._visible", g_pop[j] > 0.0);
+					SetNum(a_mv, h + "._alpha", 100.0 * Ease(g_pop[j]));
 				}
 			}
 			// the section under the mouse (art trees, whole tree in view): the hover map, through sw2's resting transform
@@ -1642,13 +1598,15 @@ namespace FlipPerkTree {
 					g_clicks = 0;
 					g_lp.fill(0.0);
 					g_lb.fill(0.0);
-					PopRead();
 					ReadBase();
 					if (auto* gs = RE::GameSettingCollection::GetSingleton())
 						if (auto* st = gs->GetSetting("iAVDhmsLevelUp")) g_gain = st->GetSInt();
 					Load(a_mv, "_root.card.i", "FLIP_PerkBook/lvl/card.dds");
 					Load(a_mv, "_root.cf.bg.i", "FLIP_PerkBook/lvl/confirm.dds");   // v20
-					for (const char* b : { "y", "n" }) Load(a_mv, std::string("_root.cf.") + b + ".bg.i", "FLIP_PerkBook/lvl/btn.dds");
+					for (const char* b : { "y", "n" }) {
+						Load(a_mv, std::string("_root.cf.") + b + ".bg.i", "FLIP_PerkBook/lvl/btn.dds");
+						Load(a_mv, std::string("_root.cf.") + b + ".gl.i", "FLIP_PerkBook/lvl/glow_n.dds");   // v24
+					}
 					Set(a_mv, "_root.cf.y.tx.htmlText", "YES");
 					Set(a_mv, "_root.cf.n.tx.htmlText", "NO");
 					SetBool(a_mv, "_root.cf._visible", false);
@@ -1656,11 +1614,13 @@ namespace FlipPerkTree {
 					for (int i = 0; i < 18; ++i) {
 						const std::string b = "_root.b" + std::to_string(i);
 						Load(a_mv, b + ".bg.i", "FLIP_PerkBook/lvl/banner.dds");
+						Load(a_mv, b + ".gl.i", "FLIP_PerkBook/lvl/glow_b.dds");   // v24
 						Load(a_mv, b + ".ic.i", "FLIP_PerkBook/art/" + std::to_string(kOrder[i]) + "/icon_solid.dds");
 					}
 					const std::array<const char*, 3> names{ "HEALTH", "MAGICKA", "STAMINA" };
 					for (int a = 0; a < 3; ++a) {
 						Load(a_mv, "_root.a" + std::to_string(a) + ".bg.i", "FLIP_PerkBook/lvl/attr.dds");
+						Load(a_mv, "_root.a" + std::to_string(a) + ".gl.i", "FLIP_PerkBook/lvl/glow_a.dds");   // v24
 						Load(a_mv, "_root.a" + std::to_string(a) + ".ic.i", "FLIP_PerkBook/lvl/potion" + std::to_string(kAttr[a]) + ".dds");   // v22
 						Set(a_mv, "_root.a" + std::to_string(a) + ".tx.htmlText", std::string(names[kAttr[a]]) + "  +" + std::to_string(g_gain));
 					}
@@ -1680,9 +1640,9 @@ namespace FlipPerkTree {
 				}
 				int Hit(double x, double y, int& a_part) {   // banner (0..17, part 1 minus, 2 plus) or attribute (100+)
 					a_part = 0;
-					for (int i = 0; i < 18; ++i) {   // (v22: through the banner's rise, so - and + stay where they are drawn)
+					for (int i = 0; i < 18; ++i) {
 						const auto [bx, by] = Pos(i);
-						const double s = 1.0 + g_popK[1].grow * Ease(g_lp[i]), lx = (x - bx - kBW / 2) / s + kBW / 2, ly = (y - by - kBH / 2) / s + kBH / 2;
+						const double lx = x - bx, ly = y - by;
 						if (lx < 0 || ly < 0 || lx > kBW || ly > kBH) continue;
 						if (std::abs(ly - kBH / 2) < 32) {
 							if (std::abs(lx - 214) < 24) a_part = 1;
@@ -1692,7 +1652,7 @@ namespace FlipPerkTree {
 					}
 					for (int a = 0; a < 3; ++a) {
 						const auto [ax, ay] = APos(a);
-						const double s = 1.0 + g_popK[1].grow * Ease(g_lp[18 + a]), lx = (x - ax - kAW / 2) / s + kAW / 2, ly = (y - ay - kAH / 2) / s + kAH / 2;
+						const double lx = x - ax, ly = y - ay;
 						if (lx >= 0 && ly >= 0 && lx <= kAW && ly <= kAH) return 100 + a;
 					}
 					return -1;
@@ -1729,9 +1689,8 @@ namespace FlipPerkTree {
 					Set(a_mv, "_root.tInfo.htmlText", info);
 					Set(a_mv, "_root.tHint.htmlText", g_ready || g_done ? "Spend your points, then pick what grows: that finishes the level-up" : "Checking your skills...");
 				}
-				// v22 (user): the hovered banner / attribute rises off the card like a hovered perk (bigger, a soft shadow down-left)
-				// and its icon sways a little while hovered (as on the skills page), easing back after; small enough that the
-				// pointer stays on the - / + it was on (Hit follows the rise)
+				// v22 (user): the hovered banner / attribute's icon sways a little while hovered (as on the skills page), easing
+				// back after; v24: it glows (no rise, no shadow)
 				void Pop(RE::GFxMovieView* a_mv) {
 					const double now = Now(), dt = std::clamp(now - g_lt, 0.0, 0.1);
 					g_lt = now;
@@ -1743,20 +1702,8 @@ namespace FlipPerkTree {
 						u = on ? (std::min)(1.0, u + dt / 0.18) : (std::max)(0.0, u - dt / 0.22);
 						b += ((on ? 1.0 : 0.0) - b) * (std::min)(1.0, dt * 6.0);
 						if (!on && b < 0.002) b = 0.0;
-						const auto [x0, y0] = i < 18 ? Pos(i) : APos(i - 18);
-						const double      w = i < 18 ? kBW : kAW, h = i < 18 ? kBH : kAH;
 						const std::string c = i < 18 ? "_root.b" + std::to_string(i) : "_root.a" + std::to_string(i - 18);
-						if (u != u0) {
-							const double e = Ease(u), s = 1.0 + g_popK[1].grow * e;
-							RE::GFxValue v;
-							if (a_mv->GetVariable(&v, c.c_str()) && v.IsDisplayObject()) {
-								v.SetMember("_x", RE::GFxValue(x0 + w / 2 * (1.0 - s)));
-								v.SetMember("_y", RE::GFxValue(y0 + h / 2 * (1.0 - s)));
-								v.SetMember("_xscale", RE::GFxValue(100.0 * s));
-								v.SetMember("_yscale", RE::GFxValue(100.0 * s));
-								Shadow(a_mv, v, e, g_popK[1]);
-							}
-						}
+						if (u != u0) SetNum(a_mv, c + ".gl._alpha", 100.0 * Ease(u));   // v24: the glow round it
 						if (b > 0.0 || b0 > 0.0) {   // the icon (152 px at half size, top-left at 14,6 / 8,8) turns and bobs round its middle
 							const double cx = i < 18 ? 52.0 : 46.0, cy = i < 18 ? 44.0 : 46.0, th = 2.5 * b * std::sin(now * 1.7), r = th * 0.017453292519943295,
 										 k = 0.5 * (1.0 + 0.06 * b), dy = 2.5 * b * std::sin(now * 2.6);
@@ -1822,7 +1769,7 @@ namespace FlipPerkTree {
 					g_conf = a_on;
 					g_confH = -1;
 					SetBool(a_mv, "_root.cf._visible", a_on);
-					for (const char* b : { "y", "n" }) SetNum(a_mv, std::string("_root.cf.") + b + ".rim._alpha", 0.0);
+					for (const char* b : { "y", "n" }) SetNum(a_mv, std::string("_root.cf.") + b + ".gl._alpha", 0.0);
 					if (!a_on) return;
 					const std::array<const char*, 3> n{ "HEALTH", "MAGICKA", "STAMINA" };
 					Set(a_mv, "_root.cf.tq.htmlText", std::string("Raise ") + n[g_pickA] + " by " + std::to_string(g_gain) + "?");
@@ -1880,8 +1827,8 @@ namespace FlipPerkTree {
 						}
 						if (ch != g_confH) {
 							g_confH = ch;
-							SetNum(mv, "_root.cf.y.rim._alpha", ch == 0 ? 100.0 : 0.0);
-							SetNum(mv, "_root.cf.n.rim._alpha", ch == 1 ? 100.0 : 0.0);
+							SetNum(mv, "_root.cf.y.gl._alpha", ch == 0 ? 100.0 : 0.0);
+							SetNum(mv, "_root.cf.n.gl._alpha", ch == 1 ? 100.0 : 0.0);
 							if (ch >= 0) Play(Snd::kFocus);
 						}
 						if (g_clicks.exchange(0) > 0 && ch >= 0) {

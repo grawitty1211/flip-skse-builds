@@ -1,0 +1,115 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index 9d6476f..2bdc9f1 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -3642,6 +3642,11 @@ namespace FlipTrophy {
+ //  - Fish grabbed by hand (pond critters, Pick Up Radius sweeps) spoil like harvested herbs (Empty Larders' rule: 75%
+ //    at Alchemy 15 or below, falling to 0 at 70), silently. Native.ini [Fish]: "0xID~Plugin = price" (0 = a fish
+ //    that's never sold).
++//  - Dec 11 (user: catching fish by hand and catching insects should work 1 time in 20, the rest of the time nothing):
++//    a fish or an insect (moth / butterfly wings, torchbug thorax, bee, dartwings) that comes from a critter you (or a
++//    Pick Up Radius sweep) just activated is kept only HandKeep % of the time (Native.ini [Fish], default 5), else taken
++//    back silently. Skill no longer matters. "Just activated" = an activator within the last 10 s (critter scripts lag),
++//    so loose items picked up off a shelf or the ground are never touched.
+ // =====================================================================================================================
+ namespace FlipFish {
+ 	namespace {
+@@ -3658,6 +3663,9 @@ namespace FlipFish {
+ 		std::array<RE::TESTopic*, 5> g_topics{};   // Hunting Permits' list lines (FLIP_FishPick0-4), named per vendor
+ 		std::array<RE::TESGlobal*, 5> g_slots{};   // FLIP_FishSlot0-4 (0x875+): 1 = you carry that one
+ 		RE::FormID g_preview = 0;                  // Fishing Preview's FishingPreviewActorRef (the catch's gift menu)
++		float g_handKeep = 5.f;                    // % of hand catches (fish, insects) that you keep
++		std::unordered_set<RE::FormID> g_insects;  // the ingredients the insect critters give
++		std::chrono::steady_clock::time_point g_actiAt{};   // the last activator (critter) you activated
+ 		std::chrono::steady_clock::time_point g_catchUntil{};
+ 		bool RecentCatch() { return std::chrono::steady_clock::now() < g_catchUntil; }
+ 		void MarkCatch() { g_catchUntil = std::chrono::steady_clock::now() + std::chrono::seconds(6); }
+@@ -3718,12 +3726,7 @@ namespace FlipFish {
+ 				if (auto* w = a_pc->GetEquippedObject(left); w && g_rods->HasForm(w)) return true;
+ 			return false;
+ 		}
+-		float SpoilChance(RE::PlayerCharacter* a_pc) {   // Empty Larders v6 SpoilChance
+-			const float a = a_pc->AsActorValueOwner()->GetBaseActorValue(RE::ActorValue::kAlchemy);
+-			if (a >= 70.f) return 0.f;
+-			if (a <= 15.f) return 75.f;
+-			return 75.f * (70.f - a) / 55.f;
+-		}
++		bool CritterJustNow() { return std::chrono::steady_clock::now() - g_actiAt < std::chrono::seconds(10); }
+ 		bool AnyMenu() {
+ 			auto* ui = RE::UI::GetSingleton();
+ 			return ui->GameIsPaused() || ui->IsMenuOpen(RE::BarterMenu::MENU_NAME) || ui->IsMenuOpen(RE::ContainerMenu::MENU_NAME) ||
+@@ -3772,13 +3775,20 @@ namespace FlipFish {
+ 		class Sink :
+ 			public RE::BSTEventSink<RE::TESContainerChangedEvent>,
+ 			public RE::BSTEventSink<SKSE::CrosshairRefEvent>,
+-			public RE::BSTEventSink<RE::MenuOpenCloseEvent>
++			public RE::BSTEventSink<RE::MenuOpenCloseEvent>,
++			public RE::BSTEventSink<RE::TESActivateEvent>
+ 		{
+ 		public:
+ 			static Sink* Get() { static Sink s; return &s; }
++			Ctl ProcessEvent(const RE::TESActivateEvent* e, RE::BSTEventSource<RE::TESActivateEvent>*) override {
++				if (e && e->objectActivated && e->actionRef && e->actionRef->IsPlayerRef())
++					if (auto* b = e->objectActivated->GetBaseObject(); b && b->Is(RE::FormType::Activator)) g_actiAt = std::chrono::steady_clock::now();
++				return Ctl::kContinue;
++			}
+ 			Ctl ProcessEvent(const RE::TESContainerChangedEvent* e, RE::BSTEventSource<RE::TESContainerChangedEvent>*) override {
+ 				if (!e || e->itemCount <= 0) return Ctl::kContinue;
+ 				const bool fish = g_price.contains(e->baseObj);
++				const bool bug = g_insects.contains(e->baseObj);
+ 				// Dec 9b: Fishing Preview hands the catch over in a gift menu (its actor -> you): that's a rod catch
+ 				if (g_preview && e->oldContainer == g_preview && e->newContainer == 0x14) {
+ 					MarkCatch();
+@@ -3808,7 +3818,8 @@ namespace FlipFish {
+ 				}
+ 				const RE::FormID base = e->baseObj;
+ 				const std::int32_t n = e->itemCount;
+-				SKSE::GetTaskInterface()->AddTask([base, n, fish] {
++				const bool hand = (fish || bug) && CritterJustNow();
++				SKSE::GetTaskInterface()->AddTask([base, n, fish, hand] {
+ 					auto* pc = PC();
+ 					auto* obj = RE::TESForm::LookupByID<RE::TESBoundObject>(base);
+ 					if (!pc || !obj) return;
+@@ -3821,13 +3832,12 @@ namespace FlipFish {
+ 						Sweep(base);
+ 					} else if (AnyMenu() || RodOut(pc)) {
+ 						return;   // not grabbed by hand
+-					} else if (fish) {
++					} else if (hand) {
+ 						static std::mt19937 rng{ std::random_device{}() };
+ 						const float roll = std::uniform_real_distribution<float>(0.f, 100.f)(rng);
+-						if (roll < SpoilChance(pc)) {
+-							pc->RemoveItem(obj, n, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
+-							logger::info("FlipFish: {} x{} grabbed by hand spoiled (roll {:.0f})", obj->GetName(), n, roll);
+-						}
++						const bool keep = roll < g_handKeep;
++						if (!keep) pc->RemoveItem(obj, n, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
++						logger::info("FlipFish: {} x{} caught by hand: {} (roll {:.0f}, keep {:.0f}%)", obj->GetName(), n, keep ? "kept" : "got away", roll, g_handKeep);
+ 					}
+ 				});
+ 				return Ctl::kContinue;
+@@ -3949,6 +3959,12 @@ namespace FlipFish {
+ 		g_mult = static_cast<float>(ini.GetDoubleValue("Fish", "CatchMult", 3.0));
+ 		g_bonus = static_cast<float>(ini.GetDoubleValue("Fish", "BonusMult", 3.0));
+ 		g_kinds = static_cast<int>(ini.GetLongValue("Fish", "SellKinds", 5));
++		g_handKeep = static_cast<float>(ini.GetDoubleValue("Fish", "HandKeep", 5.0));
++		// the vanilla insect critters' ingredients (critterMoth / FireFly / critterdragonfly lootables)
++		for (auto [id, plug] : std::initializer_list<std::pair<RE::FormID, const char*>>{ { 0x727DE, "Skyrim.esm" }, { 0x727DF, "Skyrim.esm" },
++				 { 0x727E0, "Skyrim.esm" }, { 0x4DA73, "Skyrim.esm" }, { 0xA9195, "Skyrim.esm" }, { 0xBB956, "Skyrim.esm" }, { 0xE4F0C, "Skyrim.esm" },
++				 { 0x59BA, "Dawnguard.esm" } })
++			if (auto* f = RE::TESDataHandler::GetSingleton()->LookupForm(id, plug)) g_insects.insert(f->GetFormID());
+ 		CSimpleIniA::TNamesDepend keys;
+ 		ini.GetAllKeys("Fish", keys);
+ 		keys.sort(CSimpleIniA::Entry::LoadOrder());
+@@ -3972,8 +3988,9 @@ namespace FlipFish {
+ 		RE::ScriptEventSourceHolder::GetSingleton()->AddEventSink<RE::TESContainerChangedEvent>(Sink::Get());
+ 		SKSE::GetCrosshairRefEventSource()->AddEventSink(Sink::Get());
+ 		RE::UI::GetSingleton()->AddEventSink<RE::MenuOpenCloseEvent>(Sink::Get());
+-		logger::info("FlipFish: {} fish ({} sold), catch x{}, have-global {}, food keyword {}, preview actor {:X}", g_price.size(), g_sold.size(),
+-			g_mult, g_have != nullptr, g_food != nullptr, g_preview);
++		RE::ScriptEventSourceHolder::GetSingleton()->AddEventSink<RE::TESActivateEvent>(Sink::Get());
++		logger::info("FlipFish: {} fish ({} sold), {} insects, hand catches kept {}%, catch x{}, have-global {}, food keyword {}, preview actor {:X}",
++			g_price.size(), g_sold.size(), g_insects.size(), g_handKeep, g_mult, g_have != nullptr, g_food != nullptr, g_preview);
+ 	}
+ }
+ 

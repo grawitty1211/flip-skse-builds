@@ -1,0 +1,89 @@
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -139,6 +139,7 @@
+ 	 
+ 	SKSE::Init(a_skse);
+ 	SKSE::AllocTrampoline(1024);
++	{ void FlipAudioEarly(); FlipAudioEarly(); }   // Dec 11: muffled hearing when badly hurt (FlipAudio.cpp), before the game starts its audio
+ 	Prefix::RegisterSerialization();
+ 	g_messaging->RegisterListener("SKSE", SKSEMessageHandler);
+ 
+--- a/src/FlipTorch.cpp
++++ b/src/FlipTorch.cpp
+@@ -27,6 +27,7 @@
+ 		float g_cTotal = 300.0f, g_cWarn = 30.0f, g_cLeft = -1.0f;  // the compass in use
+ 		double g_last = 0;
+ 		bool g_bar = true, g_shown = false;
++		float g_frac = -1.0f;  // Dec 11: what's left of the held torch / compass (0-1), -1 none - drawn on it by FlipStatsHud
+ 		double g_barAt = 0;
+ 
+ 		double Now() {
+@@ -91,7 +92,7 @@
+ 			g_warn = static_cast<float>(ini.GetDoubleValue("Torch", "WarnAt", 30.0));
+ 			g_rain = static_cast<float>(ini.GetDoubleValue("Torch", "RainMult", 1.5));
+ 			g_snow = static_cast<float>(ini.GetDoubleValue("Torch", "SnowMult", 1.25));
+-			g_bar = ini.GetBoolValue("Torch", "Bar", true);
++			g_bar = false;  // Dec 11 (user: no bars on the HUD): what is left is drawn on the torch / compass itself (FlipStatsHud)
+ 			g_cOn = ini.GetBoolValue("Compass", "Enabled", true);
+ 			g_cTotal = static_cast<float>(ini.GetDoubleValue("Compass", "Seconds", 300.0));
+ 			g_cWarn = static_cast<float>(ini.GetDoubleValue("Compass", "WarnAt", 30.0));
+@@ -116,7 +117,9 @@
+ 			auto* file = torch->GetFile(0);
+ 			compass = file && file->GetFilename() == "PlainCompass.esp";
+ 			if (compass && !g_cOn) torch = nullptr;
++			if (file && file->GetFilename() == "FLIP - Vitals.esp") torch = nullptr;  // Dec 11: the Vital Sigil (Tab) never burns down
+ 		}
++		if (!torch) g_frac = -1.0f;
+ 		if (!torch) {
+ 			if (g_shown) {
+ 				g_shown = false;
+@@ -141,6 +144,7 @@
+ 		} else if (before > warn && left <= warn) {
+ 			RE::DebugNotification(compass ? "Your compass is wearing out" : "Your torch is burning low");
+ 		}
++		g_frac = std::clamp(left / total, 0.0f, 1.0f);
+ 		if (g_bar && (!g_shown || now - g_barAt > 0.25)) {
+ 			if (!g_shown) Probe();
+ 			g_shown = true;
+@@ -165,4 +169,8 @@
+ 	}
+ 
+ 	void Revert() { g_left = -1.0f; g_cLeft = -1.0f; }
++
++	float Fuel() { return g_frac; }
+ }
++
++float FlipTorchFuel() { return FlipTorch::Fuel(); }
+--- a/src/DurabilityMenu.cpp
++++ b/src/DurabilityMenu.cpp
+@@ -361,3 +361,30 @@
+ 		logger::info("Loaded: HUD");
+ 	}
+ }
++
++// FLIP Dec 11: the same pieces for the Vital Sigil's rings (FlipStatsHud hangs them along the right edge): what you wear on
++// head (hair / circlet when no helmet), body, hands, feet, the shield and the weapons in your hands - worn pieces only, as
++// (SkyUI icon label, health 0-100, more when tempered).
++std::vector<std::pair<std::string, double>> FlipDurabilityIcons() {
++	std::vector<std::pair<std::string, double>> out;
++	auto* pc = Utility::GetSingleton()->GetPlayer();
++	auto* ch = pc ? pc->GetInventoryChanges() : nullptr;
++	if (!ch) return out;
++	using S = RE::BGSBipedObjectForm::BipedObjectSlot;
++	std::vector<FoundEquipData> eq;
++	FoundEquipData head = FindEquippedArmor(ch, S::kHead);
++	if (!head.baseForm) head = FindEquippedArmor(ch, S::kHair);
++	if (!head.baseForm) head = FindEquippedArmor(ch, S::kCirclet);
++	eq.push_back(head);
++	for (auto s : { S::kBody, S::kHands, S::kFeet, S::kShield }) eq.push_back(FindEquippedArmor(ch, s));
++	for (bool left : { false, true })
++		if (auto* f = pc->GetEquippedObject(left); f && f->IsWeapon()) eq.push_back(FindEquippedWeapon(ch, f, left));
++	for (auto& e : eq) {
++		if (!e.baseForm || e.IsUnarmed()) continue;
++		const I4Data::Items::ItemStack stack{ &e };
++		const char* label = stack.GetData().iconLabel.value;
++		using std::max;
++		out.emplace_back(label ? label : "default_armor", max(std::round((e.GetItemHealthForWidget() - Degredation::kMinHealth) * 1000.0), 0.0));
++	}
++	return out;
++}

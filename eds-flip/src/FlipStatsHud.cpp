@@ -24,8 +24,8 @@
 // a spark stream from the hand, gold + carry weight under the level, bars as 3D bands on the compass rim / torch grip, no
 // flicker from widgets re-showing, blinks only for effects the game lists.
 // Native.ini [StatsHud]: Enabled (1), EnemyHealth (0), TabKey (15, 0 = no hold), HoldSeconds (0.2), ClockSize (1.0),
-// RingScreen (0.09 = outer ring radius / screen height), DialRing (0.95 of the compass's size), TorchRing (6 world units),
-// TorchDrop (4 units below the grip), FovFix (1); [LowHealth] Enabled (1), LowAt (0.35), Muffle (1).
+// RingScreen (0.09 = outer ring radius / screen height), DialRing (1.2: the compass band's outer edge x the compass's size;
+// inner edge 1.05), TorchRing (6 world units), TorchDrop (0 units below the fire's base), FovFix (1); [LowHealth] Enabled (1), LowAt (0.35), Muffle (1).
 #include "SimpleIni.h"
 #include <algorithm>
 #include <cctype>
@@ -51,7 +51,7 @@ namespace FlipStatsHud {
 		RE::TESForm* g_compass = nullptr;
 		RE::TESBoundObject* g_sigil = nullptr;
 		bool g_enemy = false, g_fovFix = true, g_low = true;
-		float g_hold = 0.2f, g_size = 1.0f, g_ringScreen = 0.09f, g_dial = 0.95f, g_torchRing = 6.0f, g_torchDrop = 4.0f, g_lowAt = 0.35f;
+		float g_hold = 0.2f, g_size = 1.0f, g_ringScreen = 0.09f, g_dial = 1.2f, g_torchRing = 6.0f, g_torchDrop = 0.0f, g_lowAt = 0.35f;
 		std::uint32_t g_key = 15;
 
 		double Now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
@@ -309,7 +309,9 @@ namespace FlipStatsHud {
 			Set(mv, "_root.FLIP_Clock._yscale", GV(s));
 		}
 
-		// ---- bars on the things themselves: flat bands in 3D, projected (black, no outline) --------------------------
+		// ---- bars on the things themselves: flat bands in 3D, projected (pure white, no outline) ---------------------
+		// Dec 11c (user, from the picture): all pure white; the compass band just outside the compass (1.05 -> DialRing 1.2 x
+		// its size); the torch band up at the base of the fire (the model's TorchFire node, TorchDrop below it).
 		// Dec 11b (user: a 3D plane, not a flat circle; the torch arc bigger, a short segment toward us at the lower grip):
 		// compass: a band on the dial's rim (DialRing x the compass's size), from its top round, emptying back; torch: the
 		// near 150 degrees of a band square to the shaft, TorchDrop below the grip, TorchRing wide; an enchanted weapon or a
@@ -320,6 +322,7 @@ namespace FlipStatsHud {
 			return V3(R[0][a_c], R[1][a_c], R[2][a_c]);
 		}
 
+		constexpr double kBand = static_cast<double>(0xFFFFFF);
 		void Band(GV& c, const Proj& pj, const V3& a_c, const V3& a_u, const V3& a_v, float a_r, float a_w, double a_a0, double a_a1, double a_alpha) {
 			const int n = std::max(3, static_cast<int>(std::abs(a_a1 - a_a0) / (kPi / 36.0)));
 			std::vector<std::pair<float, float>> pts;
@@ -334,7 +337,7 @@ namespace FlipStatsHud {
 				pts.emplace_back(x, y);
 			}
 			Call(c, "lineStyle");  // no outline
-			Call(c, "beginFill", { GV(0.0), GV(a_alpha) });
+			Call(c, "beginFill", { GV(kBand), GV(a_alpha) });
 			Call(c, "moveTo", { GV(static_cast<double>(pts[0].first)), GV(static_cast<double>(pts[0].second)) });
 			for (std::size_t i = 1; i < pts.size(); ++i) Call(c, "lineTo", { GV(static_cast<double>(pts[i].first)), GV(static_cast<double>(pts[i].second)) });
 			Call(c, "endFill");
@@ -350,7 +353,7 @@ namespace FlipStatsHud {
 			auto at = [&](double a) { return a_c + a_u * (a_r * static_cast<float>(std::cos(a))) + a_v * (a_r * static_cast<float>(std::sin(a))); };
 			float x0, y0, x1, y1;
 			if (pj.To(at(a0), x0, y0) && pj.To(at(a1), x1, y1) && x1 < x0) std::swap(a0, a1);  // start on the left
-			Band(c, pj, a_c, a_u, a_v, a_r, a_r * 0.24f, a0, a0 + (a1 - a0) * a_frac, 85.0);
+			Band(c, pj, a_c, a_u, a_v, a_r, a_r * 0.24f, a0, a0 + (a1 - a0) * a_frac, 90.0);
 		}
 
 		void Charge(GV& c, const Proj& pj, bool a_left) {
@@ -392,10 +395,18 @@ namespace FlipStatsHud {
 					}
 				}
 				const double dir = pj.To(at(top), x0, y0) && pj.To(at(top + 0.3), x1, y1) && x1 < x0 ? -1.0 : 1.0;
-				Band(c, pj, ctr, u, v, r, r * 0.16f, top, top + dir * 2.0 * kPi * f, 85.0);
+				Band(c, pj, ctr, u, v, r, std::max(0.0f, r - std::max(body->worldBound.radius, 0.5f) * 1.05f), top, top + dir * 2.0 * kPi * f, 90.0);
 			} else if (auto* t = Held3D(pj.fp)) {
-				const V3 axis = Col(t, 2);  // the torch model's own up: along the shaft
-				FrontBand(c, pj, t->world.translate - axis * g_torchDrop, Col(t, 0), Col(t, 1), g_torchRing, f);
+				// the shaft runs from the grip to the fire's base (TorchFire, else AttachLight, else the model's own up)
+				auto* fire = t->GetObjectByName(RE::BSFixedString("TorchFire"));
+				if (!fire) fire = t->GetObjectByName(RE::BSFixedString("AttachLight"));
+				V3 axis = fire ? fire->world.translate - t->world.translate : Col(t, 2);
+				if (axis.Length() < 0.01f) axis = Col(t, 2);
+				axis.Unitize();
+				const V3 base = fire ? fire->world.translate : t->world.translate + axis * 12.0f;
+				V3 u = axis.Cross(std::abs(axis.z) < 0.9f ? V3(0, 0, 1) : V3(1, 0, 0));
+				u.Unitize();
+				FrontBand(c, pj, base - axis * g_torchDrop, u, axis.Cross(u), g_torchRing, f);
 			}
 		}
 
@@ -1017,9 +1028,9 @@ namespace FlipStatsHud {
 			g_hold = static_cast<float>(ini.GetDoubleValue("StatsHud", "HoldSeconds", 0.2));
 			g_size = static_cast<float>(ini.GetDoubleValue("StatsHud", "ClockSize", 1.0));
 			g_ringScreen = static_cast<float>(ini.GetDoubleValue("StatsHud", "RingScreen", 0.09));
-			g_dial = static_cast<float>(ini.GetDoubleValue("StatsHud", "DialRing", 0.95));
+			g_dial = static_cast<float>(ini.GetDoubleValue("StatsHud", "DialRing", 1.2));
 			g_torchRing = static_cast<float>(ini.GetDoubleValue("StatsHud", "TorchRing", 6.0));
-			g_torchDrop = static_cast<float>(ini.GetDoubleValue("StatsHud", "TorchDrop", 4.0));
+			g_torchDrop = static_cast<float>(ini.GetDoubleValue("StatsHud", "TorchDrop", 0.0));
 			g_fovFix = ini.GetBoolValue("StatsHud", "FovFix", true);
 			g_low = ini.GetBoolValue("LowHealth", "Enabled", true);
 			g_lowAt = static_cast<float>(ini.GetDoubleValue("LowHealth", "LowAt", 0.35));

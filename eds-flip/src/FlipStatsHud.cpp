@@ -68,7 +68,7 @@ namespace FlipStatsHud {
 
 		RE::TESForm* g_compass = nullptr;
 		RE::TESBoundObject* g_sigil = nullptr;
-		bool g_enemy = false, g_fovFix = true, g_low = true;
+		bool g_enemy = false, g_fovFix = true, g_low = true, g_draw2D = false;
 		float g_hold = 0.2f, g_size = 1.0f, g_ringScreen = 0.09f, g_dial = 1.2f, g_torchRing = 6.0f, g_torchDrop = 0.0f, g_plateY = 25.0f, g_plateR = 4.45f, g_lowAt = 0.35f;
 		std::uint32_t g_key = 15;
 
@@ -547,7 +547,7 @@ namespace FlipStatsHud {
 			const float f = FlipTorchFuel();
 			if (f <= 0.0f || !a_left || !a_left->Is(RE::FormType::Light) || a_left == g_sigil) return;
 			RE::NiAVObject *needle = nullptr, *body = nullptr;
-			if (a_left == g_compass && pj.fp) return;  // Dec 12e: first person: the compass's fuel ring is 3D (Compass.nif R_F)
+			if (!g_draw2D) return;  // Dec 12g: the compass and torch rings are 3D (Compass.nif R_F, Torch.nif R_T)
 			if (a_left == g_compass && Dial(pj.fp, needle, body)) {
 				const auto* dial = needle->parent ? static_cast<RE::NiAVObject*>(needle->parent) : needle;
 				const V3 ctr = XW(needle).translate, u = Col(dial, 0), v = Col(dial, 1);
@@ -1366,7 +1366,8 @@ namespace FlipStatsHud {
 		// while one is held; only what changed is touched.
 		namespace H3 {
 			constexpr int kSeg = 72;
-			constexpr std::pair<std::string_view, float> kTileW[] = { { "0", 0.5417f }, { "1", 0.5417f }, { "2", 0.5417f }, { "3", 0.5417f }, { "4", 0.5417f }, { "5", 0.5417f }, { "6", 0.5417f }, { "7", 0.5417f }, { "8", 0.5417f }, { "9", 0.5417f }, { ":", 0.2917f }, { "AM", 1.4167f }, { "PM", 1.3958f }, { ",", 0.2708f }, { "of", 0.8333f }, { "st", 0.7708f }, { "nd", 1.0833f }, { "rd", 0.9375f }, { "th", 0.8958f }, { "Sundas", 3.0833f }, { "Morndas", 3.7083f }, { "Tirdas", 2.6875f }, { "Middas", 3.0833f }, { "Turdas", 2.8542f }, { "Fredas", 2.8333f }, { "Loredas", 3.3333f }, { "Morning Star", 5.6667f }, { "Sun's Dawn", 4.8750f }, { "First Seed", 4.2708f }, { "Rain's Hand", 5.1458f }, { "Second Seed", 5.3333f }, { "Midyear", 3.4375f }, { "Sun's Height", 5.4375f }, { "Last Seed", 4.0625f }, { "Hearthfire", 4.3958f }, { "Frostfall", 3.5625f }, { "Sun's Dusk", 4.6875f }, { "Evening Star", 5.4167f } };
+			float g_tpScale = 2.0f;  // third person: the camera is far, the faced groups are drawn this much bigger
+			constexpr std::pair<std::string_view, float> kTileW[] = { { "0", 0.4262f }, { "1", 0.3279f }, { "2", 0.4098f }, { "3", 0.3934f }, { "4", 0.4262f }, { "5", 0.4098f }, { "6", 0.4098f }, { "7", 0.3770f }, { "8", 0.3934f }, { "9", 0.4098f }, { ":", 0.2131f }, { "AM", 1.0328f }, { "PM", 0.9508f }, { ",", 0.2295f }, { "of", 0.5902f }, { "st", 0.4590f }, { "nd", 0.7705f }, { "rd", 0.6393f }, { "th", 0.5410f }, { "Sundas", 2.1311f }, { "Morndas", 2.5738f }, { "Tirdas", 1.7705f }, { "Middas", 2.1639f }, { "Turdas", 1.9016f }, { "Fredas", 1.9508f }, { "Loredas", 2.3115f }, { "Morning Star", 3.8361f }, { "Sun's Dawn", 3.3607f }, { "First Seed", 2.9344f }, { "Rain's Hand", 3.4754f }, { "Second Seed", 3.9344f }, { "Midyear", 2.3934f }, { "Sun's Height", 3.6885f }, { "Last Seed", 2.8197f }, { "Hearthfire", 2.9508f }, { "Frostfall", 2.2623f }, { "Sun's Dusk", 3.1475f }, { "Evening Star", 3.6885f } };  // Dec 12g: Jost (the UI font)
 			float TileW(std::string_view a_t) {
 				for (const auto& [k, w] : kTileW)
 					if (k == a_t) return w;
@@ -1375,13 +1376,15 @@ namespace FlipStatsHud {
 			struct Group {
 				RE::NiAVObject* root = nullptr;
 				std::unordered_map<std::string, RE::NiAVObject*> n;
-				int k[4]{ -1, -1, -1, -1 };
+				int k[5]{ -1, -1, -1, -1, -1 };
 				std::string key[3];
 			};
-			Group g_g[2][2];  // [sigil, compass][third, first person]
+			Group g_g[3][2];  // [sigil, compass, torch][third, first person]
+			bool g_logged[3][2]{};
 			void Index(Group& a_g, RE::NiAVObject* a_root) {
 				a_g = Group{};
 				a_g.root = a_root;
+				if (!a_root) return;
 				std::vector<RE::NiAVObject*> st{ a_root };
 				while (!st.empty()) {
 					auto* o = st.back();
@@ -1448,27 +1451,37 @@ namespace FlipStatsHud {
 			void Tick() {
 				auto* pc = PC();
 				if (!pc) return;
+				static const char* kGroup[3] = { "FLIP_Vitals", "FLIP_Clock", "FLIP_TorchRing" };
+				const float fuel = FlipTorchFuel();
 				for (int v = 0; v < 2; ++v) {
 					auto* sh = Node(v == 1, "SHIELD");
-					for (int kind = 0; kind < 2; ++kind) {
+					for (int kind = 0; kind < 3; ++kind) {
 						Group& g = g_g[kind][v];
-						auto* o = sh ? sh->GetObjectByName(RE::BSFixedString(kind ? "FLIP_Clock" : "FLIP_Vitals")) : nullptr;
+						auto* o = sh ? sh->GetObjectByName(RE::BSFixedString(kGroup[kind])) : nullptr;
 						if (!o) {
 							g.root = nullptr;
 							continue;
 						}
-						if (o != g.root) Index(g, o);
-						Vis(o, v == 1);  // first person only: third person keeps the drawn HUD
-						if (v == 0) continue;
+						if (o != g.root) {
+							Index(g, o);
+							if (!g_logged[kind][v]) {
+								g_logged[kind][v] = true;
+								logger::info("FlipStatsHud 3D: {} found in {} person ({} named nodes)", kGroup[kind], v ? "first" : "third", g.n.size());
+							}
+						}
+						// Dec 12g (user: "I want everything to change"): both views; third person draws the faced groups larger
+						if (kind < 2) o->local.scale = v == 1 ? 1.0f : g_tpScale;
+						Vis(o, kind < 2 || fuel >= 0.0f);
 						if (kind == 0) {
 							Ring(g, 0, "R_H", Pct(RE::ActorValue::kHealth));
 							Ring(g, 1, "R_S", Pct(RE::ActorValue::kStamina));
 							Ring(g, 2, "R_M", Pct(RE::ActorValue::kMagicka));
 							const std::string lv = D(std::clamp<int>(pc->GetLevel(), 1, 999));
 							Line(g, 0, { { "LV_a", lv.substr(0, 1), 0.02f }, { "LV_b", lv.size() > 1 ? lv.substr(1, 1) : "", 0.02f }, { "LV_c", lv.size() > 2 ? lv.substr(2, 1) : "", 0.0f } }, 1.9f);
+						} else if (kind == 2) {
+							Ring(g, 4, "R_T", fuel < 0.0f ? 0.0f : fuel);
 						} else {
-							const float f = FlipTorchFuel();
-							Ring(g, 3, "R_F", f < 0.0f ? 0.0f : f);
+							Ring(g, 3, "R_F", fuel < 0.0f ? 0.0f : fuel);
 							auto* cal = RE::Calendar::GetSingleton();
 							if (!cal) continue;
 							const float hr = cal->GetHour();
@@ -1505,11 +1518,11 @@ namespace FlipStatsHud {
 					});
 				}
 				static std::atomic<bool> h3Queued{ false };  // Dec 12e: the 3D HUD, every frame on the main thread
-				if (left && (rings || left == g_compass) && !h3Queued.exchange(true))
+				if (left && left->Is(RE::FormType::Light) && !h3Queued.exchange(true))
 					SKSE::GetTaskInterface()->AddTask([] { h3Queued = false; H3::Tick(); });
 				const Proj pj = MakeProj(mv);
-				Rings(pj, rings && !pj.fp);                         // third person keeps the drawn HUD (user: perfect there);
-				Clock(pj, left && left == g_compass && !pj.fp);     // first person gets the 3D one
+				Rings(pj, rings && g_draw2D);                    // Dec 12g: the 3D HUD in both views; the drawn one only if
+				Clock(pj, left && left == g_compass && g_draw2D);  // Native.ini [StatsHud] Draw2D=1
 				Fuel(pj, left);
 				if (g_low) Low::Tick();
 				CastSnd::Tick(rings && g_mine, now);
@@ -1666,6 +1679,7 @@ namespace FlipStatsHud {
 			g_plateY = static_cast<float>(ini.GetDoubleValue("StatsHud", "TorchPlateY", 25.0));
 			g_plateR = static_cast<float>(ini.GetDoubleValue("StatsHud", "TorchPlateR", 4.45));
 			g_fovFix = ini.GetBoolValue("StatsHud", "FovFix", true);
+			g_draw2D = ini.GetBoolValue("StatsHud", "Draw2D", false);
 			g_low = ini.GetBoolValue("LowHealth", "Enabled", true);
 			g_lowAt = static_cast<float>(ini.GetDoubleValue("LowHealth", "LowAt", 0.35));
 		}

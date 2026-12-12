@@ -2465,7 +2465,8 @@ namespace FlipStatsHud {
 		Low::g_beatA = RE::TESForm::LookupByID<RE::BGSSoundDescriptorForm>(0x4DAAD);
 		Low::g_beatB = RE::TESForm::LookupByID<RE::BGSSoundDescriptorForm>(0x4DAAE);
 		Low::g_imod = RE::TESForm::LookupByID<RE::TESImageSpaceModifier>(0x10C445);
-		g_handArt = RE::TESForm::LookupByID<RE::BGSArtObject>(0x1C859);  // Dec 12q: Restore Health (healing)'s casting art
+		// Dec 13 (user): no healing orb over the hand on Tab, only the animation -> the casting art (ARTO 0x1C859) stays off
+		g_handArt = nullptr;
 		CastSnd::g_loop = RE::TESForm::LookupByID<RE::BGSSoundDescriptorForm>(0x3E958);  // its concentration cast loop
 		CastSnd::g_draw = RE::TESForm::LookupByID<RE::BGSSoundDescriptorForm>(0x3E957);  // its draw (Dec 12r)
 		CastSnd::g_release = RE::TESForm::LookupByID<RE::BGSSoundDescriptorForm>(0x57C61);  // its release

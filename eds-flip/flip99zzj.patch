@@ -1,0 +1,19 @@
+--- a/src/Events.cpp
++++ b/src/Events.cpp
+@@ -533,6 +533,8 @@
+ 		ProcessInventory(npc);
+ }
+ 
++bool FlipSwapIntercept(RE::Actor* a_actor, RE::TESBoundObject* a_obj, const RE::ObjectEquipParams& a_p);  // FlipStatsHud.cpp (Dec 12n)
++
+ // =============================================================
+ // Break System Handler
+ // =============================================================
+@@ -549,6 +551,7 @@
+ 			return;
+ 		 }
+ 	}
++	if (FlipSwapIntercept(a_actor, a_object, a_objectEquipParams)) return;  // FLIP: drawn hand swaps get put away and drawn again
+ 	return _EquipObject(a_manager, a_actor, a_object, a_objectEquipParams);
+ }
+ 

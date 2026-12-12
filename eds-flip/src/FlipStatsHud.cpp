@@ -1378,6 +1378,7 @@ namespace FlipStatsHud {
 				std::unordered_map<std::string, RE::NiAVObject*> n;
 				int k[5]{ -1, -1, -1, -1, -1 };
 				std::string key[3];
+				std::unordered_map<std::string, std::string> txt;  // last text per slot row
 			};
 			Group g_g[3][2];  // [sigil, compass, torch][third, first person]
 			bool g_logged[3][2]{};
@@ -1401,6 +1402,29 @@ namespace FlipStatsHud {
 			}
 			void Vis(RE::NiAVObject* a_o, bool a_on) {
 				if (a_o) a_o->SetAppCulled(!a_on);
+			}
+			// Dec 12h: icons and free text pick their picture at run time - each such shape has a material of its own
+			// (the nif gives each a distinct tiny UV offset), so moving its UVs (atlas cell) or colour touches only it
+			constexpr float kAdv[95] = { 0.2312f, 0.2349f, 0.3542f, 0.4556f, 0.4360f, 0.5698f, 0.5073f, 0.2227f, 0.2412f, 0.2412f, 0.4412f, 0.4626f, 0.2385f, 0.1672f, 0.2334f, 0.3938f, 0.4519f, 0.3440f, 0.4319f, 0.4146f, 0.4448f, 0.4282f, 0.4375f, 0.3994f, 0.4153f, 0.4375f, 0.2334f, 0.2585f, 0.4756f, 0.4585f, 0.4756f, 0.4216f, 0.5691f, 0.4966f, 0.4260f, 0.5095f, 0.5088f, 0.4153f, 0.3794f, 0.5762f, 0.5359f, 0.1982f, 0.1960f, 0.4331f, 0.3455f, 0.6050f, 0.5740f, 0.5864f, 0.4160f, 0.5898f, 0.4253f, 0.4160f, 0.3584f, 0.4719f, 0.4966f, 0.7336f, 0.4260f, 0.4275f, 0.4138f, 0.2363f, 0.3887f, 0.2363f, 0.3821f, 0.3779f, 0.2852f, 0.3665f, 0.4297f, 0.3606f, 0.4297f, 0.3909f, 0.2263f, 0.4290f, 0.3965f, 0.2039f, 0.1975f, 0.3433f, 0.1846f, 0.5798f, 0.3972f, 0.4116f, 0.4297f, 0.4297f, 0.2678f, 0.3096f, 0.1946f, 0.3972f, 0.3391f, 0.5115f, 0.3269f, 0.3391f, 0.3513f, 0.2463f, 0.2190f, 0.2463f, 0.4290f };  // Jost glyph advances, ASCII 32..126, in cell widths
+			constexpr std::pair<std::string_view, int> kIconIdx[] = { { "default_weapon", 0 }, { "weapon_sword", 1 }, { "weapon_greatsword", 2 }, { "weapon_daedra", 3 }, { "weapon_dagger", 4 }, { "weapon_waraxe", 5 }, { "weapon_battleaxe", 6 }, { "weapon_mace", 7 }, { "weapon_hammer", 8 }, { "weapon_staff", 9 }, { "weapon_bow", 10 }, { "weapon_arrow", 11 }, { "weapon_pickaxe", 12 }, { "weapon_woodaxe", 13 }, { "weapon_crossbow", 14 }, { "weapon_bolt", 15 }, { "default_armor", 16 }, { "lightarmor_body", 17 }, { "lightarmor_head", 18 }, { "lightarmor_hands", 19 }, { "lightarmor_forearms", 20 }, { "lightarmor_feet", 21 }, { "lightarmor_calves", 22 }, { "lightarmor_shield", 23 }, { "lightarmor_mask", 24 }, { "armor_body", 25 }, { "armor_head", 26 }, { "armor_hands", 27 }, { "armor_forearms", 28 }, { "armor_feet", 29 }, { "armor_calves", 30 }, { "armor_shield", 31 }, { "armor_mask", 32 }, { "armor_bracer", 33 }, { "armor_daedra", 34 }, { "clothing_body", 35 }, { "clothing_robe", 36 }, { "clothing_head", 37 }, { "clothing_pants", 38 }, { "clothing_hands", 39 }, { "clothing_forearms", 40 }, { "clothing_feet", 41 }, { "clothing_calves", 42 }, { "clothing_shoes", 43 }, { "clothing_shield", 44 }, { "clothing_mask", 45 }, { "armor_amulet", 46 }, { "armor_ring", 47 }, { "armor_circlet", 48 }, { "default_scroll", 49 }, { "default_book", 50 }, { "default_book_read", 51 }, { "book_tome", 52 }, { "book_tome_read", 53 }, { "book_journal", 54 }, { "book_note", 55 }, { "book_map", 56 }, { "default_food", 57 }, { "food_wine", 58 }, { "food_beer", 59 }, { "default_ingredient", 60 }, { "default_key", 61 }, { "key_house", 62 }, { "default_potion", 63 }, { "potion_health", 64 }, { "potion_stam", 65 }, { "potion_magic", 66 }, { "potion_poison", 67 }, { "potion_frost", 68 }, { "potion_fire", 69 }, { "potion_shock", 70 }, { "default_misc", 71 }, { "misc_artifact", 72 }, { "misc_clutter", 73 }, { "misc_lockpick", 74 }, { "misc_soulgem", 75 }, { "soulgem_empty", 76 }, { "soulgem_partial", 77 }, { "soulgem_full", 78 }, { "soulgem_grandempty", 79 }, { "soulgem_grandpartial", 80 }, { "soulgem_grandfull", 81 }, { "soulgem_azura", 82 }, { "misc_gem", 83 }, { "misc_ore", 84 }, { "misc_ingot", 85 }, { "misc_hide", 86 }, { "misc_strips", 87 }, { "misc_leather", 88 }, { "misc_wood", 89 }, { "misc_remains", 90 }, { "misc_trollskull", 91 }, { "misc_torch", 92 }, { "misc_goldsack", 93 }, { "misc_gold", 94 }, { "misc_dragonclaw", 95 }, { "default_alteration", 96 }, { "default_illusion", 97 }, { "default_destruction", 98 }, { "default_conjuration", 99 }, { "default_restoration", 100 }, { "default_shout", 101 }, { "default_power", 102 }, { "default_effect", 103 }, { "magic_fire", 104 }, { "magic_frost", 105 }, { "magic_shock", 106 }, { "weapon_spear", 107 }, { "weapon_javelin", 108 }, { "weapon_pike", 109 }, { "weapon_halberd", 110 }, { "weapon_rapier", 111 }, { "weapon_quarterstaff", 112 }, { "weapon_claw", 113 }, { "weapon_whip", 114 }, { "weapon_katana", 115 }, { "weapon_scythe", 116 }, { "weapon_gun", 117 } };
+			int IconIdx(std::string_view a_label) {
+				for (const auto& [k, i] : kIconIdx)
+					if (k == a_label) return i;
+				return 16;  // default_armor
+			}
+			RE::BSEffectShaderProperty* Prop(RE::NiAVObject* a_o) {
+				auto* g = a_o ? a_o->AsGeometry() : nullptr;
+				return g ? netimmerse_cast<RE::BSEffectShaderProperty*>(g->GetGeometryRuntimeData().properties[RE::BSGeometry::States::kEffect].get()) : nullptr;
+			}
+			void Cell(RE::NiAVObject* a_o, int a_cell) {  // atlases are 16 x 8 cells
+				auto* p = Prop(a_o);
+				if (p && p->material) p->material->texCoordOffset[0] = RE::NiPoint2(static_cast<float>(a_cell % 16) / 16.0f, static_cast<float>(a_cell / 16) / 8.0f);
+			}
+			void Tint(RE::NiAVObject* a_o, std::uint32_t a_rgb) {
+				auto* p = Prop(a_o);
+				if (!p || !p->material) return;
+				static_cast<RE::BSEffectShaderMaterial*>(p->material)->baseColor =
+					RE::NiColorA(((a_rgb >> 16) & 0xFF) / 255.0f, ((a_rgb >> 8) & 0xFF) / 255.0f, (a_rgb & 0xFF) / 255.0f, 1.0f);
 			}
 			void Ring(Group& a_g, int a_i, const char* a_id, float a_frac) {
 				const int k = static_cast<int>(std::lround(std::clamp(a_frac, 0.0f, 1.0f) * kSeg));
@@ -1448,10 +1472,93 @@ namespace FlipStatsHud {
 				}
 			}
 			std::string D(int a_v) { return std::to_string(a_v); }
+			// a row of character slots <prefix>_0..n-1 (h x h quads, left edge at their x): a_align 0 left of a_x, 1 centred, 2 ending at a_x
+			void Text(Group& a_g, const std::string& a_prefix, int a_n, std::string a_s, float a_h, int a_align, float a_x) {
+				for (auto& c : a_s)
+					if (c < 32 || c > 126) c = '?';
+				if (static_cast<int>(a_s.size()) > a_n) a_s = a_s.substr(0, a_n - 2) + "..";
+				auto& last = a_g.txt[a_prefix];
+				if (last == a_s && !last.empty()) return;
+				last = a_s.empty() ? std::string("\x01") : a_s;
+				float w = 0.0f;
+				for (const char c : a_s) w += kAdv[c - 32] * a_h;
+				float x = a_align == 0 ? a_x : a_align == 1 ? a_x - w / 2.0f : a_x - w;
+				for (int k = 0; k < a_n; ++k) {
+					auto* o = N(a_g, std::format("{}_{}", a_prefix, k));
+					if (!o) continue;
+					const bool on = k < static_cast<int>(a_s.size());
+					Vis(o, on);
+					if (!on) continue;
+					const char c = a_s[k];
+					Cell(o, c - 32);
+					o->local.translate.x = x;
+					x += kAdv[c - 32] * a_h;
+				}
+			}
+			// the bar against what the character really has at most: base + the buffs, not lowered by penalties (user:
+			// starving / debilitated / cold shrink the maximum and the bar must show that)
+			float TruePct(RE::ActorValue a_av) {
+				auto* pc = PC();
+				if (!pc) return 0.0f;
+				auto* o = pc->AsActorValueOwner();
+				const float mx = o->GetBaseActorValue(a_av) + std::max(0.0f, pc->GetActorValueModifier(RE::ACTOR_VALUE_MODIFIER::kPermanent, a_av)) +
+				                 std::max(0.0f, pc->GetActorValueModifier(RE::ACTOR_VALUE_MODIFIER::kTemporary, a_av));
+				return mx > 0.0f ? std::clamp(o->GetActorValue(a_av) / mx, 0.0f, 1.0f) : 0.0f;
+			}
+			void Extras(Group& a_g) {  // icons + numbers round the rings, from the 4-a-second snapshot
+				Snap sn;
+				{
+					std::scoped_lock l(g_snapLock);
+					sn = g_snap;
+				}
+				if (!sn.ready) return;
+				static constexpr std::uint32_t kTier[7] = { 0x9E3B36, 0xE0782E, 0xE8CF3A, 0x5DBB45, 0x3D7BE0, 0xF2F2F2, 0xB262E6 };  // durability HUD v6
+				const int n = std::min(static_cast<int>(sn.pieces.size()), 6);
+				for (int i = 0; i < 6; ++i) {
+					auto* slot = N(a_g, std::format("DU_{}", i));
+					if (!slot) continue;
+					Vis(slot, i < n);
+					if (i >= n) continue;
+					const Piece& pc = sn.pieces[i];
+					const float a = static_cast<float>((90.0 + (i - (n - 1) / 2.0) * 22.0) * kPi / 180.0), r = 100.0f * 6.0f / 78.0f;
+					slot->local.translate = RE::NiPoint3(r * std::sin(a), r * std::cos(a), 0.0f);
+					const int tier = std::clamp(static_cast<int>(std::floor((pc.val - 100.0) / (2000.0 / 7.0))), 0, 6);
+					const std::uint32_t col = pc.brk ? static_cast<std::uint32_t>(Settings::GetSingleton()->ED_Color_Broken) : kTier[tier];
+					double v = pc.val;
+					while (v > 100.0) v -= 100.0;
+					const int fill = static_cast<int>(std::lround(std::clamp(v / 100.0, 0.0, 1.0) * 8.0));
+					const int cell = IconIdx(pc.label);
+					const std::string key = std::format("{}|{}|{}", cell, fill, col);
+					auto& last = a_g.txt[std::format("DU_{}", i)];
+					if (last == key) continue;
+					last = key;
+					Cell(N(a_g, std::format("DU_{}_B", i)), cell);
+					for (int k = 0; k < 8; ++k) {
+						auto* st = N(a_g, std::format("DU_{}_F_{}", i, k));
+						Vis(st, k < fill);
+						Cell(st, cell);
+						Tint(st, col);
+					}
+				}
+				for (int i = 0; i < kRes; ++i) Text(a_g, std::format("RS_{}_c", i), 5, std::format("{:.0f}{}", sn.res[i], kResist[i].pct ? "%" : ""), 0.7f, 2, -0.62f);
+				Text(a_g, "GD_c", 7, std::to_string(sn.gold), 0.75f, 0, 0.65f);
+				Text(a_g, "WT_c", 11, std::format("{:.0f}/{:.0f}", sn.weight, sn.carry), 0.75f, 0, 0.65f);
+				int row = 0;
+				for (int j = 0; j < 7; ++j) {
+					const auto& list = j < 3 ? sn.bad : sn.good;
+					const std::size_t idx = j < 3 ? j : j - 3;
+					auto* line = N(a_g, std::format("EF_{}", j));
+					const bool on = idx < list.size();
+					Vis(line, on);
+					if (!on || !line) continue;
+					line->local.translate.y = 7.4f + 0.8f * row++;
+					Text(a_g, std::format("EF_{}_c", j), 34, list[idx], 0.6f, 1, 0.0f);
+				}
+			}
 			void Tick() {
 				auto* pc = PC();
 				if (!pc) return;
-				static const char* kGroup[3] = { "FLIP_Vitals", "FLIP_Clock", "FLIP_TorchRing" };
+				static const char* kGroup[3] = { "FLIP_Vitals", "FLIP_Clock", "FLIP_FistRing" };
 				const float fuel = FlipTorchFuel();
 				for (int v = 0; v < 2; ++v) {
 					auto* sh = Node(v == 1, "SHIELD");
@@ -1470,12 +1577,13 @@ namespace FlipStatsHud {
 							}
 						}
 						// Dec 12g (user: "I want everything to change"): both views; third person draws the faced groups larger
-						if (kind < 2) o->local.scale = v == 1 ? 1.0f : g_tpScale;
+						o->local.scale = v == 1 ? 1.0f : g_tpScale;
 						Vis(o, kind < 2 || fuel >= 0.0f);
 						if (kind == 0) {
-							Ring(g, 0, "R_H", Pct(RE::ActorValue::kHealth));
-							Ring(g, 1, "R_S", Pct(RE::ActorValue::kStamina));
-							Ring(g, 2, "R_M", Pct(RE::ActorValue::kMagicka));
+							Ring(g, 0, "R_H", TruePct(RE::ActorValue::kHealth));
+							Ring(g, 1, "R_S", TruePct(RE::ActorValue::kStamina));
+							Ring(g, 2, "R_M", TruePct(RE::ActorValue::kMagicka));
+							Extras(g);
 							const std::string lv = D(std::clamp<int>(pc->GetLevel(), 1, 999));
 							Line(g, 0, { { "LV_a", lv.substr(0, 1), 0.02f }, { "LV_b", lv.size() > 1 ? lv.substr(1, 1) : "", 0.02f }, { "LV_c", lv.size() > 2 ? lv.substr(2, 1) : "", 0.0f } }, 1.9f);
 						} else if (kind == 2) {

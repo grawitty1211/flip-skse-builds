@@ -1705,7 +1705,7 @@ namespace FlipStatsHud {
 					using F = RE::ControlMap::UEFlag;
 					constexpr auto kLock = static_cast<F>(static_cast<std::uint32_t>(F::kMovement) | static_cast<std::uint32_t>(F::kFighting) | static_cast<std::uint32_t>(F::kMenu) |
 															  static_cast<std::uint32_t>(F::kActivate) | static_cast<std::uint32_t>(F::kJumping));
-					if (auto* cm = RE::ControlMap::GetSingleton()) cm->ToggleControls(kLock, !a_on, false);
+					if (auto* cm = RE::ControlMap::GetSingleton()) cm->ToggleControls(kLock, !a_on);
 				}
 				void Hide(RE::PlayerCharacter* a_pc, bool a_on) {  // the old item's 1st-person 3D (left items hang on SHIELD, right on WEAPON)
 					if (g_hidden == a_on) return;

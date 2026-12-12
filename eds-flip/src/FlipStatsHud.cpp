@@ -358,17 +358,19 @@ namespace FlipStatsHud {
 			// vanilla meters itself and its menu draws under the eyelids) - those fade, the vanilla meters are left alone
 			Set(mv, base + "CompassShoutMeterHolder._visible", GV(vis));
 			Set(mv, base + "CompassShoutMeterHolder._alpha", GV(a));
-			if (auto th = RE::UI::GetSingleton()->GetMenu("TrueHUD"); th && th->uiMovie) {
-				th->uiMovie->SetVariable("_root.TrueHUD.playerWidget._visible", GV(vis));
-				th->uiMovie->SetVariable("_root.TrueHUD.playerWidget._alpha", GV(a));
-			}
+			// Dec 13 (user: "if we are using this HUD, why do we need the TrueHUD bars and the durability bars... disable
+			// them again"): the hand HUD shows health / stamina / magicka and the gear, so TrueHUD's player bars and the
+			// durability menu stay hidden, Tab or not
+			if (auto th = RE::UI::GetSingleton()->GetMenu("TrueHUD"); th && th->uiMovie)
+				th->uiMovie->SetVariable("_root.TrueHUD.playerWidget._visible", GV(false));
 			for (const char* n : { "LeftChargeMeterAnim", "RightChargeMeterAnim", "ChargeMeterBaseAlt", "ChargeMeterBase" })
 				Set(mv, base + n + "._visible", GV(false));
 			if (!g_enemy) Set(mv, base + "EnemyHealth_mc._visible", GV(false));
 			Set(mv, "_root.shoutWidget._visible", GV(vis));  // STB's shout meter lives inside the HUD
 			Set(mv, "_root.shoutWidget._alpha", GV(a));
 			auto* ui = RE::UI::GetSingleton();
-			for (const char* w : { "shoutWidget", "playtimeWidget", "goldWidget", "weightWidget", "equipWidget_STB", "lvlWidget", "resistWidget", "gametimeWidget", "DurabilityMenu" }) {
+			if (auto m = ui->GetMenu("DurabilityMenu"); m && m->uiMovie && m->uiMovie->GetVisible()) m->uiMovie->SetVisible(false);
+			for (const char* w : { "shoutWidget", "playtimeWidget", "goldWidget", "weightWidget", "equipWidget_STB", "lvlWidget", "resistWidget", "gametimeWidget" }) {
 				auto m = ui->GetMenu(w);
 				if (!m || !m->uiMovie) continue;
 				if (m->uiMovie->GetVisible() != vis) m->uiMovie->SetVisible(vis);
@@ -2074,9 +2076,9 @@ namespace FlipStatsHud {
 			// any more. First person: a fixed spot + turn in NPC L Hand's frame, so it moves AND turns with the hand like a spell cast
 			// from the palm (at the rest pose it sits where the old code put it, facing the camera: preview/lock.py on the Tab hold v3 and
 			// the compass v8 hold). Third person: turned to face the camera here.
-			constexpr float kLockT[2][3] = { { -1.102f, -5.124f, 3.69f }, { -0.649f, -11.742f, 3.863f } };  // vitals v5: on the palm (preview/lock.py palm_lock)
+			constexpr float kLockT[2][3] = { { -1.102f, -5.124f, 3.69f }, { -0.75f, -7.329f, 6.215f } };  // vitals v5: on the palm (preview/lock.py palm_lock); clock Dec 13: ON the dial (dial_lock)
 			constexpr float kLockR[2][3][3] = { { { 0.9483f, -0.054f, -0.3128f }, { -0.3099f, -0.37f, -0.8758f }, { -0.0684f, 0.9274f, -0.3677f } },  // palm's turn, 55 % toward the camera
-				{ { 0.7213f, -0.6845f, -0.1057f }, { -0.5469f, -0.4692f, -0.6934f }, { 0.425f, 0.5579f, -0.7128f } } };
+				{ { 0.7248f, -0.6808f, -0.1052f }, { -0.543f, -0.4706f, -0.6955f }, { 0.424f, 0.5612f, -0.7108f } } };  // Dec 13: facing the camera, averaged over the hold loop
 			constexpr float kLockS[2] = { 1.4f, 1.0f };
 			// Dec 12u v4 (user): the rings and the card show only once the healing draw is done; the card pops out from behind the
 			// rings like the perk book's cards (slight overshoot); let go of Tab -> the card slides back in, then the rings close,
@@ -2183,10 +2185,10 @@ namespace FlipStatsHud {
 							const float hr = cal->GetHour();
 							const int h = static_cast<int>(hr) % 24, mi = std::clamp(static_cast<int>((hr - static_cast<int>(hr)) * 60.0f), 0, 59), h12 = h % 12 == 0 ? 12 : h % 12;
 							Line(g, 1, { { "TT_a", h12 >= 10 ? "1" : "", 0.0f }, { "TT_b", D(h12 % 10), 0.02f }, { "TT_c", ":", 0.02f }, { "TT_d", D(mi / 10), 0.0f },
-								{ "TT_e", D(mi % 10), 0.25f }, { "TT_f", h < 12 ? "AM" : "PM", 0.0f } }, 1.6f);
+								{ "TT_e", D(mi % 10), 0.25f }, { "TT_f", h < 12 ? "AM" : "PM", 0.0f } }, 1.65f);  // Dec 13: ClockHUD v5 text sizes
 							const int day = std::clamp(static_cast<int>(cal->GetDay()), 1, 31);
 							Line(g, 2, { { "TD_a", std::string(cal->GetDayName()), 0.0f }, { "TD_b", ",", 0.3f }, { "TD_c", day >= 10 ? D(day / 10) : "", 0.0f }, { "TD_d", D(day % 10), 0.0f },
-								{ "TD_e", std::string(cal->GetOrdinalSuffix()), 0.3f }, { "TD_f", "of", 0.3f }, { "TD_g", std::string(cal->GetMonthName()), 0.0f } }, 1.0f);
+								{ "TD_e", std::string(cal->GetOrdinalSuffix()), 0.3f }, { "TD_f", "of", 0.3f }, { "TD_g", std::string(cal->GetMonthName()), 0.0f } }, 1.2f);
 						}
 					}
 				}
@@ -2374,11 +2376,37 @@ namespace FlipStatsHud {
 		RE::MenuOpenHandler* g_handler = nullptr;
 		RE::BSFixedString g_userEvent;
 
+		// Dec 13 (user): a Tab tap also CLOSES the inventory, containers (wardrobes...), barter, gift, magic and the tween
+		// menu - before, only Esc did; and holding Tab inside a menu never brings the healing hand up
+		std::atomic<bool> g_swallow{ false };  // this press closed a menu: no replay / raise until it is let go
+		constexpr const char* kCloseMenus[] = { "InventoryMenu", "ContainerMenu", "BarterMenu", "GiftMenu", "MagicMenu", "TweenMenu" };
+		bool CloseItemMenu() {
+			auto* ui = RE::UI::GetSingleton();
+			auto* q = RE::UIMessageQueue::GetSingleton();
+			if (!ui || !q) return false;
+			bool any = false;
+			for (const char* m : kCloseMenus)
+				if (ui->IsMenuOpen(m)) {
+					q->AddMessage(m, RE::UI_MESSAGE_TYPE::kHide, nullptr);
+					any = true;
+				}
+			return any;
+		}
+		bool InMenu() {
+			auto* ui = RE::UI::GetSingleton();
+			if (!ui) return false;
+			if (ui->GameIsPaused()) return true;
+			for (const char* m : kCloseMenus)
+				if (ui->IsMenuOpen(m)) return true;
+			return false;
+		}
+
 		// Tab never reaches the game's menu opener directly: the input sink below decides
 		struct TabHook {
 			static bool thunk(RE::MenuOpenHandler* a_this, RE::ButtonEvent* a_event) {
 				if (!a_event || a_event->GetDevice() != RE::INPUT_DEVICE::kKeyboard || a_event->GetIDCode() != g_key) return func(a_this, a_event);
 				g_handler = a_this;
+				if (g_swallow) return true;
 				if (a_event->IsDown()) {
 					g_down = true;
 					g_userEvent = a_event->QUserEvent();
@@ -2410,7 +2438,16 @@ namespace FlipStatsHud {
 					auto* b = ev->AsButtonEvent();
 					if (!b || b->GetDevice() != RE::INPUT_DEVICE::kKeyboard || b->GetIDCode() != g_key) continue;
 					g_keyHeld = !b->IsUp();
-					if (b->IsHeld() && g_down && !g_up && b->HeldDuration() >= g_hold) {
+					if (b->IsDown() && !g_up && CloseItemMenu()) {  // Dec 13: Tab closes the menu it is pressed in
+						g_swallow = true;
+						g_down = false;
+						continue;
+					}
+					if (g_swallow) {  // the rest of that press does nothing
+						if (b->IsUp()) g_swallow = g_down = g_up = false;
+						continue;
+					}
+					if (b->IsHeld() && g_down && !g_up && b->HeldDuration() >= g_hold && !InMenu()) {
 						g_up = true;
 						SKSE::GetTaskInterface()->AddTask([] { Raise(); });
 					} else if (b->IsUp()) {

@@ -1644,23 +1644,47 @@ namespace FlipStatsHud {
 				int g_phase = 0;  // 0 idle, 1 layer playing, 2 the game's draw playing
 				double g_t0 = 0.0;
 				bool g_hidden = false, g_stopped = false, g_abort = false;
-				enum class K { kNone, kSword, kMace, kShield, kOther };
-				K Kind(RE::TESForm* a_f) {
-					if (!a_f) return K::kNone;
-					if (auto* w = a_f->As<RE::TESObjectWEAP>()) return w->IsOneHandedSword() ? K::kSword : w->IsOneHandedMace() ? K::kMace : K::kOther;
-					if (auto* a = a_f->As<RE::TESObjectARMO>(); a && a->IsShield()) return K::kShield;
-					return K::kOther;
+				// Dec 13 (user: "complete the job"): every one-handed pair, not just the 3 test swaps. Right: sword / dagger /
+				// war axe / mace -> any of them (left empty, a shield or a one-handed weapon); left: empty / shield / weapon ->
+				// a shield or a weapon (right: any one-handed weapon). The code picks the OAR layer clip (anim/swaps_all.py):
+				// 100 + 10 old + new (right), 200 + 10 old + new (left; shield = 5, empty = 0); hide / swap = the seconds into
+				// that clip where the old item is behind the back / the hand is where the new item's draw starts.
+				struct PlanRow { int code; bool left; float hide, swap; };
+				constexpr PlanRow kPlans[] = {
+					{ 111, false, -1.000f, 1.230f }, { 112, false, -1.000f, 1.230f }, { 113, false, -1.000f, 1.230f }, { 114, false, -1.000f, 1.230f },
+					{ 121, false, -1.000f, 1.230f }, { 122, false, -1.000f, 1.230f }, { 123, false, -1.000f, 1.230f }, { 124, false, -1.000f, 1.230f },
+					{ 131, false, -1.000f, 1.197f }, { 132, false, -1.000f, 1.197f }, { 133, false, -1.000f, 1.197f }, { 134, false, -1.000f, 1.197f },
+					{ 141, false, -1.000f, 1.197f }, { 142, false, -1.000f, 1.197f }, { 143, false, -1.000f, 1.197f }, { 144, false, -1.000f, 1.197f },
+					{ 201, true, -1.000f, 0.530f }, { 202, true, -1.000f, 0.530f }, { 203, true, -1.000f, 0.530f }, { 204, true, -1.000f, 0.530f },
+					{ 205, true, -1.000f, 0.530f }, { 211, true, -1.000f, 0.830f }, { 212, true, -1.000f, 0.830f }, { 213, true, -1.000f, 0.830f },
+					{ 214, true, -1.000f, 0.830f }, { 215, true, -1.000f, 0.830f }, { 221, true, -1.000f, 0.830f }, { 222, true, -1.000f, 0.830f },
+					{ 223, true, -1.000f, 0.830f }, { 224, true, -1.000f, 0.830f }, { 225, true, -1.000f, 0.830f }, { 231, true, -1.000f, 0.830f },
+					{ 232, true, -1.000f, 0.830f }, { 233, true, -1.000f, 0.830f }, { 234, true, -1.000f, 0.830f }, { 235, true, -1.000f, 0.830f },
+					{ 241, true, -1.000f, 0.830f }, { 242, true, -1.000f, 0.830f }, { 243, true, -1.000f, 0.830f }, { 244, true, -1.000f, 0.830f },
+					{ 245, true, -1.000f, 0.830f }, { 251, true, 0.900f, 1.330f }, { 252, true, 0.900f, 1.330f }, { 253, true, 0.900f, 1.330f },
+					{ 254, true, 0.900f, 1.330f }, { 255, true, 0.900f, 1.330f }
+				};
+				int Kind(RE::TESForm* a_f) {  // 0 empty, 1 sword, 2 dagger, 3 war axe, 4 mace, 5 shield, -1 anything else
+					if (!a_f) return 0;
+					if (auto* w = a_f->As<RE::TESObjectWEAP>())
+						return w->IsOneHandedSword() ? 1 : w->IsOneHandedDagger() ? 2 : w->IsOneHandedAxe() ? 3 : w->IsOneHandedMace() ? 4 : -1;
+					if (auto* a = a_f->As<RE::TESObjectARMO>(); a && a->IsShield()) return 5;
+					return -1;
 				}
 				bool Pick(RE::PlayerCharacter* a_pc, RE::TESBoundObject* a_obj, const RE::ObjectEquipParams& a_p) {
 					auto* cam = RE::PlayerCamera::GetSingleton();
 					if (!g_on || !g_glob || !cam || !cam->IsInFirstPerson()) return false;
-					const K nw = Kind(a_obj), l = Kind(a_pc->GetEquippedObject(true)), r = Kind(a_pc->GetEquippedObject(false));
-					const bool left = nw == K::kShield || (a_p.equipSlot && a_p.equipSlot->GetFormID() == 0x13F43);  // LeftHand slot
-					if (left && nw == K::kSword && l == K::kShield && r == K::kSword) g_plan = { 1, true, 0.9f, 1.3f };      // shield -> left sword
-					else if (!left && nw == K::kMace && r == K::kSword && l == K::kShield) g_plan = { 2, false, -1.0f, 1.0f };  // sword -> mace
-					else if (left && nw == K::kShield && l == K::kNone && r == K::kSword) g_plan = { 3, true, -1.0f, 0.35f };  // empty -> shield
-					else return false;
-					return true;
+					const int nw = Kind(a_obj), l = Kind(a_pc->GetEquippedObject(true)), r = Kind(a_pc->GetEquippedObject(false));
+					const bool left = nw == 5 || (a_p.equipSlot && a_p.equipSlot->GetFormID() == 0x13F43);  // LeftHand slot
+					int code = 0;
+					if (!left && r >= 1 && r <= 4 && nw >= 1 && nw <= 4 && l >= 0) code = 100 + 10 * r + nw;
+					else if (left && nw >= 1 && nw <= 5 && l >= 0 && r >= 1 && r <= 4) code = 200 + 10 * l + nw;
+					for (const auto& p : kPlans)
+						if (code && p.code == code) {
+							g_plan = { code, p.left, p.hide, p.swap };
+							return true;
+						}
+					return false;  // torch / spell / staff / two-handed / fists: the game's own swap, as before
 				}
 				void Hide(RE::PlayerCharacter* a_pc, bool a_on) {  // the old left item's 1st-person 3D (it hangs on SHIELD)
 					if (g_hidden == a_on) return;

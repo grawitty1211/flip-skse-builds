@@ -31,6 +31,10 @@
 // Dec 12 (user crash log: holding Tab while the eyes opened after a load -> GetGoldAmount in Slow walked the inventory on
 // the HUD's UI job thread while the main thread was adding / equipping the sigil): everything that walks the inventory or
 // the active-effect list now runs on the main thread (an SKSE task every 0.25 s) into a snapshot the HUD only reads.
+// Dec 12b (user photos: rings and bands smaller / off the compass, swimming while walking, flicker on camera moves; torch
+// band should sit on the dark plate at the top of the handle; a magic effect from the hand): projection from the camera
+// (Improved Camera moves camera and arms together, the HUD may read either side of that), the compass's real case radius,
+// the torch plate from the model, the absorb-health hand art on the left hand while the sigil is up.
 // Native.ini [StatsHud]: Enabled (1), EnemyHealth (0), TabKey (15, 0 = no hold), HoldSeconds (0.2), ClockSize (1.0),
 // RingScreen (0.09 = outer ring radius / screen height), DialRing (1.2: the compass band's outer edge x the compass's size;
 // inner edge 1.05), TorchRing (6 world units), TorchDrop (0 units below the fire's base), FovFix (1); [LowHealth] Enabled (1), LowAt (0.35), Muffle (1).
@@ -40,6 +44,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstring>
 #include <mutex>
 #include <cctype>
 #include <initializer_list>
@@ -64,7 +69,7 @@ namespace FlipStatsHud {
 		RE::TESForm* g_compass = nullptr;
 		RE::TESBoundObject* g_sigil = nullptr;
 		bool g_enemy = false, g_fovFix = true, g_low = true;
-		float g_hold = 0.2f, g_size = 1.0f, g_ringScreen = 0.09f, g_dial = 1.2f, g_torchRing = 6.0f, g_torchDrop = 0.0f, g_lowAt = 0.35f;
+		float g_hold = 0.2f, g_size = 1.0f, g_ringScreen = 0.09f, g_dial = 1.2f, g_torchRing = 6.0f, g_torchDrop = 0.0f, g_plateY = 25.0f, g_plateR = 4.45f, g_lowAt = 0.35f;
 		std::uint32_t g_key = 15;
 
 		double Now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
@@ -101,11 +106,19 @@ namespace FlipStatsHud {
 			float k = 1.0f;
 			bool fp = false;
 
+			float m[4][4]{};                          // the game's world -> screen matrix, copied once a frame
+			RE::NiRect<float> port{ 0.0f, 1.0f, 1.0f, 0.0f };
+			RE::NiPoint3 cam{};                       // the camera's spot, read with the nodes (see To)
+			// Dec 12b: from the camera, not from the world origin. Improved Camera moves the camera and the first-person
+			// arms together each frame (TranslateCamera / TranslateFirstPersonModel); the HUD runs on its own thread and
+			// may read before or after that, so only the offset from the camera is steady. Rows 0, 1 and 3 of the matrix
+			// are linear in (point - camera), so the turn part alone maps that offset. No near-plane cut (hands are near).
 			bool To(const RE::NiPoint3& a_p, float& a_x, float& a_y) const {
-				static auto* m = reinterpret_cast<float(*)[4]>(RELOCATION_ID(519579, 406126).address());
-				static auto* port = reinterpret_cast<RE::NiRect<float>*>(RELOCATION_ID(519618, 406160).address());
-				float z = 0.0f;
-				if (!RE::NiCamera::WorldPtToScreenPt3(m, *port, a_p, a_x, a_y, z, 1e-5f) || z < 0.0f) return false;
+				const RE::NiPoint3 d = a_p - cam;
+				const float w = m[3][0] * d.x + m[3][1] * d.y + m[3][2] * d.z;
+				if (w < 1e-5f) return false;
+				a_x = ((m[0][0] * d.x + m[0][1] * d.y + m[0][2] * d.z) / w + 1.0f) * 0.5f * (port.right - port.left) + port.left;
+				a_y = ((m[1][0] * d.x + m[1][1] * d.y + m[1][2] * d.z) / w + 1.0f) * 0.5f * (port.top - port.bottom) + port.bottom;
 				a_x = 0.5f + (a_x - 0.5f) * k;
 				a_y = 0.5f + (a_y - 0.5f) * k;
 				a_x = rect.left + (rect.right - rect.left) * a_x;
@@ -129,6 +142,14 @@ namespace FlipStatsHud {
 			p.rect = mv->GetVisibleFrameRect();
 			auto* cam = RE::PlayerCamera::GetSingleton();
 			if (!cam) return p;
+			static auto* gm = reinterpret_cast<float(*)[4]>(RELOCATION_ID(519579, 406126).address());
+			static auto* gport = reinterpret_cast<RE::NiRect<float>*>(RELOCATION_ID(519618, 406160).address());
+			for (int i = 0; i < 4; ++i) {  // the main thread may be writing it: take a copy two reads agree on
+				std::memcpy(p.m, gm, sizeof p.m);
+				if (std::memcmp(p.m, gm, sizeof p.m) == 0) break;
+			}
+			p.port = *gport;
+			if (cam->cameraRoot) p.cam = cam->cameraRoot->world.translate;
 			p.fp = cam->IsInFirstPerson();
 			if (const auto& rt = cam->GetRuntimeData2(); p.fp && g_fovFix && rt.firstPersonFOV > 1.0f && rt.worldFOV > 1.0f) {
 				constexpr float half = std::numbers::pi_v<float> / 360.0f;  // first-person arms are drawn with their own field of view
@@ -276,6 +297,14 @@ namespace FlipStatsHud {
 			}
 		}
 
+		// the compass case's radius in its dial's own units (Plain Compass Compass.nif: Compass_Base_Cylinder through PC_Body
+		// reaches 2.84 from the needle; the dial node's world scale carries its 1.45) - Dec 12b, its bound was not reliable
+		constexpr float kCompassCase = 2.84f;
+		float CaseRadius(const RE::NiAVObject* a_needle) {
+			const auto* dial = a_needle->parent ? static_cast<const RE::NiAVObject*>(a_needle->parent) : a_needle;
+			return kCompassCase * dial->world.scale;
+		}
+
 		// the dial: its centre (the needle's pivot) and the compass model around it
 		bool Dial(bool a_fp, RE::NiAVObject*& a_needle, RE::NiAVObject*& a_body) {
 			a_needle = Node(a_fp, "PC_Needle");
@@ -295,7 +324,7 @@ namespace FlipStatsHud {
 			if (a_held && Dial(pj.fp, needle, body)) {
 				const auto ctr = needle->world.translate;
 				show = pj.To(ctr, x, y);
-				if (show) px = pj.Px(ctr, std::max(body->worldBound.radius, 0.5f) * g_size, x, y);
+				if (show) px = pj.Px(ctr, CaseRadius(needle) * g_size, x, y);
 				show = show && px > 1.0f;
 			}
 			if (!have && (!show || !MakeClock(mv))) return;
@@ -356,7 +385,7 @@ namespace FlipStatsHud {
 			Call(c, "endFill");
 		}
 
-		void FrontBand(GV& c, const Proj& pj, const V3& a_c, const V3& a_u, const V3& a_v, float a_r, float a_frac) {
+		void FrontBand(GV& c, const Proj& pj, const V3& a_c, const V3& a_u, const V3& a_v, float a_r, float a_frac, float a_width = 0.24f) {
 			auto* cam = RE::PlayerCamera::GetSingleton();
 			if (a_frac <= 0.0f || !cam || !cam->cameraRoot) return;
 			const V3 d = cam->cameraRoot->world.translate - a_c;
@@ -366,7 +395,7 @@ namespace FlipStatsHud {
 			auto at = [&](double a) { return a_c + a_u * (a_r * static_cast<float>(std::cos(a))) + a_v * (a_r * static_cast<float>(std::sin(a))); };
 			float x0, y0, x1, y1;
 			if (pj.To(at(a0), x0, y0) && pj.To(at(a1), x1, y1) && x1 < x0) std::swap(a0, a1);  // start on the left
-			Band(c, pj, a_c, a_u, a_v, a_r, a_r * 0.24f, a0, a0 + (a1 - a0) * a_frac, 90.0);
+			Band(c, pj, a_c, a_u, a_v, a_r, a_r * a_width, a0, a0 + (a1 - a0) * a_frac, 90.0);
 		}
 
 		void Charge(GV& c, const Proj& pj, bool a_left) {
@@ -396,7 +425,7 @@ namespace FlipStatsHud {
 			if (a_left == g_compass && Dial(pj.fp, needle, body)) {
 				const auto* dial = needle->parent ? static_cast<RE::NiAVObject*>(needle->parent) : needle;
 				const V3 ctr = needle->world.translate, u = Col(dial, 0), v = Col(dial, 1);
-				const float r = std::max(body->worldBound.radius, 0.5f) * g_dial;
+				const float cr = CaseRadius(needle), r = cr * g_dial;
 				auto at = [&](double a) { return ctr + u * (r * static_cast<float>(std::cos(a))) + v * (r * static_cast<float>(std::sin(a))); };
 				double top = 0.0;  // start at the point highest on screen, run clockwise as you see it
 				float best = 1e9f, x0, y0, x1, y1;
@@ -408,18 +437,14 @@ namespace FlipStatsHud {
 					}
 				}
 				const double dir = pj.To(at(top), x0, y0) && pj.To(at(top + 0.3), x1, y1) && x1 < x0 ? -1.0 : 1.0;
-				Band(c, pj, ctr, u, v, r, std::max(0.0f, r - std::max(body->worldBound.radius, 0.5f) * 1.05f), top, top + dir * 2.0 * kPi * f, 90.0);
+				Band(c, pj, ctr, u, v, r, std::max(0.0f, r - cr * 1.05f), top, top + dir * 2.0 * kPi * f, 90.0);
 			} else if (auto* t = Held3D(pj.fp)) {
-				// the shaft runs from the grip to the fire's base (TorchFire, else AttachLight, else the model's own up)
-				auto* fire = t->GetObjectByName(RE::BSFixedString("TorchFire"));
-				if (!fire) fire = t->GetObjectByName(RE::BSFixedString("AttachLight"));
-				V3 axis = fire ? fire->world.translate - t->world.translate : Col(t, 2);
-				if (axis.Length() < 0.01f) axis = Col(t, 2);
-				axis.Unitize();
-				const V3 base = fire ? fire->world.translate : t->world.translate + axis * 12.0f;
-				V3 u = axis.Cross(std::abs(axis.z) < 0.9f ? V3(0, 0, 1) : V3(1, 0, 0));
-				u.Unitize();
-				FrontBand(c, pj, base - axis * g_torchDrop, u, axis.Cross(u), g_torchRing, f);
+				// Dec 12b (user, photo: "the dark surface right at the end of the handle... that is where it can line up"):
+				// the band lies on the torch's dark plate - Embers XD torch.nif: the shaft runs along the model's +Y, the plate
+				// is a disc of radius 4.45 at y 25 (centred x 0, z 0.98) - from just outside its rim, the near 150 degrees.
+				const float sc = t->world.scale;
+				const V3 ctr = t->world.translate + (Col(t, 1) * g_plateY + Col(t, 2) * 0.98f) * sc;
+				FrontBand(c, pj, ctr, Col(t, 0), Col(t, 2), g_plateR * 1.22f * sc, f, 0.18f);
 			}
 		}
 
@@ -1210,6 +1235,24 @@ namespace FlipStatsHud {
 			return nullptr;
 		}
 
+		// Dec 12b (user: "no magical effect... absorb health already has an effect that comes out of the hand"): the
+		// absorb-health hand art (Skyrim ARTO 0xABF02 AbsorbRedHandFX01) on the left hand while the sigil is up
+		RE::BGSArtObject* g_handArt = nullptr;
+		void HandArt(bool a_on) {
+			auto* pc = PC();
+			if (!pc || !g_handArt) return;
+			if (a_on) {
+				RE::NiAVObject* hand = Node(true, "NPC L Hand [LHnd]");
+				pc->ApplyArtObject(g_handArt, -1.0f, nullptr, false, false, hand);
+				return;
+			}
+			const auto me = pc->CreateRefHandle();
+			RE::ProcessLists::GetSingleton()->ForEachModelEffect([&](RE::ModelReferenceEffect& a_e) {
+				if (a_e.artObject == g_handArt && a_e.target == me) a_e.finished = true;
+				return RE::BSContainer::ForEachResult::kContinue;
+			});
+		}
+
 		void Raise() {
 			auto* pc = PC();
 			auto* item = RingItem();
@@ -1231,6 +1274,7 @@ namespace FlipStatsHud {
 			}
 			RE::ActorEquipManager::GetSingleton()->EquipObject(pc, bo, nullptr, 1, nullptr, false, false, false, true);
 			g_mine = true;
+			HandArt(true);
 		}
 
 		void Lower() {
@@ -1239,6 +1283,7 @@ namespace FlipStatsHud {
 			auto* item = RingItem();
 			if (!g_mine || !pc || !eq || !item) return;
 			g_mine = false;
+			HandArt(false);
 			if (pc->GetEquippedObject(true) != item) return;  // something else took the hand meanwhile
 			auto* prev = std::exchange(g_prev, nullptr);
 			if (!prev) {
@@ -1318,6 +1363,8 @@ namespace FlipStatsHud {
 			g_dial = static_cast<float>(ini.GetDoubleValue("StatsHud", "DialRing", 1.2));
 			g_torchRing = static_cast<float>(ini.GetDoubleValue("StatsHud", "TorchRing", 6.0));
 			g_torchDrop = static_cast<float>(ini.GetDoubleValue("StatsHud", "TorchDrop", 0.0));
+			g_plateY = static_cast<float>(ini.GetDoubleValue("StatsHud", "TorchPlateY", 25.0));
+			g_plateR = static_cast<float>(ini.GetDoubleValue("StatsHud", "TorchPlateR", 4.45));
 			g_fovFix = ini.GetBoolValue("StatsHud", "FovFix", true);
 			g_low = ini.GetBoolValue("LowHealth", "Enabled", true);
 			g_lowAt = static_cast<float>(ini.GetDoubleValue("LowHealth", "LowAt", 0.35));
@@ -1329,6 +1376,7 @@ namespace FlipStatsHud {
 		Low::g_beatA = RE::TESForm::LookupByID<RE::BGSSoundDescriptorForm>(0x4DAAD);
 		Low::g_beatB = RE::TESForm::LookupByID<RE::BGSSoundDescriptorForm>(0x4DAAE);
 		Low::g_imod = RE::TESForm::LookupByID<RE::TESImageSpaceModifier>(0x10C445);
+		g_handArt = RE::TESForm::LookupByID<RE::BGSArtObject>(0xABF02);  // AbsorbRedHandFX01
 		Watch::g_bad = RE::TESForm::LookupByID<RE::BGSSoundDescriptorForm>(0x3D0D3);    // MAGFailSD: a spell fizzling out
 		Watch::g_good = RE::TESForm::LookupByID<RE::BGSSoundDescriptorForm>(0x1702C);   // MAGAltarsBlessingFireA2D
 		logger::info("FlipStatsHud: compass {}, sigil {}, Tab key {} after {} s, low health {} (heartbeat {}, imod {})", g_compass != nullptr, g_sigil != nullptr,

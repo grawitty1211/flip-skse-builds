@@ -1526,6 +1526,80 @@ namespace FlipStatsHud {
 			}
 		}
 
+		// ---- animated hand swaps (Dec 12n) ---------------------------------------------------------------------------
+		// User: "we are unable to play unequip animations and equip animations when we are swapping between items... in
+		// combat... first we unequip, then we have the other thing getting in our hand". The game has draw and sheathe
+		// animations (Weapon Styles gives each kind its own) but nothing for a swap while drawn - the model just pops. So a
+		// hand item (weapon, shield, torch) equipped while drawn, outside menus, is held back: put away with the game's
+		// sheathe, equipped once sheathed, then drawn again. Native.ini [Swap] Animated=false turns it off.
+		namespace Swap {
+			enum class S { kIdle, kStart, kSheathe, kDraw };
+			S g_s = S::kIdle;
+			double g_t = 0.0;
+			bool g_on = true, g_bypass = false;
+			RE::TESBoundObject* g_obj = nullptr;
+			RE::ExtraDataList* g_xl = nullptr;
+			const RE::BGSEquipSlot* g_slot = nullptr;
+			std::int32_t g_count = 1;
+			bool g_snd = true;
+			std::mutex g_lock;  // the hook can run off the main thread (scripts)
+
+			bool HandItem(RE::TESBoundObject* a_o) {
+				if (auto* w = a_o->As<RE::TESObjectWEAP>()) return !w->IsBound();
+				if (auto* a = a_o->As<RE::TESObjectARMO>()) return a->IsShield();
+				return a_o->Is(RE::FormType::Light);
+			}
+			// the EquipObject hook (Events.cpp): true = held back, Step() equips it after the sheathe
+			bool Intercept(RE::Actor* a_actor, RE::TESBoundObject* a_obj, const RE::ObjectEquipParams& a_p) {
+				if (!g_on || g_bypass || !a_obj || a_p.forceEquip) return false;
+				auto* pc = PC();
+				auto* ui = RE::UI::GetSingleton();
+				if (a_actor != pc || !ui || ui->GameIsPaused() || Tab::Active()) return false;  // menus: as before
+				if (!HandItem(a_obj) || !pc->AsActorState()->IsWeaponDrawn()) return false;
+				if (pc->GetEquippedObject(false) == a_obj || pc->GetEquippedObject(true) == a_obj) return false;
+				std::scoped_lock l(g_lock);
+				g_obj = a_obj;  // a second press during a swap just changes what comes out
+				g_xl = a_p.extraDataList;
+				g_slot = a_p.equipSlot;
+				g_count = a_p.count > 0 ? a_p.count : 1;
+				g_snd = a_p.playEquipSounds;
+				if (g_s == S::kIdle) g_s = S::kStart;
+				return true;
+			}
+			void Step() {  // main thread, every frame
+				if (g_s == S::kIdle) return;
+				auto* pc = PC();
+				auto* ui = RE::UI::GetSingleton();
+				if (!pc || !ui || ui->GameIsPaused()) return;
+				const double now = Now();
+				const auto ws = pc->AsActorState()->GetWeaponState();
+				std::scoped_lock l(g_lock);
+				switch (g_s) {
+				case S::kStart:
+					pc->DrawWeaponMagicHands(false);
+					g_s = S::kSheathe;
+					g_t = now;
+					break;
+				case S::kSheathe:
+					if (ws == RE::WEAPON_STATE::kSheathed || now - g_t > 2.0) {
+						g_bypass = true;
+						if (g_obj) RE::ActorEquipManager::GetSingleton()->EquipObject(pc, g_obj, g_xl, g_count, g_slot, false, false, g_snd, false);
+						g_bypass = false;
+						g_obj = nullptr;
+						pc->DrawWeaponMagicHands(true);
+						g_s = S::kDraw;
+						g_t = now;
+					}
+					break;
+				case S::kDraw:
+					if (ws == RE::WEAPON_STATE::kDrawn || now - g_t > 3.0) g_s = g_obj ? S::kStart : S::kIdle;  // pressed again meanwhile: once more
+					break;
+				default:
+					break;
+				}
+			}
+		}
+
 		// ---- the 3D HUD (Dec 12e, rebuilt Dec 12m) -------------------------------------------------------------------
 		// User: "make these real 3D items" - camera-facing billboards that ride the hand like the compass needle: no projection,
 		// the same in first and third person. Rings are 72 ink segments each (R_x_00..71) shown up to the value, a start blot
@@ -1878,6 +1952,7 @@ namespace FlipStatsHud {
 					SKSE::GetTaskInterface()->AddTask([] {
 						h3Queued = false;
 						Tab::Step();
+						Swap::Step();
 						H3::Tick();
 					});
 				const Proj pj = MakeProj(mv);
@@ -1971,6 +2046,7 @@ namespace FlipStatsHud {
 			H3::g_style = std::string(ini.GetValue("StatsHud", "Hud3DStyle", "lit")) == "fx" ? "_fx" : "";  // Dec 12m: fx = the old blended look
 			H3::g_fwd = static_cast<float>(ini.GetDoubleValue("StatsHud", "HudForward", 6.0));
 			H3::g_centre = static_cast<float>(ini.GetDoubleValue("StatsHud", "HudCentre", 0.25));
+			Swap::g_on = ini.GetBoolValue("Swap", "Animated", true);  // Dec 12n
 		}
 		if (!on) return;
 		auto* dh = RE::TESDataHandler::GetSingleton();
@@ -1994,3 +2070,4 @@ namespace FlipStatsHud {
 }
 
 void FlipStatsHudInit() { FlipStatsHud::Init(); }
+bool FlipSwapIntercept(RE::Actor* a_actor, RE::TESBoundObject* a_obj, const RE::ObjectEquipParams& a_p) { return FlipStatsHud::Swap::Intercept(a_actor, a_obj, a_p); }

@@ -2171,7 +2171,7 @@ namespace FlipStatsHud {
 							}
 						}
 				}
-				for (int i = 0; i < kRes; ++i) Text(a_g, std::format("RS_{}_c", i), 5, std::format("{:.0f}{}", sn.res[i], kResist[i].pct ? "%" : ""), 1.7f, 2, -0.55f);  // Dec 13 v4: 1.05 -> 1.7, bolder glyphs (5 px tall digits flickered under DLSS; flick/sim.py)
+				for (int i = 0; i < kRes; ++i) Text(a_g, std::format("RS_{}_c", i), 5, std::format("{:.0f}{}", sn.res[i], kResist[i].pct ? "%" : ""), 1.5f, 2, -0.244f);  // Dec 13 v4: 1.05 -> 1.5, bolder glyphs (5 px tall digits flickered under DLSS; flick/sim.py); centred between icon and gear, all inside the inner gold line (flick/card_prev.py)
 			}
 
 			// ---- Dec 12m: our own models, hung on the skeleton --------------------------------------------------------

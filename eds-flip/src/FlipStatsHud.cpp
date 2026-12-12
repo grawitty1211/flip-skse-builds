@@ -1300,6 +1300,9 @@ namespace FlipStatsHud {
 		bool g_closing = false;
 		double g_closeAt = 0.0;
 		int g_seq = 0;  // a new Raise cancels a restore still waiting
+		// Dec 13 v4 (user: Tab hand stuck, both arms sheathing): the old left item coming back after Tab went through the swap
+		// interceptor (sigil in hand = no one-hand plan -> full sheathe + draw, or held back) - Tab's own equips now pass straight
+		std::atomic<RE::TESForm*> g_restoring{ nullptr };
 		void Later(int a_ms, int a_seq, int a_try);
 
 		void Raise() {
@@ -1314,6 +1317,7 @@ namespace FlipStatsHud {
 				return;
 			}
 			++g_seq;
+			if (!g_swapBusy) pc->NotifyAnimationGraph("OffsetGPMAStop");  // Dec 13 v4: a one-arm layer left running would hold the arm
 			Away(false);  // raised again while going down: the hold comes back
 			if (pc->GetEquippedObject(true) == item) {  // already in hand
 				if (g_prev && !g_mine) {  // raised again before the old piece came back: keep it up
@@ -1359,6 +1363,7 @@ namespace FlipStatsHud {
 			else if (auto* b = prev->As<RE::TESBoundObject>()) {
 				auto* w = prev->As<RE::TESObjectWEAP>();
 				const bool both = w && (w->IsTwoHandedSword() || w->IsTwoHandedAxe() || w->IsBow() || w->IsCrossbow());
+				g_restoring = prev;  // the swap interceptor lets it through (queued: it runs a moment later)
 				eq->EquipObject(pc, b, g_prevXL, 1, w && !both ? left : nullptr, true, false, false, false);
 			}
 		}
@@ -1638,40 +1643,39 @@ namespace FlipStatsHud {
 				bool g_on = true;
 				struct Plan {
 					int code = 0;
-					bool left = false;
-					float hide = -1.0f, swap = 0.0f;  // seconds into the layer clip: hide the old item's 3D, swap
-					int draw = 50;                    // FLIP_HandSwap while the game's swap draw plays (Dec 13 v2: picks the old -> new crossfade)
+					bool left = false, un = false;
+					float hide = -1.0f, swap = 0.0f, end = 0.0f;  // seconds into the layer clip: hide the old item, equip / unequip, drop the layer
 				};
 				Plan g_plan;
-				int g_phase = 0;  // 0 idle, 1 layer playing, 2 the game's draw playing
+				int g_phase = 0;  // 0 idle, 1 layer playing, 2 layer dropped (blending out)
 				double g_t0 = 0.0;
-				bool g_hidden = false, g_stopped = false, g_abort = false;
-				// Dec 13 (user: "complete the job"): every one-handed pair, not just the 3 test swaps. Right: sword / dagger /
-				// war axe / mace -> any of them (left empty, a shield or a one-handed weapon); left: empty / shield / weapon ->
-				// a shield or a weapon (right: any one-handed weapon). The code picks the OAR layer clip (anim/swaps_all.py):
-				// 100 + 10 old + new (right), 200 + 10 old + new (left; shield = 5, empty = 0); hide / swap = the seconds into
-				// that clip where the old item is behind the back / the hand is where the new item's draw starts.
-				// Dec 13 v2 (user: flicker at the swap): + the phase-2 value (2000 + 10 old + new right, 3000 + 10 oldgroup + newgroup
-				// left) so the swap draw crossfades the other arm from the OLD pair's idle; hide = 0.1 s before the swap (the old item's
-				// tip was still on screen at the hip), from a shield as before
-				struct PlanRow { int code; bool left; float hide, swap; int draw; };
+				bool g_hidden = false, g_done = false;
+				int g_stopTries = 0;
+				// Dec 13 v4 (user: thrust frames, shield draws missing, frozen player, a hand stuck in the swap pose): the one-arm layer
+				// now does the whole job - old item away, equip / unequip at the hip with the layer still on, the new item's draw, settle
+				// into SIGMA's idle - and is dropped only at `end` (anim/swaps_all3.py). FLIP_HandSwap keeps the code the whole time.
+				// Codes: 100 + 10 old + new right, 200 + 10 old + new left (shield 5, empty 0); new = 0: put away (unequip).
+				struct PlanRow { int code; bool left; float hide, swap, end; };
 				constexpr PlanRow kPlans[] = {
-					{ 111, false, 1.130f, 1.230f, 2011 }, { 112, false, 1.130f, 1.230f, 2012 }, { 113, false, 1.130f, 1.230f, 2013 },
-					{ 114, false, 1.130f, 1.230f, 2014 }, { 121, false, 1.130f, 1.230f, 2021 }, { 122, false, 1.130f, 1.230f, 2022 },
-					{ 123, false, 1.130f, 1.230f, 2023 }, { 124, false, 1.130f, 1.230f, 2024 }, { 131, false, 1.097f, 1.197f, 2031 },
-					{ 132, false, 1.097f, 1.197f, 2032 }, { 133, false, 1.097f, 1.197f, 2033 }, { 134, false, 1.097f, 1.197f, 2034 },
-					{ 141, false, 1.097f, 1.197f, 2041 }, { 142, false, 1.097f, 1.197f, 2042 }, { 143, false, 1.097f, 1.197f, 2043 },
-					{ 144, false, 1.097f, 1.197f, 2044 }, { 201, true, 0.430f, 0.530f, 3001 }, { 202, true, 0.430f, 0.530f, 3001 },
-					{ 203, true, 0.430f, 0.530f, 3001 }, { 204, true, 0.430f, 0.530f, 3001 }, { 205, true, 0.430f, 0.530f, 3000 },
-					{ 211, true, 0.730f, 0.830f, 3011 }, { 212, true, 0.730f, 0.830f, 3011 }, { 213, true, 0.730f, 0.830f, 3011 },
-					{ 214, true, 0.730f, 0.830f, 3011 }, { 215, true, 0.730f, 0.830f, 3010 }, { 221, true, 0.730f, 0.830f, 3011 },
-					{ 222, true, 0.730f, 0.830f, 3011 }, { 223, true, 0.730f, 0.830f, 3011 }, { 224, true, 0.730f, 0.830f, 3011 },
-					{ 225, true, 0.730f, 0.830f, 3010 }, { 231, true, 0.730f, 0.830f, 3011 }, { 232, true, 0.730f, 0.830f, 3011 },
-					{ 233, true, 0.730f, 0.830f, 3011 }, { 234, true, 0.730f, 0.830f, 3011 }, { 235, true, 0.730f, 0.830f, 3010 },
-					{ 241, true, 0.730f, 0.830f, 3011 }, { 242, true, 0.730f, 0.830f, 3011 }, { 243, true, 0.730f, 0.830f, 3011 },
-					{ 244, true, 0.730f, 0.830f, 3011 }, { 245, true, 0.730f, 0.830f, 3010 }, { 251, true, 0.900f, 1.330f, 3001 },
-					{ 252, true, 0.900f, 1.330f, 3001 }, { 253, true, 0.900f, 1.330f, 3001 }, { 254, true, 0.900f, 1.330f, 3001 },
-					{ 255, true, 0.900f, 1.330f, 3000 }
+					{ 110, false, 0.797f, 0.897f, 1.067f }, { 111, false, 1.130f, 1.230f, 2.600f }, { 112, false, 1.130f, 1.230f, 2.600f },
+					{ 113, false, 1.130f, 1.230f, 2.567f }, { 114, false, 1.130f, 1.230f, 2.567f }, { 120, false, 0.797f, 0.897f, 1.067f },
+					{ 121, false, 1.130f, 1.230f, 2.600f }, { 122, false, 1.130f, 1.230f, 2.600f }, { 123, false, 1.130f, 1.230f, 2.567f },
+					{ 124, false, 1.130f, 1.230f, 2.567f }, { 130, false, 0.763f, 0.863f, 1.033f }, { 131, false, 1.097f, 1.197f, 2.567f },
+					{ 132, false, 1.097f, 1.197f, 2.567f }, { 133, false, 1.097f, 1.197f, 2.533f }, { 134, false, 1.097f, 1.197f, 2.533f },
+					{ 140, false, 0.763f, 0.863f, 1.033f }, { 141, false, 1.097f, 1.197f, 2.567f }, { 142, false, 1.097f, 1.197f, 2.567f },
+					{ 143, false, 1.097f, 1.197f, 2.533f }, { 144, false, 1.097f, 1.197f, 2.533f }, { 201, true, 0.430f, 0.530f, 1.333f },
+					{ 202, true, 0.430f, 0.530f, 1.333f }, { 203, true, 0.430f, 0.530f, 1.333f }, { 204, true, 0.430f, 0.530f, 1.333f },
+					{ 205, true, 0.430f, 0.530f, 2.067f }, { 210, true, 0.397f, 0.497f, 1.100f }, { 211, true, 0.730f, 0.830f, 1.633f },
+					{ 212, true, 0.730f, 0.830f, 1.633f }, { 213, true, 0.730f, 0.830f, 1.633f }, { 214, true, 0.730f, 0.830f, 1.633f },
+					{ 215, true, 0.730f, 0.830f, 2.367f }, { 220, true, 0.397f, 0.497f, 1.100f }, { 221, true, 0.730f, 0.830f, 1.633f },
+					{ 222, true, 0.730f, 0.830f, 1.633f }, { 223, true, 0.730f, 0.830f, 1.633f }, { 224, true, 0.730f, 0.830f, 1.633f },
+					{ 225, true, 0.730f, 0.830f, 2.367f }, { 230, true, 0.397f, 0.497f, 1.100f }, { 231, true, 0.730f, 0.830f, 1.633f },
+					{ 232, true, 0.730f, 0.830f, 1.633f }, { 233, true, 0.730f, 0.830f, 1.633f }, { 234, true, 0.730f, 0.830f, 1.633f },
+					{ 235, true, 0.730f, 0.830f, 2.367f }, { 240, true, 0.397f, 0.497f, 1.100f }, { 241, true, 0.730f, 0.830f, 1.633f },
+					{ 242, true, 0.730f, 0.830f, 1.633f }, { 243, true, 0.730f, 0.830f, 1.633f }, { 244, true, 0.730f, 0.830f, 1.633f },
+					{ 245, true, 0.730f, 0.830f, 2.367f }, { 250, true, 0.900f, 0.997f, 1.600f }, { 251, true, 0.900f, 1.330f, 2.133f },
+					{ 252, true, 0.900f, 1.330f, 2.133f }, { 253, true, 0.900f, 1.330f, 2.133f }, { 254, true, 0.900f, 1.330f, 2.133f },
+					{ 255, true, 0.900f, 1.330f, 2.867f }
 				};
 				int Kind(RE::TESForm* a_f) {  // 0 empty, 1 sword, 2 dagger, 3 war axe, 4 mace, 5 shield, -1 anything else
 					if (!a_f) return 0;
@@ -1680,20 +1684,34 @@ namespace FlipStatsHud {
 					if (auto* a = a_f->As<RE::TESObjectARMO>(); a && a->IsShield()) return 5;
 					return -1;
 				}
-				bool Pick(RE::PlayerCharacter* a_pc, RE::TESBoundObject* a_obj, const RE::ObjectEquipParams& a_p) {
+				bool Take(int a_code, bool a_un) {
+					for (const auto& p : kPlans)
+						if (a_code && p.code == a_code) {
+							g_plan = { a_code, p.left, a_un, p.hide, p.swap, p.end };
+							return true;
+						}
+					return false;
+				}
+				bool FirstPerson() {
 					auto* cam = RE::PlayerCamera::GetSingleton();
-					if (!g_on || !g_glob || !cam || !cam->IsInFirstPerson()) return false;
+					return g_on && g_glob && cam && cam->IsInFirstPerson();
+				}
+				bool Pick(RE::PlayerCharacter* a_pc, RE::TESBoundObject* a_obj, const RE::ObjectEquipParams& a_p) {
+					if (!FirstPerson()) return false;
 					const int nw = Kind(a_obj), l = Kind(a_pc->GetEquippedObject(true)), r = Kind(a_pc->GetEquippedObject(false));
 					const bool left = nw == 5 || (a_p.equipSlot && a_p.equipSlot->GetFormID() == 0x13F43);  // LeftHand slot
 					int code = 0;
 					if (!left && r >= 1 && r <= 4 && nw >= 1 && nw <= 4 && l >= 0) code = 100 + 10 * r + nw;
 					else if (left && nw >= 1 && nw <= 5 && l >= 0 && r >= 1 && r <= 4) code = 200 + 10 * l + nw;
-					for (const auto& p : kPlans)
-						if (code && p.code == code) {
-							g_plan = { code, p.left, p.hide, p.swap, p.draw };
-							return true;
-						}
-					return false;  // torch / spell / staff / two-handed / fists: the game's own swap, as before
+					return Take(code, false);  // torch / spell / staff / two-handed / fists: the game's own swap, as before
+				}
+				bool UnPick(RE::PlayerCharacter* a_pc, bool a_left) {  // Dec 13 v4: a hand item put away with the weapon out
+					if (!FirstPerson()) return false;
+					const int l = Kind(a_pc->GetEquippedObject(true)), r = Kind(a_pc->GetEquippedObject(false));
+					int code = 0;
+					if (!a_left && r >= 1 && r <= 4 && l >= 0) code = 100 + 10 * r;
+					else if (a_left && l >= 1 && l <= 5 && r >= 1 && r <= 4) code = 200 + 10 * l;
+					return Take(code, true);
 				}
 				// Dec 13 (user): "locked in that animation state until it's completely cleared, just how we lock the character in
 				// Immersive Interactions": no walking, fighting, menus or activating while one hand swaps
@@ -1704,7 +1722,7 @@ namespace FlipStatsHud {
 					g_swapBusy = a_on;
 					using F = RE::ControlMap::UEFlag;
 					constexpr auto kLock = static_cast<F>(static_cast<std::uint32_t>(F::kMovement) | static_cast<std::uint32_t>(F::kFighting) | static_cast<std::uint32_t>(F::kMenu) |
-															  static_cast<std::uint32_t>(F::kActivate) | static_cast<std::uint32_t>(F::kJumping));
+														  static_cast<std::uint32_t>(F::kActivate) | static_cast<std::uint32_t>(F::kJumping));
 					if (auto* cm = RE::ControlMap::GetSingleton()) cm->ToggleControls(kLock, !a_on);
 				}
 				void Hide(RE::PlayerCharacter* a_pc, bool a_on) {  // the old item's 1st-person 3D (left items hang on SHIELD, right on WEAPON)
@@ -1719,14 +1737,28 @@ namespace FlipStatsHud {
 				RE::ExtraDataList* xl = nullptr;
 				const RE::BGSEquipSlot* slot = nullptr;
 				std::int32_t count = 1;
-				bool snd = true;
+				bool snd = true, un = false;
 			};
-			Pend g_pend;  // pressed during a one-hand swap: equipped (through the hook again) once it is done
-			void EquipNow(RE::PlayerCharacter* a_pc) {  // under g_lock; g_bypass keeps the hook from taking the lock again
+			Pend g_pend;  // pressed during a one-hand swap: done (through the hooks again) once it is over
+			bool g_un = false;  // the held-back call is a put-away
+			double g_compassUntil = -1.0;  // SHIELD hidden till then (CompassTick)
+			const RE::BGSEquipSlot* Slot(bool a_left) {
+				static auto* l = RE::TESForm::LookupByID<RE::BGSEquipSlot>(0x13F43);
+				static auto* r = RE::TESForm::LookupByID<RE::BGSEquipSlot>(0x13F42);
+				return a_left ? l : r;
+			}
+			void EquipNow(RE::PlayerCharacter* a_pc) {  // under g_lock; g_bypass keeps the hooks from taking it again
 				g_bypass = true;
-				if (g_obj) RE::ActorEquipManager::GetSingleton()->EquipObject(a_pc, g_obj, g_xl, g_count, g_slot, false, false, g_snd, false);
+				if (g_obj && g_un) {
+					auto* xl = WornList(g_obj, Hand::g_plan.left ? RE::ExtraDataType::kWornLeft : RE::ExtraDataType::kWorn);
+					RE::ActorEquipManager::GetSingleton()->UnequipObject(a_pc, g_obj, xl, 1, Slot(Hand::g_plan.left), false, false, g_snd, false, nullptr);
+				} else if (g_obj) {
+					if (g_obj == g_compass) g_compassUntil = Now() + 0.35;
+					RE::ActorEquipManager::GetSingleton()->EquipObject(a_pc, g_obj, g_xl, g_count, g_slot, false, false, g_snd, false);
+				}
 				g_bypass = false;
 				g_obj = nullptr;
+				g_un = false;
 			}
 			void HandStep(RE::PlayerCharacter* a_pc, double a_now, RE::WEAPON_STATE a_ws, Pend& a_re) {  // under g_lock
 				using namespace Hand;
@@ -1734,35 +1766,44 @@ namespace FlipStatsHud {
 				if (g_phase == 1 && g_t0 < 0.0) {  // start the one-arm layer (main thread)
 					g_glob->value = static_cast<float>(g_plan.code);
 					a_pc->SetGraphVariableInt("iGPMAOffsetType", g_plan.left ? 2 : 1);
-					if (!a_pc->NotifyAnimationGraph("OffsetGPMA")) {  // refused by the graph: a plain swap, as the game does it
+					const bool ok = a_pc->NotifyAnimationGraph("OffsetGPMA");
+					logger::info("FlipSwap: {} {} code {} - layer {}", g_plan.un ? "put away" : "swap", g_plan.left ? "left" : "right", g_plan.code, ok ? "on" : "REFUSED, plain");
+					if (!ok) {  // refused by the graph: done at once, as the game does it
 						g_glob->value = 0.0f;
 						EquipNow(a_pc);
 						g_phase = 0;
 						return;
 					}
 					g_t0 = a_now;
+					g_done = false;
+					g_stopTries = 0;
 					Lock(true);
 					return;
 				}
 				if (g_phase == 1) {
-					const bool abort = a_ws != RE::WEAPON_STATE::kDrawn || t > 4.0;  // sheathing, or stuck
-					if (!abort && g_plan.hide >= 0.0f && t >= g_plan.hide) Hide(a_pc, true);
-					if ((abort || t >= g_plan.swap) && !g_stopped) {  // the hand is at the hip: stop the layer first...
-						a_pc->NotifyAnimationGraph("OffsetGPMAStop");
-						g_stopped = true;
-						g_abort = abort;
-					} else if (g_stopped) {  // ...and swap on the next frame, so the game's draw starts in the normal graph
-						g_glob->value = g_abort ? 0.0f : static_cast<float>(g_plan.draw);
-						if (g_abort) Hide(a_pc, false);  // else it comes back once the new model is on (below): unhiding before the
-						EquipNow(a_pc);                  // swap showed the old model for a frame
-						g_stopped = false;
-						g_phase = 2;
-						g_t0 = a_now;
+					const bool abort = a_ws != RE::WEAPON_STATE::kDrawn || t > g_plan.end + 2.0;  // sheathing, or stuck
+					if (!g_done) {
+						if (!abort && g_plan.hide >= 0.0f && t >= g_plan.hide) Hide(a_pc, true);
+						if (abort || t >= g_plan.swap) {  // the hand is at the hip: equip / unequip there, the layer stays on
+							EquipNow(a_pc);
+							g_done = true;
+							g_t0 -= abort ? 1e3 : 0.0;  // aborted: drop the layer right away
+						}
+						return;
+					}
+					if (t > g_plan.swap + 0.1) Hide(a_pc, false);  // the new item is attached by now (still at the hip)
+					if (t >= g_plan.end) {  // the arm is on the new idle: drop the layer (retried: a refused stop left the arm stuck before)
+						const bool ok = a_pc->NotifyAnimationGraph("OffsetGPMAStop");
+						if (ok || ++g_stopTries > 20) {
+							if (!ok) logger::info("FlipSwap: code {} - the layer never took its stop", g_plan.code);
+							Hide(a_pc, false);
+							g_phase = 2;
+							g_t0 = a_now;
+						}
 					}
 					return;
 				}
-				if (t > 0.1) Hide(a_pc, false);  // Dec 13 v2: the new item is attached by now (still at the hip)
-				if (t > 1.8) {  // our one-arm draw is over
+				if (t > 0.3) {  // the layer has blended out (its clip choice kept the code till now)
 					g_glob->value = 0.0f;
 					a_pc->SetGraphVariableInt("iGPMAOffsetType", 0);
 					g_phase = 0;
@@ -1777,6 +1818,8 @@ namespace FlipStatsHud {
 				auto* pc = PC();
 				auto* ui = RE::UI::GetSingleton();
 				if (a_actor != pc || !ui || Tab::Active()) return false;
+				RE::TESForm* back = a_obj;
+				if (a_obj == RingItem() || g_restoring.compare_exchange_strong(back, nullptr)) return false;  // Dec 13 v4: Tab's own equips
 				// Dec 13 (user): equipping from the inventory / favourites "should exit from the menu ... then play that animation" -
 				// a one-hand pair picked in those menus closes them and plays like a hotkey swap; anything else in a menu: as before
 				const bool fromMenu = ui->GameIsPaused();
@@ -1785,7 +1828,7 @@ namespace FlipStatsHud {
 				if (pc->GetEquippedObject(false) == a_obj || pc->GetEquippedObject(true) == a_obj) return false;
 				std::scoped_lock l(g_lock);
 				if (Hand::g_phase) {
-					g_pend = { a_obj, a_p.extraDataList, a_p.equipSlot, a_p.count > 0 ? a_p.count : 1, a_p.playEquipSounds };
+					g_pend = { a_obj, a_p.extraDataList, a_p.equipSlot, a_p.count > 0 ? a_p.count : 1, a_p.playEquipSounds, false };
 					return true;
 				}
 				const bool hand = g_s == S::kIdle && Hand::Pick(pc, a_obj, a_p);  // Dec 12s: only the changing arm moves
@@ -1795,6 +1838,7 @@ namespace FlipStatsHud {
 				g_slot = a_p.equipSlot;
 				g_count = a_p.count > 0 ? a_p.count : 1;
 				g_snd = a_p.playEquipSounds;
+				g_un = false;
 				if (hand) {
 					Hand::g_phase = 1;
 					Hand::g_t0 = -1.0;
@@ -1806,8 +1850,90 @@ namespace FlipStatsHud {
 				if (g_s == S::kIdle) g_s = S::kStart;
 				return true;
 			}
+			// ---- put-aways (Dec 13 v4, user: "make unequip anims as well") ------------------------------------------------
+			// The game's ActorEquipManager::UnequipObject (Address Library 37945 / 38901) calls its worker at +0x138 / +0x1B9 for
+			// every unequip (the spot Immersive Weapon Switch hooks too); a drawn one-handed item put away from a hotkey, the inventory
+			// or the favourites is held back like a swap. Dropping / selling / storing go through RemoveItem: those pass straight.
+			std::atomic<int> g_removing{ 0 };
+			thread_local double t_passEquip = -1.0;  // an equip the game is doing right now (it unequips the old item itself)
+			bool UnIntercept(RE::Actor* a_actor, RE::TESBoundObject* a_obj, const RE::ObjectEquipParams* a_p) {
+				if (!Hand::g_on || g_bypass || !a_obj || !a_p || g_removing > 0 || Now() - t_passEquip < 0.05) return false;
+				auto* pc = PC();
+				auto* ui = RE::UI::GetSingleton();
+				if (a_actor != pc || !ui || Tab::Active() || a_obj == RingItem()) return false;
+				const bool fromMenu = ui->GameIsPaused();
+				if (fromMenu && !ui->IsMenuOpen("InventoryMenu") && !ui->IsMenuOpen("FavoritesMenu")) return false;
+				if (!pc->AsActorState()->IsWeaponDrawn()) return false;
+				auto *lo = pc->GetEquippedObject(true), *ro = pc->GetEquippedObject(false);
+				bool left;
+				if (lo == a_obj && ro != a_obj) left = true;
+				else if (ro == a_obj && lo != a_obj) left = false;
+				else if (lo == a_obj) left = a_p->equipSlot == Slot(true);  // the same item in both hands
+				else return false;  // not in a hand
+				std::scoped_lock l(g_lock);
+				if (g_s != S::kIdle) return false;
+				if (Hand::g_phase) {
+					g_pend = { a_obj, nullptr, Slot(left), 1, true, true };
+					return true;
+				}
+				if (!Hand::UnPick(pc, left)) return false;
+				g_obj = a_obj;
+				g_snd = true;
+				g_un = true;
+				Hand::g_phase = 1;
+				Hand::g_t0 = -1.0;
+				if (fromMenu)
+					for (const char* m : { "InventoryMenu", "FavoritesMenu", "TweenMenu" })
+						if (ui->IsMenuOpen(m)) RE::UIMessageQueue::GetSingleton()->AddMessage(m, RE::UI_MESSAGE_TYPE::kHide, nullptr);
+				return true;
+			}
+			struct UnequipHook {
+				static std::uint64_t thunk(RE::ActorEquipManager* a_m, RE::Actor* a_a, RE::TESBoundObject* a_o, const RE::ObjectEquipParams* a_p) {
+					if (UnIntercept(a_a, a_o, a_p)) return 1;
+					return func(a_m, a_a, a_o, a_p);
+				}
+				static inline REL::Relocation<decltype(thunk)> func;
+			};
+			struct RemoveHook {  // PlayerCharacter::RemoveItem (vtable 0x56): a member function on both sides, so the hidden return slot matches
+				using Fn = RE::ObjectRefHandle (RemoveHook::*)(RE::TESBoundObject*, std::int32_t, RE::ITEM_REMOVE_REASON, RE::ExtraDataList*, RE::TESObjectREFR*, const RE::NiPoint3*, const RE::NiPoint3*);
+				static inline Fn func = nullptr;
+				RE::ObjectRefHandle Thunk(RE::TESBoundObject* a_i, std::int32_t a_n, RE::ITEM_REMOVE_REASON a_r, RE::ExtraDataList* a_x, RE::TESObjectREFR* a_to, const RE::NiPoint3* a_at, const RE::NiPoint3* a_rot) {
+					++g_removing;
+					auto h = (this->*func)(a_i, a_n, a_r, a_x, a_to, a_at, a_rot);
+					--g_removing;
+					return h;
+				}
+			};
+			void InstallUnequip() {
+				static_assert(sizeof(RemoveHook::Fn) == sizeof(std::uintptr_t));
+				const auto site = REL::RelocationID(37945, 38901).address() + REL::Relocate(0x138, 0x1B9);
+				if (*reinterpret_cast<const std::uint8_t*>(site) != 0xE8) {
+					logger::info("FlipSwap: put-away hook skipped - no call at {:X}", site - REL::Module::get().base());
+					return;
+				}
+				auto mine = &RemoveHook::Thunk;
+				std::uintptr_t a = 0;
+				std::memcpy(&a, &mine, sizeof a);
+				const auto old = REL::Relocation<std::uintptr_t>{ RE::VTABLE_PlayerCharacter[0] }.write_vfunc(0x56, a);
+				std::memcpy(&RemoveHook::func, &old, sizeof old);
+				UnequipHook::func = SKSE::GetTrampoline().write_call<5>(site, UnequipHook::thunk);
+				logger::info("FlipSwap: put-away hook on");
+			}
+			// Dec 13 v4 (user: "as soon as we press 4 ... it's already in the hand"): the compass's draw starts with the hand low
+			// (anim compass_equip_v8: out of view until ~0.35 s), but the game shows the model at once, so it rode the hand down -
+			// SHIELD stays hidden that long after a compass equip
+			void CompassTick() {
+				if (g_compassUntil < 0.0) return;
+				auto* pc = PC();
+				auto* root = pc ? pc->Get3D(true) : nullptr;
+				auto* n = root ? root->GetObjectByName("SHIELD") : nullptr;
+				const bool on = Now() < g_compassUntil;
+				if (n) n->SetAppCulled(on);
+				if (!on) g_compassUntil = -1.0;
+			}
 			void Full(RE::PlayerCharacter* pc, double now, RE::WEAPON_STATE ws);
 			void Step() {  // main thread, every frame
+				CompassTick();
 				if (g_s == S::kIdle && !Hand::g_phase) return;
 				auto* pc = PC();
 				auto* ui = RE::UI::GetSingleton();
@@ -1823,7 +1949,8 @@ namespace FlipStatsHud {
 					if (Hand::g_phase) HandStep(pc, now, ws, re);
 					else Full(pc, now, ws);
 				}
-				if (re.obj) RE::ActorEquipManager::GetSingleton()->EquipObject(pc, re.obj, re.xl, re.count, re.slot, false, false, re.snd, false);
+				if (re.obj && re.un) RE::ActorEquipManager::GetSingleton()->UnequipObject(pc, re.obj, nullptr, 1, re.slot, false, false, true, false, nullptr);
+				else if (re.obj) RE::ActorEquipManager::GetSingleton()->EquipObject(pc, re.obj, re.xl, re.count, re.slot, false, false, re.snd, false);
 			}
 			void Full(RE::PlayerCharacter* pc, double now, RE::WEAPON_STATE ws) {  // under g_lock: full sheathe, swap, draw (Dec 12n)
 				switch (g_s) {
@@ -2044,7 +2171,7 @@ namespace FlipStatsHud {
 							}
 						}
 				}
-				for (int i = 0; i < kRes; ++i) Text(a_g, std::format("RS_{}_c", i), 5, std::format("{:.0f}{}", sn.res[i], kResist[i].pct ? "%" : ""), 1.05f, 2, -0.85f);
+				for (int i = 0; i < kRes; ++i) Text(a_g, std::format("RS_{}_c", i), 5, std::format("{:.0f}{}", sn.res[i], kResist[i].pct ? "%" : ""), 1.7f, 2, -0.55f);  // Dec 13 v4: 1.05 -> 1.7, bolder glyphs (5 px tall digits flickered under DLSS; flick/sim.py)
 			}
 
 			// ---- Dec 12m: our own models, hung on the skeleton --------------------------------------------------------
@@ -2134,7 +2261,7 @@ namespace FlipStatsHud {
 			// any more. First person: a fixed spot + turn in NPC L Hand's frame, so it moves AND turns with the hand like a spell cast
 			// from the palm (at the rest pose it sits where the old code put it, facing the camera: preview/lock.py on the Tab hold v3 and
 			// the compass v8 hold). Third person: turned to face the camera here.
-			constexpr float kLockT[2][3] = { { -1.102f, -5.124f, 3.69f }, { -0.75f, -7.329f, 6.215f } };  // vitals v5: on the palm (preview/lock.py palm_lock); clock Dec 13: ON the dial (dial_lock)
+			constexpr float kLockT[2][3] = { { -1.884f, -7.314f, 2.771f }, { -0.75f, -7.329f, 6.215f } };  // vitals v5: on the palm (preview/lock.py palm_lock), Dec 13 v4: 2.5 further off it (user: the thumb / wrist covered the rings; preview/thumbchk2.py: the thumb tip comes 1.7 through); clock Dec 13: ON the dial (dial_lock)
 			constexpr float kLockR[2][3][3] = { { { 0.9483f, -0.054f, -0.3128f }, { -0.3099f, -0.37f, -0.8758f }, { -0.0684f, 0.9274f, -0.3677f } },  // palm's turn, 55 % toward the camera
 				{ { 0.7248f, -0.6808f, -0.1052f }, { -0.543f, -0.4706f, -0.6955f }, { 0.424f, 0.5612f, -0.7108f } } };  // Dec 13: facing the camera, averaged over the hold loop
 			constexpr float kLockS[2] = { 1.4f, 1.0f };
@@ -2614,6 +2741,7 @@ namespace FlipStatsHud {
 		logger::info("FlipStatsHud: compass {}, sigil {}, Tab key {} after {} s, low health {} (heartbeat {}, imod {})", g_compass != nullptr, g_sigil != nullptr,
 			g_key, g_hold, g_low, Low::g_beatA != nullptr, Low::g_imod != nullptr);
 		HudHook::func = REL::Relocation<std::uintptr_t>{ RE::VTABLE_HUDMenu[0] }.write_vfunc(0x5, HudHook::thunk);
+		if (Swap::Hand::g_on) Swap::InstallUnequip();  // Dec 13 v4: put-aways animated too
 		if (g_key && RingItem()) {
 			TabHook::func = REL::Relocation<std::uintptr_t>{ RE::VTABLE_MenuOpenHandler[0] }.write_vfunc(0x5, TabHook::thunk);
 			static Sink sink;
@@ -2623,4 +2751,10 @@ namespace FlipStatsHud {
 }
 
 void FlipStatsHudInit() { FlipStatsHud::Init(); }
-bool FlipSwapIntercept(RE::Actor* a_actor, RE::TESBoundObject* a_obj, const RE::ObjectEquipParams& a_p) { return FlipStatsHud::Swap::Intercept(a_actor, a_obj, a_p); }
+bool FlipSwapIntercept(RE::Actor* a_actor, RE::TESBoundObject* a_obj, const RE::ObjectEquipParams& a_p) {
+	using namespace FlipStatsHud;
+	if (Swap::Intercept(a_actor, a_obj, a_p)) return true;
+	Swap::t_passEquip = Now();  // the game equips it now: its own unequip of the old item passes the put-away hook
+	if (a_obj && a_obj == g_compass && a_actor == PC()) Swap::g_compassUntil = Now() + 0.35;
+	return false;
+}

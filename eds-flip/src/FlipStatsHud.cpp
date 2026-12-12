@@ -2194,6 +2194,40 @@ namespace FlipStatsHud {
 				}
 				a_o->local.rotate = W.rotate.Transpose() * F;
 			}
+			// Dec 13 (user screenshot: time / date right of the compass, the date half behind the thumb): the preview's hand ->
+			// dial offset is not the game's, so the clock now goes to the compass model's own dial (PC_Dial in the first-person
+			// 3D), 4 units along the line to the real camera (Main::WorldRootCamera - IC's camera, not cameraRoot) so it stays
+			// centred on the dial on screen and in front of the fingers, upright and facing the camera, scaled back to its size
+			void DialFace(RE::NiAVObject* a_o, float a_sc) {
+				auto* pc = PC();
+				auto* root = pc ? pc->Get3D(true) : nullptr;
+				auto* dial = root ? root->GetObjectByName("PC_Dial") : nullptr;
+				auto* cam = RE::Main::WorldRootCamera();
+				auto* par = a_o ? a_o->parent : nullptr;
+				if (!dial || !cam || !par) return;  // no compass model: the hand lock stays
+				const RE::NiPoint3 d0 = dial->world.translate;
+				RE::NiPoint3 v = cam->world.translate - d0;
+				const float D = v.Length();
+				if (D < 2.0f) return;
+				v = v / D;
+				const float push = std::min(4.0f, D * 0.4f);
+				const RE::NiPoint3 at = d0 + v * push;
+				const auto& W = par->world;
+				const float ws = W.scale > 1e-4f ? W.scale : 1.0f;
+				a_o->local.translate = (W.rotate.Transpose() * (at - W.translate)) / ws;
+				RE::NiPoint3 x = RE::NiPoint3(0.0f, 0.0f, 1.0f).Cross(v);
+				if (x.Length() < 1e-3f) return;
+				x = x / x.Length();
+				const RE::NiPoint3 y = v.Cross(x);
+				RE::NiMatrix3 F;
+				for (int r = 0; r < 3; ++r) {
+					F.entry[r][0] = (&x.x)[r];
+					F.entry[r][1] = (&y.x)[r];
+					F.entry[r][2] = (&v.x)[r];
+				}
+				a_o->local.rotate = W.rotate.Transpose() * F;
+				a_o->local.scale = a_sc * kLockS[1] * (D - push) / std::max(D - 1.0f, 1.0f) / ws;  // the v5 sizes were made 1 unit off the dial
+			}
 			float ChargeOf(bool a_left) {  // an enchanted weapon's charge 0..1, -1 for none
 				auto* pc = PC();
 				auto* w = pc->GetEquippedObject(a_left);
@@ -2230,6 +2264,7 @@ namespace FlipStatsHud {
 						Place(o, RE::NiPoint3(kBase[k][0], kBase[k][1], kBase[k][2]), w == 1 ? g_fwd : g_fwd * 0.5f, w == 1 && k == 0 ? g_centre : 0.0f, sc);
 						if (w == 1) Lock(o, k, sc);  // Dec 12u v3: locked to the hand in 3D
 						else Face(o);
+						if (w == 1 && k == 1) DialFace(o, sc);  // Dec 13: the clock sits on the compass's own dial
 						if (k == 0) {
 							// Dec 13 (user): "only refresh on a change ... health and these things can only update every 2 seconds" - the
 							// rings, gear and resistances are read when the HUD opens, then every 2 s
@@ -2350,7 +2385,7 @@ namespace FlipStatsHud {
 							Set(mv, p + ".ic._visible", GV(false));  // hidden until sized (it showed full size for a moment)
 							Call(ic, "loadMovie", { GV(s.src.c_str()) });
 							s.loaded = "loading:" + s.src;
-						} else if (mv->GetVariable(&tf, (p + ".ic._totalframes").c_str()) && tf.IsNumber() && tf.GetNumber() > 1.0) {
+						} else if (Set(mv, p + ".ic._visible", GV(false)), mv->GetVariable(&tf, (p + ".ic._totalframes").c_str()) && tf.IsNumber() && tf.GetNumber() >= 1.0) {  // Dec 13: one-frame icon movies too (the compass icon showed huge, unsized)
 							Call(ic, "gotoAndStop", { GV(s.label.c_str()) });
 							GV iw, ih;
 							mv->GetVariable(&iw, (p + ".ic._width").c_str());

@@ -676,7 +676,8 @@ namespace FlipPerkTree {
 					if (i.ranks > 1) name += "   (" + std::to_string(i.owned) + " / " + std::to_string(i.ranks) + ")";
 					prompt = Status(k, can);
 					if (g_zoomDef >= 0) head = name + "<br><font size='24'>" + prompt + "</font>";
-					else cap = name;
+					else if (!(i.next && i.req > 0.f)) cap = name;   // v27 (user: two names overlapping): with a level box the name
+					                                                 // already stands beside it - the caption only names the others
 				}
 				Set(a_mv, "_root.pageTree.tTitle.htmlText", head);
 				BigCard(a_mv);
@@ -743,7 +744,8 @@ namespace FlipPerkTree {
 					if (!a_mv->GetVariable(&c, q.c_str()) || !c.IsDisplayObject()) continue;
 					g_lbOn[k] = lv;   // (shown at once, faded by LabelFade; a hidden one fades out as it was)
 					if (lv) c.SetMember("_visible", RE::GFxValue(true));
-					if (main) {   // its name beside its box (or where the box would be), outward
+					if (main && lv) {   // its name beside its box, outward - v27 (user: two names overlapping): only with a box; a perk
+						                // with no level needed has no box, and the caption under the tree already names it
 						const auto&       d = g_defs[k];
 						const bool        left = d.side < 0;
 						std::string       name = Name(i.next ? i.next : i.first);
@@ -876,7 +878,7 @@ namespace FlipPerkTree {
 								  Num(i.req) + "</font></font>";
 							lv = true;
 						}
-						if (main) {   // v18 (user): the hovered perk's name over its level
+						if (main && lv) {   // v18 (user): the hovered perk's name over its level (v27: only over a level - else the caption names it)
 							std::string name = Name(i.next ? i.next : i.first);
 							if (i.ranks > 1) name += " (" + std::to_string(i.owned) + "/" + std::to_string(i.ranks) + ")";
 							txt = "<font size='21' color='#3C2816'>" + name + "</font>" + (lv ? "<br>" + txt : std::string());

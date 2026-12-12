@@ -2074,10 +2074,10 @@ namespace FlipStatsHud {
 			// any more. First person: a fixed spot + turn in NPC L Hand's frame, so it moves AND turns with the hand like a spell cast
 			// from the palm (at the rest pose it sits where the old code put it, facing the camera: preview/lock.py on the Tab hold v3 and
 			// the compass v8 hold). Third person: turned to face the camera here.
-			constexpr float kLockT[2][3] = { { -4.628f, -17.082f, 3.866f }, { -0.649f, -11.742f, 3.863f } };  // vitals: Tab hold v4
-			constexpr float kLockR[2][3][3] = { { { 0.6194f, -0.3644f, -0.6954f }, { -0.7485f, -0.5413f, -0.383f }, { -0.2368f, 0.7577f, -0.6081f } },
+			constexpr float kLockT[2][3] = { { -1.102f, -5.124f, 3.69f }, { -0.649f, -11.742f, 3.863f } };  // vitals v5: on the palm (preview/lock.py palm_lock)
+			constexpr float kLockR[2][3][3] = { { { 0.9483f, -0.054f, -0.3128f }, { -0.3099f, -0.37f, -0.8758f }, { -0.0684f, 0.9274f, -0.3677f } },  // palm's turn, 55 % toward the camera
 				{ { 0.7213f, -0.6845f, -0.1057f }, { -0.5469f, -0.4692f, -0.6934f }, { 0.425f, 0.5579f, -0.7128f } } };
-			constexpr float kLockS[2] = { 1.3f, 1.0f };
+			constexpr float kLockS[2] = { 1.4f, 1.0f };
 			// Dec 12u v4 (user): the rings and the card show only once the healing draw is done; the card pops out from behind the
 			// rings like the perk book's cards (slight overshoot); let go of Tab -> the card slides back in, then the rings close,
 			// then the hand goes down (Lower() waits for this)
@@ -2099,8 +2099,11 @@ namespace FlipStatsHud {
 				}
 				if (auto* c = N(a_g, "CARD")) {
 					Vis(c, cp > 0.01f);
-					c->local.translate = RE::NiPoint3(11.6f * Back(cp), 0.0f, -0.3f * (1.0f - cp));
-					c->local.scale = 0.35f + 0.65f * Ease(cp);
+					// v5 (user): on the LEFT of the wheel (the screen's middle stays free); it grows out of the rings' edge with its
+					// inner edge held just outside them (rings 6.2 out, 0.5 gap, card 8.6 wide), so it never covers them
+					const float k = 0.35f + 0.65f * Back(cp);
+					c->local.translate = RE::NiPoint3(-(6.7f + 4.3f * k), 0.0f, 0.0f);
+					c->local.scale = k;
 				}
 			}
 			void Lock(RE::NiAVObject* a_o, int a_k, float a_sc) {

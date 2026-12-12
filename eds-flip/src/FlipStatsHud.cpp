@@ -106,19 +106,17 @@ namespace FlipStatsHud {
 			float k = 1.0f;
 			bool fp = false;
 
-			float m[4][4]{};                          // the game's world -> screen matrix, copied once a frame
-			RE::NiRect<float> port{ 0.0f, 1.0f, 1.0f, 0.0f };
+			float m[4][4]{};                          // the game's world -> screen matrix, copied once a frame, translation zeroed
+			const RE::NiRect<float>* port = nullptr;
 			RE::NiPoint3 cam{};                       // the camera's spot, read with the nodes (see To)
 			// Dec 12b: from the camera, not from the world origin. Improved Camera moves the camera and the first-person
 			// arms together each frame (TranslateCamera / TranslateFirstPersonModel); the HUD runs on its own thread and
 			// may read before or after that, so only the offset from the camera is steady. Rows 0, 1 and 3 of the matrix
 			// are linear in (point - camera), so the turn part alone maps that offset. No near-plane cut (hands are near).
 			bool To(const RE::NiPoint3& a_p, float& a_x, float& a_y) const {
-				const RE::NiPoint3 d = a_p - cam;
-				const float w = m[3][0] * d.x + m[3][1] * d.y + m[3][2] * d.z;
-				if (w < 1e-5f) return false;
-				a_x = ((m[0][0] * d.x + m[0][1] * d.y + m[0][2] * d.z) / w + 1.0f) * 0.5f * (port.right - port.left) + port.left;
-				a_y = ((m[1][0] * d.x + m[1][1] * d.y + m[1][2] * d.z) / w + 1.0f) * 0.5f * (port.top - port.bottom) + port.bottom;
+				float z = 0.0f;
+				if (!port || (m[3][0] * (a_p.x - cam.x) + m[3][1] * (a_p.y - cam.y) + m[3][2] * (a_p.z - cam.z)) < 1e-5f) return false;
+				if (!RE::NiCamera::WorldPtToScreenPt3(m, *port, a_p - cam, a_x, a_y, z, 1e-5f)) return false;
 				a_x = 0.5f + (a_x - 0.5f) * k;
 				a_y = 0.5f + (a_y - 0.5f) * k;
 				a_x = rect.left + (rect.right - rect.left) * a_x;
@@ -148,7 +146,8 @@ namespace FlipStatsHud {
 				std::memcpy(p.m, gm, sizeof p.m);
 				if (std::memcmp(p.m, gm, sizeof p.m) == 0) break;
 			}
-			p.port = *gport;
+			for (int i = 0; i < 4; ++i) p.m[i][3] = 0.0f;  // (point - camera) goes in: the turn part alone
+			p.port = gport;
 			if (cam->cameraRoot) p.cam = cam->cameraRoot->world.translate;
 			p.fp = cam->IsInFirstPerson();
 			if (const auto& rt = cam->GetRuntimeData2(); p.fp && g_fovFix && rt.firstPersonFOV > 1.0f && rt.worldFOV > 1.0f) {
@@ -511,19 +510,6 @@ namespace FlipStatsHud {
 			Call(c, "endFill");
 		}
 
-		// an arc from the top, clockwise, frac of a full turn
-		void Arc(GV& c, double r, double frac) {
-			if (frac <= 0.002) return;
-			const double total = std::min(frac, 1.0) * 2.0 * kPi;
-			const int n = std::max(1, static_cast<int>(std::ceil(total / (kPi / 4.0))));
-			const double step = total / n, rc = r / std::cos(step / 2.0);
-			Call(c, "moveTo", { GV(0.0), GV(-r) });
-			for (int k = 1; k <= n; ++k) {
-				const double a1 = k * step, am = a1 - step / 2.0;
-				Call(c, "curveTo", { GV(rc * std::sin(am)), GV(-rc * std::cos(am)), GV(r * std::sin(a1)), GV(-r * std::cos(a1)) });
-			}
-		}
-
 		// ---- durability icons (Dec 11f) --------------------------------------------------------------------------------
 		// user: "forget the human HUD... keep the same sort of thing which we had earlier, and instead of the percentage or
 		// the letters, we just show the actual icons... the icons which are right now used for the item degradation...
@@ -778,26 +764,64 @@ namespace FlipStatsHud {
 			g_snap = std::move(s);
 		}
 
+		// Dec 12b (user: "the scale lines along it are unnecessary - just keep it solid, but with paint / ink line effects",
+		// two brush strokes as the look): each ring is one filled stroke with ragged edges (fixed noise along the angle, so
+		// a redraw doesn't shimmer), pressed down at the start, thinning into a dry, frayed tail with bristle streaks, and a
+		// few thin dry-brush gaps inside it. No glow, ticks or motes.
+		double Noise(double a_x, double a_seed) {  // smooth value noise, -1..1
+			const double x = a_x + a_seed * 31.7;
+			const double fl = std::floor(x), f = x - fl, u = f * f * (3.0 - 2.0 * f);
+			auto h = [](double n) {
+				std::uint32_t k = static_cast<std::uint32_t>(static_cast<std::int64_t>(n) & 0xFFFFFFFF) * 2654435761u;
+				k ^= k >> 13;
+				k *= 0x5BD1E995u;
+				k ^= k >> 15;
+				return (k & 0xFFFF) / 32767.5 - 1.0;
+			};
+			return h(fl) * (1.0 - u) + h(fl + 1.0) * u;
+		}
+
 		void DrawRing(GV& g, const Ring& a_r, double a_v) {
 			Call(g, "clear");
 			if (a_v <= 0.002) return;
-			const double layers[4][2] = { { 13.0, 6.0 }, { 8.5, 14.0 }, { 5.5, 40.0 }, { 3.4, 97.0 } };  // width, alpha: soft halo -> hot core (Dec 11e: thicker core)
-			for (int i = 0; i < 4; ++i) {
-				Call(g, "lineStyle", { GV(layers[i][0]), GV(i == 3 ? a_r.light : a_r.color), GV(layers[i][1]), GV(false), GV("normal"), GV("round"), GV("round") });
-				Arc(g, a_r.r, a_v);
+			const double end = a_v * 2.0 * kPi, R = a_r.r, w = 7.0, sd = a_r.r * 0.37;
+			auto pt = [&](double a, double rr, bool line) {
+				Call(g, line ? "lineTo" : "moveTo", { GV(rr * std::sin(a)), GV(-rr * std::cos(a)) });
+			};
+			auto half = [&](double a, double edge) {  // half the stroke's width at angle a, on one edge
+				const double t = a / end;
+				double k = std::min(1.0, 0.55 + a / 0.12 * 0.45);                // pressed down at the start
+				if (t > 0.8) k *= std::max(0.15, 1.0 - (t - 0.8) / 0.2 * 0.85);  // lifting off at the end
+				const double rough = 0.16 * Noise(a * 7.0, sd + edge) + 0.07 * Noise(a * 23.0, sd + edge + 4.0);
+				return w * 0.5 * k * (1.0 + rough);
+			};
+			const int n = std::max(10, static_cast<int>(end / 0.035));
+			Call(g, "lineStyle");
+			Call(g, "beginFill", { GV(a_r.color), GV(94.0) });
+			for (int i = 0; i <= n; ++i) {
+				const double a = end * i / n;
+				pt(a, R + half(a, 0.3), i > 0);
 			}
-			const double end = a_v * 2.0 * kPi;
-			Call(g, "lineStyle", { GV(1.2), GV(a_r.light), GV(55.0), GV(false), GV("normal"), GV("none"), GV("round") });
-			for (double a = 0.0; a < end; a += kPi / 15.0) {  // rune ticks across the ring
-				const double s = std::sin(a), co = std::cos(a);
-				Call(g, "moveTo", { GV((a_r.r - 4.5) * s), GV(-(a_r.r - 4.5) * co) });
-				Call(g, "lineTo", { GV((a_r.r + 4.5) * s), GV(-(a_r.r + 4.5) * co) });
+			for (int i = n; i >= 0; --i) {
+				const double a = end * i / n;
+				pt(a, R - half(a, 0.7), true);
 			}
-			Call(g, "lineStyle", { GV(0.8), GV(a_r.light), GV(40.0) });
-			for (double a = 0.05; a + 0.12 < end; a += 0.21) {  // a broken hairline just inside
-				const double rr = a_r.r - 6.5;
-				Call(g, "moveTo", { GV(rr * std::sin(a)), GV(-rr * std::cos(a)) });
-				Call(g, "lineTo", { GV(rr * std::sin(a + 0.12)), GV(-rr * std::cos(a + 0.12)) });
+			Call(g, "endFill");
+			// the dry tail: bristles running on past the end, thin and fading
+			for (int b = 0; b < 6; ++b) {
+				const double off = (b - 2.5) * w * 0.15, len = 0.05 + 0.09 * (0.5 + 0.5 * Noise(b * 1.9, sd + 9.0));
+				const double a0 = std::max(0.0, end - 0.06), a1 = std::min(end + len * std::min(1.0, end / 0.6), 2.0 * kPi + 0.2);
+				Call(g, "lineStyle", { GV(0.6 + 0.5 * (0.5 + 0.5 * Noise(b * 3.1, sd))), GV(a_r.color), GV(55.0 + 30.0 * Noise(b, sd + 2.0)), GV(false), GV("normal"), GV("round"), GV("round") });
+				pt(a0, R + off, false);
+				for (int i = 1; i <= 6; ++i) pt(a0 + (a1 - a0) * i / 6.0, R + off * (1.0 + 0.25 * i / 6.0), true);
+			}
+			// dry-brush gaps inside the stroke: a few thin pale streaks along it
+			Call(g, "lineStyle", { GV(0.7), GV(a_r.light), GV(38.0), GV(false), GV("normal"), GV("round"), GV("round") });
+			for (int sIdx = 0; sIdx < 4; ++sIdx) {
+				const double a0 = (0.15 + 0.2 * sIdx + 0.08 * Noise(sIdx * 2.3, sd + 6.0)) * end, a1 = a0 + (0.06 + 0.05 * (0.5 + 0.5 * Noise(sIdx, sd + 7.0))) * end;
+				const double off = w * 0.22 * Noise(sIdx * 1.3, sd + 8.0);
+				pt(a0, R + off, false);
+				for (int i = 1; i <= 8; ++i) pt(a0 + (a1 - a0) * i / 8.0, R + off, true);
 			}
 		}
 
@@ -816,7 +840,7 @@ namespace FlipStatsHud {
 				ring.last = -1.0;
 				const std::string p = R + "." + ring.name;
 				Clip(mv, R, ring.name, d++);
-				Set(mv, p + ".blendMode", GV("add"));
+				Set(mv, p + ".blendMode", GV("normal"));  // Dec 12b: solid ink (was additive glow)
 				for (int k = 0; k < kMotes + 1; ++k) {  // three motes + the spark at the end ("o3")
 					const std::string n = std::format("o{}", k);
 					GV o;
@@ -985,8 +1009,10 @@ namespace FlipStatsHud {
 			for (auto& ring : g_rings) {
 				const double v = Pct(ring.av);
 				const std::string p = R + "." + ring.name;
-				Set(mv, p + "._alpha", GV(85.0 + 15.0 * std::sin(t * 2.0 * kPi * 0.7 + ring.r)));  // a slow shimmer
+				Set(mv, p + "._alpha", GV(100.0));  // Dec 12b: solid ink, no shimmer and no motes
 				for (int k = 0; k <= kMotes; ++k) {
+					Set(mv, std::format("{}.o{}._visible", p, k), GV(false));
+					if (k <= kMotes) continue;
 					const std::string o = std::format("{}.o{}", p, k);
 					Set(mv, o + "._visible", GV(v > 0.002));
 					if (v <= 0.002) continue;
@@ -1247,8 +1273,8 @@ namespace FlipStatsHud {
 				return;
 			}
 			const auto me = pc->CreateRefHandle();
-			RE::ProcessLists::GetSingleton()->ForEachModelEffect([&](RE::ModelReferenceEffect& a_e) {
-				if (a_e.artObject == g_handArt && a_e.target == me) a_e.finished = true;
+			RE::ProcessLists::GetSingleton()->ForEachModelEffect([&](RE::ModelReferenceEffect* a_e) {
+				if (a_e && a_e->artObject == g_handArt && a_e->target == me) a_e->finished = true;
 				return RE::BSContainer::ForEachResult::kContinue;
 			});
 		}

@@ -1495,14 +1495,16 @@ namespace FlipStatsHud {
 					x += kAdv[c - 32] * a_h;
 				}
 			}
-			// the bar against what the character really has at most: base + the buffs, not lowered by penalties (user:
-			// starving / debilitated / cold shrink the maximum and the bar must show that)
+			// the bar against what the character would have at most without the needs penalties (user: starving / debilitated /
+			// cold shrink the maximum and the bar must show that). Dec 12j: Survival Mode Improved lowers the maximum with a
+			// permanent modifier and keeps that penalty in Variable02 (stamina) / 03 (magicka) / 04 (health) - its own
+			// AvPenaltyManager::GetMaxAttributeAv adds it back the same way (buffs stay counted, unlike the 12i guess)
 			float TruePct(RE::ActorValue a_av) {
 				auto* pc = PC();
 				if (!pc) return 0.0f;
 				auto* o = pc->AsActorValueOwner();
-				const float mx = o->GetBaseActorValue(a_av) + std::max(0.0f, pc->GetActorValueModifier(RE::ACTOR_VALUE_MODIFIER::kPermanent, a_av)) +
-				                 std::max(0.0f, pc->GetActorValueModifier(RE::ACTOR_VALUE_MODIFIER::kTemporary, a_av));
+				const RE::ActorValue pen = a_av == RE::ActorValue::kHealth ? RE::ActorValue::kVariable04 : a_av == RE::ActorValue::kStamina ? RE::ActorValue::kVariable02 : RE::ActorValue::kVariable03;
+				const float mx = o->GetPermanentActorValue(a_av) + pc->GetActorValueModifier(RE::ACTOR_VALUE_MODIFIER::kTemporary, a_av) + std::max(0.0f, o->GetActorValue(pen));
 				return mx > 0.0f ? std::clamp(o->GetActorValue(a_av) / mx, 0.0f, 1.0f) : 0.0f;
 			}
 			void Extras(Group& a_g) {  // icons + numbers round the rings, from the 4-a-second snapshot
@@ -1520,7 +1522,7 @@ namespace FlipStatsHud {
 					Vis(slot, i < n);
 					if (i >= n) continue;
 					const Piece& pc = sn.pieces[i];
-					const float a = static_cast<float>((90.0 + (i - (n - 1) / 2.0) * 22.0) * kPi / 180.0), r = 100.0f * 6.0f / 78.0f;
+					const float a = static_cast<float>((90.0 + (i - (n - 1) / 2.0) * 22.0) * kPi / 180.0), r = 5.8f;
 					slot->local.translate = RE::NiPoint3(r * std::sin(a), r * std::cos(a), 0.0f);
 					const int tier = std::clamp(static_cast<int>(std::floor((pc.val - 100.0) / (2000.0 / 7.0))), 0, 6);
 					const std::uint32_t col = pc.brk ? static_cast<std::uint32_t>(Settings::GetSingleton()->ED_Color_Broken) : kTier[tier];
@@ -1533,9 +1535,9 @@ namespace FlipStatsHud {
 					Cell(ic, cell);
 					Tint(ic, col);
 				}
-				for (int i = 0; i < kRes; ++i) Text(a_g, std::format("RS_{}_c", i), 5, std::format("{:.0f}{}", sn.res[i], kResist[i].pct ? "%" : ""), 0.7f, 2, -0.62f);
-				Text(a_g, "GD_c", 7, std::to_string(sn.gold), 0.75f, 0, 0.65f);
-				Text(a_g, "WT_c", 11, std::format("{:.0f}/{:.0f}", sn.weight, sn.carry), 0.75f, 0, 0.65f);
+				for (int i = 0; i < kRes; ++i) Text(a_g, std::format("RS_{}_c", i), 5, std::format("{:.0f}{}", sn.res[i], kResist[i].pct ? "%" : ""), 0.62f, 2, -0.55f);
+				Text(a_g, "GD_c", 7, std::to_string(sn.gold), 0.66f, 0, 0.55f);
+				Text(a_g, "WT_c", 11, std::format("{:.0f}/{:.0f}", sn.weight, sn.carry), 0.66f, 0, 0.55f);
 				int row = 0;
 				for (int j = 0; j < 7; ++j) {
 					const auto& list = j < 3 ? sn.bad : sn.good;
@@ -1544,8 +1546,8 @@ namespace FlipStatsHud {
 					const bool on = idx < list.size();
 					Vis(line, on);
 					if (!on || !line) continue;
-					line->local.translate.y = 7.4f + 0.8f * row++;
-					Text(a_g, std::format("EF_{}_c", j), 34, list[idx], 0.6f, 1, 0.0f);
+					line->local.translate.y = 5.3f + 0.7f * row++;
+					Text(a_g, std::format("EF_{}_c", j), 34, list[idx], 0.55f, 1, 0.0f);
 				}
 			}
 			void Tick() {
@@ -1573,6 +1575,14 @@ namespace FlipStatsHud {
 						o->local.scale = v == 1 ? 1.0f : g_tpScale;
 						Vis(o, kind < 2 || fuel >= 0.0f);
 						if (kind == 0) {
+							// Dec 12j (user: off centre from the absorb-health glow): centred on the hand's magic node, where that glow sits
+							auto* mn = Node(v == 1, "NPC L MagicNode [LMag]");
+							auto* pos = o->parent;
+							auto* base = pos ? pos->parent : nullptr;
+							if (mn && base && base->world.scale > 1e-4f) {
+								const RE::NiPoint3 d = mn->world.translate - base->world.translate;
+								pos->local.translate = (base->world.rotate.Transpose() * d) / base->world.scale;
+							}
 							Ring(g, 0, "R_H", TruePct(RE::ActorValue::kHealth));
 							Ring(g, 1, "R_S", TruePct(RE::ActorValue::kStamina));
 							Ring(g, 2, "R_M", TruePct(RE::ActorValue::kMagicka));

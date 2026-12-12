@@ -1639,6 +1639,7 @@ namespace FlipStatsHud {
 					int code = 0;
 					bool left = false;
 					float hide = -1.0f, swap = 0.0f;  // seconds into the layer clip: hide the old item's 3D, swap
+					int draw = 50;                    // FLIP_HandSwap while the game's swap draw plays (Dec 13 v2: picks the old -> new crossfade)
 				};
 				Plan g_plan;
 				int g_phase = 0;  // 0 idle, 1 layer playing, 2 the game's draw playing
@@ -1649,20 +1650,27 @@ namespace FlipStatsHud {
 				// a shield or a weapon (right: any one-handed weapon). The code picks the OAR layer clip (anim/swaps_all.py):
 				// 100 + 10 old + new (right), 200 + 10 old + new (left; shield = 5, empty = 0); hide / swap = the seconds into
 				// that clip where the old item is behind the back / the hand is where the new item's draw starts.
-				struct PlanRow { int code; bool left; float hide, swap; };
+				// Dec 13 v2 (user: flicker at the swap): + the phase-2 value (2000 + 10 old + new right, 3000 + 10 oldgroup + newgroup
+				// left) so the swap draw crossfades the other arm from the OLD pair's idle; hide = 0.1 s before the swap (the old item's
+				// tip was still on screen at the hip), from a shield as before
+				struct PlanRow { int code; bool left; float hide, swap; int draw; };
 				constexpr PlanRow kPlans[] = {
-					{ 111, false, -1.000f, 1.230f }, { 112, false, -1.000f, 1.230f }, { 113, false, -1.000f, 1.230f }, { 114, false, -1.000f, 1.230f },
-					{ 121, false, -1.000f, 1.230f }, { 122, false, -1.000f, 1.230f }, { 123, false, -1.000f, 1.230f }, { 124, false, -1.000f, 1.230f },
-					{ 131, false, -1.000f, 1.197f }, { 132, false, -1.000f, 1.197f }, { 133, false, -1.000f, 1.197f }, { 134, false, -1.000f, 1.197f },
-					{ 141, false, -1.000f, 1.197f }, { 142, false, -1.000f, 1.197f }, { 143, false, -1.000f, 1.197f }, { 144, false, -1.000f, 1.197f },
-					{ 201, true, -1.000f, 0.530f }, { 202, true, -1.000f, 0.530f }, { 203, true, -1.000f, 0.530f }, { 204, true, -1.000f, 0.530f },
-					{ 205, true, -1.000f, 0.530f }, { 211, true, -1.000f, 0.830f }, { 212, true, -1.000f, 0.830f }, { 213, true, -1.000f, 0.830f },
-					{ 214, true, -1.000f, 0.830f }, { 215, true, -1.000f, 0.830f }, { 221, true, -1.000f, 0.830f }, { 222, true, -1.000f, 0.830f },
-					{ 223, true, -1.000f, 0.830f }, { 224, true, -1.000f, 0.830f }, { 225, true, -1.000f, 0.830f }, { 231, true, -1.000f, 0.830f },
-					{ 232, true, -1.000f, 0.830f }, { 233, true, -1.000f, 0.830f }, { 234, true, -1.000f, 0.830f }, { 235, true, -1.000f, 0.830f },
-					{ 241, true, -1.000f, 0.830f }, { 242, true, -1.000f, 0.830f }, { 243, true, -1.000f, 0.830f }, { 244, true, -1.000f, 0.830f },
-					{ 245, true, -1.000f, 0.830f }, { 251, true, 0.900f, 1.330f }, { 252, true, 0.900f, 1.330f }, { 253, true, 0.900f, 1.330f },
-					{ 254, true, 0.900f, 1.330f }, { 255, true, 0.900f, 1.330f }
+					{ 111, false, 1.130f, 1.230f, 2011 }, { 112, false, 1.130f, 1.230f, 2012 }, { 113, false, 1.130f, 1.230f, 2013 },
+					{ 114, false, 1.130f, 1.230f, 2014 }, { 121, false, 1.130f, 1.230f, 2021 }, { 122, false, 1.130f, 1.230f, 2022 },
+					{ 123, false, 1.130f, 1.230f, 2023 }, { 124, false, 1.130f, 1.230f, 2024 }, { 131, false, 1.097f, 1.197f, 2031 },
+					{ 132, false, 1.097f, 1.197f, 2032 }, { 133, false, 1.097f, 1.197f, 2033 }, { 134, false, 1.097f, 1.197f, 2034 },
+					{ 141, false, 1.097f, 1.197f, 2041 }, { 142, false, 1.097f, 1.197f, 2042 }, { 143, false, 1.097f, 1.197f, 2043 },
+					{ 144, false, 1.097f, 1.197f, 2044 }, { 201, true, 0.430f, 0.530f, 3001 }, { 202, true, 0.430f, 0.530f, 3001 },
+					{ 203, true, 0.430f, 0.530f, 3001 }, { 204, true, 0.430f, 0.530f, 3001 }, { 205, true, 0.430f, 0.530f, 3000 },
+					{ 211, true, 0.730f, 0.830f, 3011 }, { 212, true, 0.730f, 0.830f, 3011 }, { 213, true, 0.730f, 0.830f, 3011 },
+					{ 214, true, 0.730f, 0.830f, 3011 }, { 215, true, 0.730f, 0.830f, 3010 }, { 221, true, 0.730f, 0.830f, 3011 },
+					{ 222, true, 0.730f, 0.830f, 3011 }, { 223, true, 0.730f, 0.830f, 3011 }, { 224, true, 0.730f, 0.830f, 3011 },
+					{ 225, true, 0.730f, 0.830f, 3010 }, { 231, true, 0.730f, 0.830f, 3011 }, { 232, true, 0.730f, 0.830f, 3011 },
+					{ 233, true, 0.730f, 0.830f, 3011 }, { 234, true, 0.730f, 0.830f, 3011 }, { 235, true, 0.730f, 0.830f, 3010 },
+					{ 241, true, 0.730f, 0.830f, 3011 }, { 242, true, 0.730f, 0.830f, 3011 }, { 243, true, 0.730f, 0.830f, 3011 },
+					{ 244, true, 0.730f, 0.830f, 3011 }, { 245, true, 0.730f, 0.830f, 3010 }, { 251, true, 0.900f, 1.330f, 3001 },
+					{ 252, true, 0.900f, 1.330f, 3001 }, { 253, true, 0.900f, 1.330f, 3001 }, { 254, true, 0.900f, 1.330f, 3001 },
+					{ 255, true, 0.900f, 1.330f, 3000 }
 				};
 				int Kind(RE::TESForm* a_f) {  // 0 empty, 1 sword, 2 dagger, 3 war axe, 4 mace, 5 shield, -1 anything else
 					if (!a_f) return 0;
@@ -1681,16 +1689,16 @@ namespace FlipStatsHud {
 					else if (left && nw >= 1 && nw <= 5 && l >= 0 && r >= 1 && r <= 4) code = 200 + 10 * l + nw;
 					for (const auto& p : kPlans)
 						if (code && p.code == code) {
-							g_plan = { code, p.left, p.hide, p.swap };
+							g_plan = { code, p.left, p.hide, p.swap, p.draw };
 							return true;
 						}
 					return false;  // torch / spell / staff / two-handed / fists: the game's own swap, as before
 				}
-				void Hide(RE::PlayerCharacter* a_pc, bool a_on) {  // the old left item's 1st-person 3D (it hangs on SHIELD)
+				void Hide(RE::PlayerCharacter* a_pc, bool a_on) {  // the old item's 1st-person 3D (left items hang on SHIELD, right on WEAPON)
 					if (g_hidden == a_on) return;
 					g_hidden = a_on;
 					if (auto* root = a_pc->Get3D(true))
-						if (auto* n = root->GetObjectByName("SHIELD")) n->SetAppCulled(a_on);
+						if (auto* n = root->GetObjectByName(g_plan.left ? "SHIELD" : "WEAPON")) n->SetAppCulled(a_on);
 				}
 			}
 			struct Pend {
@@ -1730,15 +1738,16 @@ namespace FlipStatsHud {
 						g_stopped = true;
 						g_abort = abort;
 					} else if (g_stopped) {  // ...and swap on the next frame, so the game's draw starts in the normal graph
-						g_glob->value = g_abort ? 0.0f : 50.0f;
-						Hide(a_pc, false);
-						EquipNow(a_pc);
+						g_glob->value = g_abort ? 0.0f : static_cast<float>(g_plan.draw);
+						if (g_abort) Hide(a_pc, false);  // else it comes back once the new model is on (below): unhiding before the
+						EquipNow(a_pc);                  // swap showed the old model for a frame
 						g_stopped = false;
 						g_phase = 2;
 						g_t0 = a_now;
 					}
 					return;
 				}
+				if (t > 0.1) Hide(a_pc, false);  // Dec 13 v2: the new item is attached by now (still at the hip)
 				if (t > 1.8) {  // our one-arm draw is over
 					g_glob->value = 0.0f;
 					a_pc->SetGraphVariableInt("iGPMAOffsetType", 0);

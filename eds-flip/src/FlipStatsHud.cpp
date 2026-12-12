@@ -1366,6 +1366,181 @@ namespace FlipStatsHud {
 			bool Shown() { return false; }
 		}
 
+		// ---- low health ----------------------------------------------------------------------------------------------
+		namespace Low {
+			RE::BGSSoundDescriptorForm *g_beatA = nullptr, *g_beatB = nullptr;
+			RE::TESImageSpaceModifier* g_imod = nullptr;
+			RE::BSSoundHandle g_snd;
+			int g_kind = 0;
+			double g_pulse = 0.0, g_last = 0.0;
+			float g_prev = 1.0f, g_shock = 0.0f, g_cut = 22000.0f;
+			using HurtFn = void (*)(float);
+			HurtFn g_cam = nullptr;
+			bool g_camLooked = false;
+
+			float LogLerp(float a, float b, float t) { return std::exp(std::log(a) + (std::log(b) - std::log(a)) * std::clamp(t, 0.0f, 1.0f)); }
+
+			void Tick() {
+				auto* pc = PC();
+				if (!pc) return;
+				const double now = Now();
+				const float dt = static_cast<float>(std::clamp(now - g_last, 0.0, 0.1));
+				g_last = now;
+				const bool dead = pc->IsDead();
+				const float hp = dead ? 1.0f : Pct(RE::ActorValue::kHealth);
+				const float h = std::clamp((g_lowAt - hp) / std::max(0.05f, g_lowAt - 0.05f), 0.0f, 1.0f);
+				if (!dead && ((g_prev - hp >= 0.12f && hp < 0.5f) || (g_prev >= 0.25f && hp < 0.25f))) g_shock = 1.0f;
+				g_prev = hp;
+				g_shock = std::max(0.0f, g_shock - dt / 4.5f);
+
+				const int kind = h <= 0.0f ? 0 : (h > 0.66f ? 2 : 1);
+				if (kind != g_kind) {
+					g_kind = kind;
+					if (g_snd.IsValid()) g_snd.FadeOutAndRelease(400);
+					g_snd = RE::BSSoundHandle{};
+					if (auto* d = kind == 2 ? g_beatB : kind == 1 ? g_beatA : nullptr) {
+						RE::BSAudioManager::GetSingleton()->BuildSoundDataFromDescriptor(g_snd, d);
+						g_snd.Play();
+					}
+				}
+				if (g_snd.IsValid()) g_snd.SetVolume(0.35f + 0.65f * h);
+				if (h > 0.0f && g_imod && now >= g_pulse) {
+					RE::ImageSpaceModifierInstanceForm::Trigger(g_imod, 0.3f + 0.7f * h, nullptr);
+					g_pulse = now + 1.0 - 0.35 * h;
+				}
+				float target = h > 0.0f ? LogLerp(5000.0f, 900.0f, h) : 22000.0f;
+				target = std::min(target, LogLerp(22000.0f, 350.0f, std::sqrt(g_shock)));
+				g_cut = target < g_cut ? target : g_cut + (target - g_cut) * std::min(1.0f, dt * 1.5f);  // drops at once, comes back slowly
+				FlipAudioMuffle(g_cut, 1.0f - 0.35f * std::max(h * 0.6f, g_shock));
+				if (!g_camLooked) {
+					g_camLooked = true;
+					if (auto* m = REX::W32::GetModuleHandleA("FLIP_CameraLife.dll")) g_cam = reinterpret_cast<HurtFn>(REX::W32::GetProcAddress(m, "FLIP_CL_Hurt"));
+					logger::info("FlipStatsHud: Camera Life hurt shake {}", g_cam ? "found" : "not found");
+				}
+				if (g_cam) g_cam(std::max(h, g_shock * 0.8f));
+			}
+		}
+
+		// ---- the screen's edges: a quick red blink for something harmful, a warm gold glow for something good -------
+		// A Scaleform overlay (like the eyelids), so it sits over Improved Camera's view and over the low-health pulse
+		// (that one is an image-space effect): a harmful blink always shows, even at low health.
+		namespace Edge {
+			double g_t0 = -10.0;
+			int g_kind = 0;  // 1 harmful, 2 good
+
+			bool Make(RE::GFxMovieView* mv) {
+				if (!Clip(mv, "_root", "FLIP_Edge", 31000)) return false;
+				const auto r = mv->GetVisibleFrameRect();
+				const double L = r.left, T = r.top, W = r.right - r.left, H = r.bottom - r.top;
+				for (int k = 0; k < 2; ++k) {
+					const std::string n = k ? "gold" : "red", p = "_root.FLIP_Edge." + n;
+					GV c;
+					if (!Clip(mv, "_root.FLIP_Edge", n, k + 1) || !Get(mv, p, c)) continue;
+					const double col = static_cast<double>(k ? 0xF2C060 : 0xB01010);
+					GV colors, alphas, ratios, m;
+					mv->CreateArray(&colors);
+					mv->CreateArray(&alphas);
+					mv->CreateArray(&ratios);
+					const double a[3] = { 0.0, k ? 25.0 : 40.0, k ? 70.0 : 92.0 }, q[3] = { 135.0, 205.0, 255.0 };
+					for (int i = 0; i < 3; ++i) {
+						colors.PushBack(GV(col));
+						alphas.PushBack(GV(a[i]));
+						ratios.PushBack(GV(q[i]));
+					}
+					mv->CreateObject(&m);
+					m.SetMember("matrixType", GV("box"));
+					m.SetMember("x", GV(L));
+					m.SetMember("y", GV(T));
+					m.SetMember("w", GV(W));
+					m.SetMember("h", GV(H));
+					m.SetMember("r", GV(0.0));
+					GV args[5] = { GV("radial"), colors, alphas, ratios, m };
+					c.Invoke("beginGradientFill", nullptr, args, 5);
+					Call(c, "moveTo", { GV(L), GV(T) });
+					Call(c, "lineTo", { GV(L + W), GV(T) });
+					Call(c, "lineTo", { GV(L + W), GV(T + H) });
+					Call(c, "lineTo", { GV(L), GV(T + H) });
+					Call(c, "lineTo", { GV(L), GV(T) });
+					Call(c, "endFill");
+					Set(mv, p + "._visible", GV(false));
+				}
+				return true;
+			}
+
+			void Flash(int a_kind) {
+				g_kind = a_kind;
+				g_t0 = Now();
+			}
+
+			void Tick(RE::GFxMovieView* mv, double a_now) {
+				GV c;
+				if (!Get(mv, "_root.FLIP_Edge", c) && !Make(mv)) return;
+				const double t = a_now - g_t0;
+				double red = 0.0, gold = 0.0;
+				if (g_kind == 1) red = t < 0.06 ? t / 0.06 : t < 0.11 ? 1.0 : std::max(0.0, 1.0 - (t - 0.11) / 0.45);
+				else if (g_kind == 2) gold = t < 0.15 ? t / 0.15 : std::max(0.0, 1.0 - (t - 0.15) / 0.9);
+				Set(mv, "_root.FLIP_Edge.red._visible", GV(red > 0.0));
+				Set(mv, "_root.FLIP_Edge.red._alpha", GV(red * 100.0));
+				Set(mv, "_root.FLIP_Edge.gold._visible", GV(gold > 0.0));
+				Set(mv, "_root.FLIP_Edge.gold._alpha", GV(gold * 100.0));
+			}
+		}
+
+		// ---- a new timed effect on you (seen 4x a second): harmful -> red blink + blur pulse + a fizzle, good -> gold glow
+		// + the shrine blessing chime. The same spell's effect counts again only after 10 s without it (no spam from DoTs).
+		namespace Watch {
+			std::unordered_map<std::uint64_t, double> g_seen;
+			double g_next = 0.0, g_lastScan = 0.0, g_flash = 0.0;
+			bool g_seeded = false;
+			RE::BGSSoundDescriptorForm *g_bad = nullptr, *g_good = nullptr;
+
+			void Play(RE::BGSSoundDescriptorForm* a_d) {
+				if (!a_d) return;
+				RE::BSSoundHandle h;
+				RE::BSAudioManager::GetSingleton()->BuildSoundDataFromDescriptor(h, a_d);
+				h.Play();
+			}
+
+			void Tick(double a_now) {
+				if (a_now < g_next) return;
+				if (a_now - g_lastScan > 2.0) {  // a load / a long menu: learn what's there without a fuss
+					g_seen.clear();
+					g_seeded = false;
+				}
+				g_lastScan = a_now;
+				g_next = a_now + 0.25;
+				auto* list = PC()->AsMagicTarget()->GetActiveEffectList();
+				if (!list) return;
+				int bad = 0, good = 0;
+				for (auto* ae : *list) {
+					if (!Shown(ae) || ae->duration < 3.0f) continue;  // Dec 11b: only effects the game itself lists, 3 s and longer
+					auto* base = ae->GetBaseObject();
+					if (ae->spell) {
+						const auto ty = ae->spell->GetSpellType();
+						if (ty == RE::MagicSystem::SpellType::kAbility || ty == RE::MagicSystem::SpellType::kDisease) continue;
+					}
+					const std::uint64_t key = (static_cast<std::uint64_t>(ae->spell ? ae->spell->GetFormID() : 0) << 32) | base->GetFormID();
+					const auto it = g_seen.find(key);
+					const bool fresh = it == g_seen.end() || a_now - it->second > 10.0;
+					g_seen[key] = a_now;
+					if (fresh && g_seeded) ++(base->IsDetrimental() ? bad : good);
+				}
+				g_seeded = true;
+				std::erase_if(g_seen, [a_now](const auto& kv) { return a_now - kv.second > 30.0; });
+				if ((bad || good) && a_now - g_flash < 3.0) return;  // one blink per 3 s at most
+				if (bad || good) g_flash = a_now;
+				if (bad) {
+					Edge::Flash(1);
+					Play(g_bad);
+					if (Low::g_imod) RE::ImageSpaceModifierInstanceForm::Trigger(Low::g_imod, 0.55f, nullptr);
+					Low::g_pulse = a_now + 0.8;  // the low-health pulse waits, so the blink reads on its own
+				} else if (good) {
+					Edge::Flash(2);
+					Play(g_good);
+				}
+			}
+		}
+
 		// ---- animated hand swaps (Dec 12n) ---------------------------------------------------------------------------
 		// User: "we are unable to play unequip animations and equip animations when we are swapping between items... in
 		// combat... first we unequip, then we have the other thing getting in our hand". The game has draw and sheathe

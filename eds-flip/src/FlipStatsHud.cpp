@@ -935,19 +935,22 @@ namespace FlipStatsHud {
 			float hx = 0, hy = 0;
 			bool show = false;
 			if (a_held) {
-				RE::NiAVObject* anchor = Held3D(pj.fp);
-				if (!anchor) anchor = Node(pj.fp, "SHIELD");
-				show = anchor && pj.To(anchor->world.translate, hx, hy);
+				// Dec 12 (user): "parented to the hand bone... centered on the hand exactly where the compass is normally" -
+				// the compass model's dial centre (Plain Compass Compass.nif: PC_Dial at (-0.48, 0.72, 4.01) from its root),
+				// taken from the SHIELD node both held items hang on; never lifted, moved or clamped to the screen.
+				if (auto* sh = Node(pj.fp, "SHIELD")) {
+					const V3 ctr = sh->world.translate + (Col(sh, 0) * -0.48f + Col(sh, 1) * 0.72f + Col(sh, 2) * 4.01f) * sh->world.scale;
+					show = pj.To(ctr, hx, hy);
+				}
 			}
 			if (!have && (!show || !MakeRings(mv))) return;
 			Set(mv, R + "._visible", GV(show));
-			const double H = pj.rect.bottom - pj.rect.top, W = pj.rect.right - pj.rect.left;
+			const double H = pj.rect.bottom - pj.rect.top;
 			const double rp = std::max(20.0, g_ringScreen * H);  // the outer ring's radius on screen
 			const double s = rp / kR;
-			const double x = std::clamp(static_cast<double>(hx), pj.rect.left + rp * 2.2, pj.rect.left + W - rp * 2.2);
-			const double y = std::clamp(static_cast<double>(hy) - rp * 1.45, pj.rect.top + rp * 1.7, pj.rect.top + H - rp * 1.7);
+			const double x = hx, y = hy;
 			const double t = Now();
-			Cast(mv, show, hx, hy, static_cast<float>(x), static_cast<float>(y), t, s);
+			Cast(mv, false, hx, hy, static_cast<float>(x), static_cast<float>(y), t, s);  // the rings sit on the hand: no spark stream
 			if (!show) return;
 			Set(mv, R + "._x", GV(x));
 			Set(mv, R + "._y", GV(y));

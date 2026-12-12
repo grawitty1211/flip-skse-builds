@@ -54,6 +54,7 @@
 #include <unordered_map>
 #include <numbers>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -667,7 +668,7 @@ namespace FlipStatsHud {
 			out.push_back(head);
 			for (auto sl : { S::kBody, S::kHands, S::kFeet }) out.push_back(FindEquippedArmor(ch, sl));
 			auto* l = pc->GetEquippedObject(true);
-			if (g_mine && g_prev) {
+			if (g_prev) {  // up, or on its way back (Restore)
 				if (g_prev->IsWeapon() || g_prev->IsArmor()) out.emplace_back(g_prev, g_prevXL);
 			} else if (auto sh = FindEquippedArmor(ch, S::kShield); sh.baseForm)
 				out.push_back(sh);
@@ -1675,12 +1676,31 @@ namespace FlipStatsHud {
 			});
 		}
 
+		// Dec 12k (user: "hands get stuck in combat... as soon as we leave the tab button, the thing which was being swapped
+		// out comes back almost immediately... the shield kind of flickers"): both swaps now go through the game's own
+		// equip queue (it waits while an attack, draw or sheathe plays, so the arm's animation state follows) instead of
+		// applying at once, and the hand stays up at least kMinUpMs, so a quick tap never swaps twice within a few frames
+		constexpr int kMinUpMs = 450;
+		std::chrono::steady_clock::time_point g_upAt;
+		int g_seq = 0;  // a new Raise cancels a restore still waiting
+		void Later(int a_ms, int a_seq, int a_try);
+
 		void Raise() {
 			auto* pc = PC();
 			auto* item = RingItem();
 			auto* bo = item ? item->As<RE::TESBoundObject>() : nullptr;
+			if (!pc || !bo) return;
+			++g_seq;
+			if (pc->GetEquippedObject(true) == item) {  // already in hand
+				if (g_prev && !g_mine) {  // raised again before the old piece came back: keep it up
+					g_mine = true;
+					g_upAt = std::chrono::steady_clock::now();
+					HandArt(true);
+					CastSnd::Start();
+				}
+				return;  // else the player put it there: it stays
+			}
 			g_mine = false;
-			if (!pc || !bo || pc->GetEquippedObject(true) == item) return;  // already in hand: it stays there
 			if (pc->GetItemCount(bo) <= 0) {
 				if (bo != g_sigil) {
 					RE::DebugNotification("You have no compass.");
@@ -1694,24 +1714,27 @@ namespace FlipStatsHud {
 				g_prevXL = WornList(g_prev, RE::ExtraDataType::kWornLeft);
 				if (!g_prevXL) g_prevXL = WornList(g_prev, RE::ExtraDataType::kWorn);
 			}
-			RE::ActorEquipManager::GetSingleton()->EquipObject(pc, bo, nullptr, 1, nullptr, false, false, false, true);
+			RE::ActorEquipManager::GetSingleton()->EquipObject(pc, bo, nullptr, 1, nullptr, true, false, false, false);  // queued
 			g_mine = true;
+			g_upAt = std::chrono::steady_clock::now();
 			HandArt(true);
 			CastSnd::Start();
 		}
 
-		void Lower() {
+		// the old piece goes back once the sigil is really in hand (a queued equip lands a moment later)
+		void Restore(int a_seq, int a_try) {
 			auto* pc = PC();
 			auto* eq = RE::ActorEquipManager::GetSingleton();
 			auto* item = RingItem();
-			if (!g_mine || !pc || !eq || !item) return;
-			g_mine = false;
-			HandArt(false);
-			CastSnd::Stop();
-			if (pc->GetEquippedObject(true) != item) return;  // something else took the hand meanwhile
+			if (a_seq != g_seq || g_mine || !pc || !eq || !item) return;  // raised again meanwhile
+			if (pc->GetEquippedObject(true) != item) {  // still queued, or something else took the hand
+				if (a_try < 6) Later(200, a_seq, a_try + 1);
+				else g_prev = nullptr;
+				return;
+			}
 			auto* prev = std::exchange(g_prev, nullptr);
 			if (!prev) {
-				eq->UnequipObject(pc, item->As<RE::TESBoundObject>(), nullptr, 1, nullptr, false, false, false, true);
+				eq->UnequipObject(pc, item->As<RE::TESBoundObject>(), nullptr, 1, nullptr, true, false, false, false);
 				return;
 			}
 			static auto* left = RE::TESForm::LookupByID<RE::BGSEquipSlot>(0x13F43);
@@ -1720,8 +1743,24 @@ namespace FlipStatsHud {
 			else if (auto* b = prev->As<RE::TESBoundObject>()) {
 				auto* w = prev->As<RE::TESObjectWEAP>();
 				const bool both = w && (w->IsTwoHandedSword() || w->IsTwoHandedAxe() || w->IsBow() || w->IsCrossbow());
-				eq->EquipObject(pc, b, g_prevXL, 1, w && !both ? left : nullptr, false, false, false, true);
+				eq->EquipObject(pc, b, g_prevXL, 1, w && !both ? left : nullptr, true, false, false, false);
 			}
+		}
+
+		void Later(int a_ms, int a_seq, int a_try) {
+			std::thread([=] {
+				std::this_thread::sleep_for(std::chrono::milliseconds(a_ms));
+				SKSE::GetTaskInterface()->AddTask([=] { Restore(a_seq, a_try); });
+			}).detach();
+		}
+
+		void Lower() {
+			if (!g_mine) return;
+			g_mine = false;
+			HandArt(false);
+			CastSnd::Stop();
+			const auto up = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - g_upAt).count();
+			Later(static_cast<int>(std::max<long long>(0, kMinUpMs - up)), g_seq, 0);
 		}
 
 		// Tab never reaches the game's menu opener directly: the input sink below decides

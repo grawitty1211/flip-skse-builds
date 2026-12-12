@@ -335,30 +335,44 @@ namespace FlipStatsHud {
 		double g_scan = 0.0;
 		std::vector<std::string> g_hideWidgets;
 
+		// Dec 12q (user: "revert all the damn changes ... for UI removal ... so that all my bars come back exactly how they
+		// were ... holding down tab ... we can see all the UI as normal ... it should have an ease in and ease out ... it
+		// shouldn't be possible to see this anywhere else"): the vanilla meters and compass bar, the STB widgets (gold,
+		// weight, level, resistances, time and date, play time, shout, equipped items, durability) and every SkyUI widget but
+		// ours fade in over 0.25 s while the sigil is up and out over 0.35 s after. Crosshair, prompts, notifications and
+		// subtitles stay as they are; the hand charge meters are the capsules (Capsule below).
+		double g_fade = 0.0, g_fadeT = 0.0;
+		std::vector<std::string> g_widgets;  // SkyUI widget paths, all but ours, rescanned every 2 s
 		void Hide(RE::GFxMovieView* mv, bool a_rings, double a_now) {
+			const double dt = std::clamp(a_now - g_fadeT, 0.0, 0.1);
+			g_fadeT = a_now;
+			g_fade = std::clamp(g_fade + (a_rings ? dt / 0.25 : -dt / 0.35), 0.0, 1.0);
+			const double a = 100.0 * g_fade * g_fade * (3.0 - 2.0 * g_fade);
+			const bool vis = a > 0.5;
 			const std::string base = "_root.HUDMovieBaseInstance.";
-			for (const char* n : { "Health", "Magica", "Stamina", "LeftChargeMeterAnim", "RightChargeMeterAnim", "ChargeMeterBaseAlt", "ChargeMeterBase" })
+			for (const char* n : { "Health", "Magica", "Stamina", "CompassShoutMeterHolder" }) {
+				Set(mv, base + n + "._visible", GV(vis));
+				Set(mv, base + n + "._alpha", GV(a));
+			}
+			for (const char* n : { "LeftChargeMeterAnim", "RightChargeMeterAnim", "ChargeMeterBaseAlt", "ChargeMeterBase" })
 				Set(mv, base + n + "._visible", GV(false));
 			if (!g_enemy) Set(mv, base + "EnemyHealth_mc._visible", GV(false));
-			Set(mv, "_root.shoutWidget._visible", GV(a_rings));  // STB's shout meter lives inside the HUD
+			Set(mv, "_root.shoutWidget._visible", GV(vis));  // STB's shout meter lives inside the HUD
+			Set(mv, "_root.shoutWidget._alpha", GV(a));
 			auto* ui = RE::UI::GetSingleton();
-			struct W { const char* name; bool withRings; };
-			for (const W& w : { W{ "shoutWidget", true }, W{ "playtimeWidget", true }, W{ "goldWidget", false }, W{ "weightWidget", false },
-					 W{ "equipWidget_STB", false }, W{ "lvlWidget", false }, W{ "resistWidget", false }, W{ "gametimeWidget", false },
-					 W{ "DurabilityMenu", false } }) {
-				const bool want = w.withRings && a_rings;
-				auto m = ui->GetMenu(w.name);
-				if (m && m->uiMovie && m->uiMovie->GetVisible() != want) m->uiMovie->SetVisible(want);
+			for (const char* w : { "shoutWidget", "playtimeWidget", "goldWidget", "weightWidget", "equipWidget_STB", "lvlWidget", "resistWidget", "gametimeWidget", "DurabilityMenu" }) {
+				auto m = ui->GetMenu(w);
+				if (!m || !m->uiMovie) continue;
+				if (m->uiMovie->GetVisible() != vis) m->uiMovie->SetVisible(vis);
+				if (vis) m->uiMovie->SetVariable("_root._alpha", GV(a));
 			}
-			for (const auto& p : g_hideWidgets) {
-				Set(mv, p + "._visible", GV(false));
-				Set(mv, p + "._alpha", GV(0.0));
+			for (const auto& p : g_widgets) {
+				Set(mv, p + "._visible", GV(vis));
+				Set(mv, p + "._alpha", GV(a));
 			}
-			// SkyUI widgets in the HUD: the Active Effects icons (Biggie Traits' potion bottles among them) and the Witcher
-			// toxicity meter - the sigil's buff / harmful lists replace them. Our own (FLIP eyelids) and the rest stay.
 			if (a_now < g_scan) return;
 			g_scan = a_now + 2.0;
-			g_hideWidgets.clear();
+			g_widgets.clear();
 			static bool logged = false;
 			std::string all;
 			for (int i = 0; i < 128; ++i) {
@@ -369,7 +383,7 @@ namespace FlipStatsHud {
 				std::string u = url.GetString();
 				std::ranges::transform(u, u.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
 				if (!logged) all += " " + u.substr(u.find_last_of("/\\") == std::string::npos ? 0 : u.find_last_of("/\\") + 1);
-				if (u.find("activeeffects") != std::string::npos || u.find("witchertoxicity") != std::string::npos) g_hideWidgets.push_back(p);
+				if (u.find("flip") == std::string::npos) g_widgets.push_back(p);  // our own (eyelids) stay as they are
 			}
 			if (!logged && !all.empty()) {
 				logged = true;
@@ -1190,340 +1204,166 @@ namespace FlipStatsHud {
 			}
 		}
 
-		// ---- hold Tab: the Vital Sigil (Dec 12m) ---------------------------------------------------------------------
-		// User: "use the same animation as absorb health instead of the compass one... this arm animation is from healing
-		// spell... it also has a draw animation... it should appear when the hands open up... first we unequip, then we have
-		// the other thing getting in our hand". Holding Tab now readies a do-nothing copy of Healing in the left hand
-		// (FLIP - Vitals.esp SPEL 0x801: Healing's own effect at magnitude 0, cost 0 - its hand pose, orb and sounds come
-		// with it). What is drawn is put away first (the game's sheathe), the spell goes into the left hand and is drawn (the
-		// game's draw), and the HUD shows once the hands are up. On release: put away, the old left-hand piece back, drawn
-		// again if it was. Pausing (console, menus) while it is held keeps it up; equipping something else meanwhile ends it
-		// and leaves the new item alone.
-		bool g_down = false, g_up = false;
+		// ---- hold Tab: the Vital Sigil (Dec 12q: back to a left-hand item) -------------------------------------------
+		// User: "holding down tab will basically cast that healing animation... by the left hand automatically, and this
+		// should not unequip right hand items... only left hand items should be unequipped". The sigil (FLIP - Vitals.esp
+		// LIGH 0x800) is a torch-type item, so it takes the left hand only - the right hand and the drawn / sheathed state
+		// stay as they are - and its arm pose is the healing self-cast loop (OAR, FLIP - Steadfast "FLIP Vital Sigil"). The
+		// healing spell's own hand art (Skyrim ARTO 0x1C859, Restore Health's casting art) and cast loop (SNDR 0x3E958) come
+		// with it. Equips go through the game's queue; the hand stays up at least kMinUpMs; the old piece comes back once
+		// the sigil is really in hand. Pausing while held keeps it up; another hotkey meanwhile ends it and leaves that item.
+		bool g_down = false, g_up = false, g_upPaused = false;
 		std::atomic<bool> g_keyHeld{ false };  // the Tab key as the input events last said
-		namespace Tab {
-			enum class S { kIdle, kSheathe, kDraw, kUp, kDown, kRestore };
-			S g_s = S::kIdle;
-			double g_t = 0.0, g_upAt = 0.0;
-			bool g_wasDrawn = false, g_wantDown = false, g_upPaused = false;
-			RE::SpellItem* g_spell = nullptr;
-
-			bool Active() { return g_s != S::kIdle; }
-			bool Shown() { return g_s == S::kUp; }
-			const RE::BGSEquipSlot* LeftSlot() {
-				static auto* s = RE::TESForm::LookupByID<RE::BGSEquipSlot>(0x13F43);
-				return s;
+		RE::BGSArtObject* g_handArt = nullptr;
+		void HandArt(bool a_on) {
+			auto* pc = PC();
+			if (!pc || !g_handArt) return;
+			if (a_on) {
+				RE::NiAVObject* hand = Node(true, "NPC L MagicNode [LMag]");
+				pc->ApplyArtObject(g_handArt, -1.0f, nullptr, false, false, hand);
+				return;
 			}
-			RE::ExtraDataList* WornList(RE::TESForm* a_form, RE::ExtraDataType a_type) {
-				auto* ch = PC()->GetInventoryChanges();
-				if (!ch || !ch->entryList) return nullptr;
-				for (auto* e : *ch->entryList) {
-					if (!e || e->object != a_form || !e->extraLists) continue;  // (GetObject is a Windows macro here)
-					for (auto* x : *e->extraLists)
-						if (x && x->HasType(a_type)) return x;
-				}
-				return nullptr;
-			}
-			void End() {
-				g_s = S::kIdle;
-				g_mine = false;
-				g_prev = nullptr;
-				g_prevXL = nullptr;
-				g_wantDown = g_upPaused = false;
-			}
-			void Up(RE::PlayerCharacter* a_pc) {  // the spell into the left hand, then the game's draw
-				RE::ActorEquipManager::GetSingleton()->EquipSpell(a_pc, g_spell, LeftSlot());
-				a_pc->DrawWeaponMagicHands(true);
-				g_s = S::kDraw;
-				g_t = Now();
-			}
-			void PutBack(RE::PlayerCharacter* a_pc) {  // the old left-hand piece, or an empty hand
-				auto* eq = RE::ActorEquipManager::GetSingleton();
-				auto* prev = std::exchange(g_prev, nullptr);
-				g_mine = false;
-				if (!prev) {
-					a_pc->DeselectSpell(g_spell);
-					return;
-				}
-				if (prev->Is(RE::FormType::Spell))
-					eq->EquipSpell(a_pc, prev->As<RE::SpellItem>(), LeftSlot());
-				else if (auto* b = prev->As<RE::TESBoundObject>()) {
-					auto* w = prev->As<RE::TESObjectWEAP>();
-					const bool both = w && (w->IsTwoHandedSword() || w->IsTwoHandedAxe() || w->IsBow() || w->IsCrossbow());
-					eq->EquipObject(a_pc, b, g_prevXL, 1, w && !both ? LeftSlot() : nullptr, true, false, false, false);
-				}
-			}
-			void Raise() {
-				auto* pc = PC();
-				if (!pc || !g_spell) return;
-				if (g_s == S::kSheathe || g_s == S::kDraw || g_s == S::kUp) {  // held again before it went: it stays
-					g_wantDown = false;
-					return;
-				}
-				if (g_s != S::kIdle) return;  // ponytail: still putting it away - this press is dropped, hold again
-				auto* left = pc->GetEquippedObject(true);
-				g_prev = left == g_spell ? nullptr : left;
-				g_prevXL = nullptr;
-				if (g_prev && !g_prev->Is(RE::FormType::Spell)) {
-					g_prevXL = WornList(g_prev, RE::ExtraDataType::kWornLeft);
-					if (!g_prevXL) g_prevXL = WornList(g_prev, RE::ExtraDataType::kWorn);
-				}
-				g_mine = true;
-				g_wantDown = g_upPaused = false;
-				g_wasDrawn = pc->AsActorState()->IsWeaponDrawn();
-				Gather();  // the numbers ready for the first frame it shows
-				if (g_wasDrawn) {  // put away first, with the game's own sheathe
-					pc->DrawWeaponMagicHands(false);
-					g_s = S::kSheathe;
-					g_t = Now();
-				} else
-					Up(pc);
-			}
-			void Lower() {
-				if (g_s != S::kIdle) g_wantDown = true;
-			}
-			// every frame on the main thread while active
-			void Step() {
-				if (g_s == S::kIdle) return;
-				auto* pc = PC();
-				auto* ui = RE::UI::GetSingleton();
-				if (!pc || !ui) return;
-				const bool paused = ui->GameIsPaused();
-				if (g_upPaused && !paused) {  // back from the pause: still held? then its release lowers it
-					g_upPaused = false;
-					if (g_keyHeld)
-						g_up = g_down = true;
-					else
-						g_wantDown = true;
-				}
-				if (paused) return;
-				const double now = Now();
-				const auto ws = pc->AsActorState()->GetWeaponState();
-				auto* left = pc->GetEquippedObject(true);
-				switch (g_s) {
-				case S::kSheathe:
-					if (ws == RE::WEAPON_STATE::kSheathed || now - g_t > 2.0) Up(pc);
-					break;
-				case S::kDraw:
-					if (now - g_t > 0.3 && left != g_spell) {  // something else took the hand
-						End();
-						break;
-					}
-					if (ws == RE::WEAPON_STATE::kDrawn || now - g_t > 3.0) {
-						g_s = S::kUp;
-						g_upAt = now;
-					}
-					break;
-				case S::kUp:
-					if (left != g_spell) {  // user: another hotkey while held - that item stays, nothing of the sigil lingers
-						End();
-						break;
-					}
-					if (ws == RE::WEAPON_STATE::kSheathed) {  // put away by hand (R): just the old piece back
-						g_wasDrawn = false;
-						g_s = S::kDown;
-						g_t = now - 10.0;
-					} else if (g_wantDown) {
-						pc->DrawWeaponMagicHands(false);
-						g_s = S::kDown;
-						g_t = now;
-					}
-					break;
-				case S::kDown:
-					if (ws == RE::WEAPON_STATE::kSheathed || now - g_t > 2.0) {
-						PutBack(pc);
-						if (g_wasDrawn) {
-							g_s = S::kRestore;
-							g_t = now;
-						} else
-							End();
-					}
-					break;
-				case S::kRestore:
-					if (left != g_spell || now - g_t > 1.0) {  // the old piece is back in hand: draw as before
-						pc->DrawWeaponMagicHands(true);
-						End();
-					}
-					break;
-				default:
-					break;
-				}
-			}
+			const auto me = pc->CreateRefHandle();
+			RE::ProcessLists::GetSingleton()->ForEachModelEffect([&](RE::ModelReferenceEffect* a_e) {
+				if (a_e && a_e->artObject == g_handArt && a_e->target == me) a_e->finished = true;
+				return RE::BSContainer::ForEachResult::kContinue;
+			});
 		}
-
-		// ---- low health ----------------------------------------------------------------------------------------------
-		namespace Low {
-			RE::BGSSoundDescriptorForm *g_beatA = nullptr, *g_beatB = nullptr;
-			RE::TESImageSpaceModifier* g_imod = nullptr;
-			RE::BSSoundHandle g_snd;
-			int g_kind = 0;
-			double g_pulse = 0.0, g_last = 0.0;
-			float g_prev = 1.0f, g_shock = 0.0f, g_cut = 22000.0f;
-			using HurtFn = void (*)(float);
-			HurtFn g_cam = nullptr;
-			bool g_camLooked = false;
-
-			float LogLerp(float a, float b, float t) { return std::exp(std::log(a) + (std::log(b) - std::log(a)) * std::clamp(t, 0.0f, 1.0f)); }
-
-			void Tick() {
+		namespace CastSnd {
+			RE::BGSSoundDescriptorForm* g_loop = nullptr;
+			RE::BSSoundHandle g_h;
+			double g_t0 = 0.0;
+			void Start() {
 				auto* pc = PC();
-				if (!pc) return;
-				const double now = Now();
-				const float dt = static_cast<float>(std::clamp(now - g_last, 0.0, 0.1));
-				g_last = now;
-				const bool dead = pc->IsDead();
-				const float hp = dead ? 1.0f : Pct(RE::ActorValue::kHealth);
-				const float h = std::clamp((g_lowAt - hp) / std::max(0.05f, g_lowAt - 0.05f), 0.0f, 1.0f);
-				if (!dead && ((g_prev - hp >= 0.12f && hp < 0.5f) || (g_prev >= 0.25f && hp < 0.25f))) g_shock = 1.0f;
-				g_prev = hp;
-				g_shock = std::max(0.0f, g_shock - dt / 4.5f);
-
-				const int kind = h <= 0.0f ? 0 : (h > 0.66f ? 2 : 1);
-				if (kind != g_kind) {
-					g_kind = kind;
-					if (g_snd.IsValid()) g_snd.FadeOutAndRelease(400);
-					g_snd = RE::BSSoundHandle{};
-					if (auto* d = kind == 2 ? g_beatB : kind == 1 ? g_beatA : nullptr) {
-						RE::BSAudioManager::GetSingleton()->BuildSoundDataFromDescriptor(g_snd, d);
-						g_snd.Play();
-					}
-				}
-				if (g_snd.IsValid()) g_snd.SetVolume(0.35f + 0.65f * h);
-				if (h > 0.0f && g_imod && now >= g_pulse) {
-					RE::ImageSpaceModifierInstanceForm::Trigger(g_imod, 0.3f + 0.7f * h, nullptr);
-					g_pulse = now + 1.0 - 0.35 * h;
-				}
-				float target = h > 0.0f ? LogLerp(5000.0f, 900.0f, h) : 22000.0f;
-				target = std::min(target, LogLerp(22000.0f, 350.0f, std::sqrt(g_shock)));
-				g_cut = target < g_cut ? target : g_cut + (target - g_cut) * std::min(1.0f, dt * 1.5f);  // drops at once, comes back slowly
-				FlipAudioMuffle(g_cut, 1.0f - 0.35f * std::max(h * 0.6f, g_shock));
-				if (!g_camLooked) {
-					g_camLooked = true;
-					if (auto* m = REX::W32::GetModuleHandleA("FLIP_CameraLife.dll")) g_cam = reinterpret_cast<HurtFn>(REX::W32::GetProcAddress(m, "FLIP_CL_Hurt"));
-					logger::info("FlipStatsHud: Camera Life hurt shake {}", g_cam ? "found" : "not found");
-				}
-				if (g_cam) g_cam(std::max(h, g_shock * 0.8f));
-			}
-		}
-
-		// ---- the screen's edges: a quick red blink for something harmful, a warm gold glow for something good -------
-		// A Scaleform overlay (like the eyelids), so it sits over Improved Camera's view and over the low-health pulse
-		// (that one is an image-space effect): a harmful blink always shows, even at low health.
-		namespace Edge {
-			double g_t0 = -10.0;
-			int g_kind = 0;  // 1 harmful, 2 good
-
-			bool Make(RE::GFxMovieView* mv) {
-				if (!Clip(mv, "_root", "FLIP_Edge", 31000)) return false;
-				const auto r = mv->GetVisibleFrameRect();
-				const double L = r.left, T = r.top, W = r.right - r.left, H = r.bottom - r.top;
-				for (int k = 0; k < 2; ++k) {
-					const std::string n = k ? "gold" : "red", p = "_root.FLIP_Edge." + n;
-					GV c;
-					if (!Clip(mv, "_root.FLIP_Edge", n, k + 1) || !Get(mv, p, c)) continue;
-					const double col = static_cast<double>(k ? 0xF2C060 : 0xB01010);
-					GV colors, alphas, ratios, m;
-					mv->CreateArray(&colors);
-					mv->CreateArray(&alphas);
-					mv->CreateArray(&ratios);
-					const double a[3] = { 0.0, k ? 25.0 : 40.0, k ? 70.0 : 92.0 }, q[3] = { 135.0, 205.0, 255.0 };
-					for (int i = 0; i < 3; ++i) {
-						colors.PushBack(GV(col));
-						alphas.PushBack(GV(a[i]));
-						ratios.PushBack(GV(q[i]));
-					}
-					mv->CreateObject(&m);
-					m.SetMember("matrixType", GV("box"));
-					m.SetMember("x", GV(L));
-					m.SetMember("y", GV(T));
-					m.SetMember("w", GV(W));
-					m.SetMember("h", GV(H));
-					m.SetMember("r", GV(0.0));
-					GV args[5] = { GV("radial"), colors, alphas, ratios, m };
-					c.Invoke("beginGradientFill", nullptr, args, 5);
-					Call(c, "moveTo", { GV(L), GV(T) });
-					Call(c, "lineTo", { GV(L + W), GV(T) });
-					Call(c, "lineTo", { GV(L + W), GV(T + H) });
-					Call(c, "lineTo", { GV(L), GV(T + H) });
-					Call(c, "lineTo", { GV(L), GV(T) });
-					Call(c, "endFill");
-					Set(mv, p + "._visible", GV(false));
-				}
-				return true;
-			}
-
-			void Flash(int a_kind) {
-				g_kind = a_kind;
+				if (!pc || !g_loop || g_h.IsValid()) return;
+				RE::BSAudioManager::GetSingleton()->BuildSoundDataFromDescriptor(g_h, g_loop);
+				g_h.SetPosition(pc->GetPosition());
+				g_h.SetVolume(0.1f);
+				g_h.Play();
 				g_t0 = Now();
 			}
-
-			void Tick(RE::GFxMovieView* mv, double a_now) {
-				GV c;
-				if (!Get(mv, "_root.FLIP_Edge", c) && !Make(mv)) return;
-				const double t = a_now - g_t0;
-				double red = 0.0, gold = 0.0;
-				if (g_kind == 1) red = t < 0.06 ? t / 0.06 : t < 0.11 ? 1.0 : std::max(0.0, 1.0 - (t - 0.11) / 0.45);
-				else if (g_kind == 2) gold = t < 0.15 ? t / 0.15 : std::max(0.0, 1.0 - (t - 0.15) / 0.9);
-				Set(mv, "_root.FLIP_Edge.red._visible", GV(red > 0.0));
-				Set(mv, "_root.FLIP_Edge.red._alpha", GV(red * 100.0));
-				Set(mv, "_root.FLIP_Edge.gold._visible", GV(gold > 0.0));
-				Set(mv, "_root.FLIP_Edge.gold._alpha", GV(gold * 100.0));
+			void Stop() {
+				if (g_h.IsValid()) g_h.FadeOutAndRelease(400);
+				g_h = RE::BSSoundHandle{};
+			}
+			void Tick(bool a_on, double a_now) {  // HUD thread: follow the player, swell in over 0.6 s
+				if (!g_h.IsValid()) return;
+				if (!a_on && a_now - g_t0 > 0.5) {
+					Stop();
+					return;
+				}
+				if (auto* pc = PC()) g_h.SetPosition(pc->GetPosition());
+				g_h.SetVolume(0.1f + 0.7f * static_cast<float>(std::clamp((a_now - g_t0) / 0.6, 0.0, 1.0)));
 			}
 		}
-
-		// ---- a new timed effect on you (seen 4x a second): harmful -> red blink + blur pulse + a fizzle, good -> gold glow
-		// + the shrine blessing chime. The same spell's effect counts again only after 10 s without it (no spam from DoTs).
-		namespace Watch {
-			std::unordered_map<std::uint64_t, double> g_seen;
-			double g_next = 0.0, g_lastScan = 0.0, g_flash = 0.0;
-			bool g_seeded = false;
-			RE::BGSSoundDescriptorForm *g_bad = nullptr, *g_good = nullptr;
-
-			void Play(RE::BGSSoundDescriptorForm* a_d) {
-				if (!a_d) return;
-				RE::BSSoundHandle h;
-				RE::BSAudioManager::GetSingleton()->BuildSoundDataFromDescriptor(h, a_d);
-				h.Play();
+		RE::ExtraDataList* WornList(RE::TESForm* a_form, RE::ExtraDataType a_type) {
+			auto* ch = PC()->GetInventoryChanges();
+			if (!ch || !ch->entryList) return nullptr;
+			for (auto* e : *ch->entryList) {
+				if (!e || e->object != a_form || !e->extraLists) continue;  // (GetObject is a Windows macro here)
+				for (auto* x : *e->extraLists)
+					if (x && x->HasType(a_type)) return x;
 			}
+			return nullptr;
+		}
+		constexpr double kMinUp = 0.45;
+		double g_upAt = 0.0;
+		int g_seq = 0;  // a new Raise cancels a restore still waiting
+		void Later(int a_ms, int a_seq, int a_try);
 
-			void Tick(double a_now) {
-				if (a_now < g_next) return;
-				if (a_now - g_lastScan > 2.0) {  // a load / a long menu: learn what's there without a fuss
-					g_seen.clear();
-					g_seeded = false;
+		void Raise() {
+			auto* pc = PC();
+			auto* item = RingItem();
+			auto* bo = item ? item->As<RE::TESBoundObject>() : nullptr;
+			if (!pc || !bo) return;
+			++g_seq;
+			if (pc->GetEquippedObject(true) == item) {  // already in hand
+				if (g_prev && !g_mine) {  // raised again before the old piece came back: keep it up
+					g_mine = true;
+					g_upAt = Now();
+					HandArt(true);
+					CastSnd::Start();
 				}
-				g_lastScan = a_now;
-				g_next = a_now + 0.25;
-				auto* list = PC()->AsMagicTarget()->GetActiveEffectList();
-				if (!list) return;
-				int bad = 0, good = 0;
-				for (auto* ae : *list) {
-					if (!Shown(ae) || ae->duration < 3.0f) continue;  // Dec 11b: only effects the game itself lists, 3 s and longer
-					auto* base = ae->GetBaseObject();
-					if (ae->spell) {
-						const auto ty = ae->spell->GetSpellType();
-						if (ty == RE::MagicSystem::SpellType::kAbility || ty == RE::MagicSystem::SpellType::kDisease) continue;
-					}
-					const std::uint64_t key = (static_cast<std::uint64_t>(ae->spell ? ae->spell->GetFormID() : 0) << 32) | base->GetFormID();
-					const auto it = g_seen.find(key);
-					const bool fresh = it == g_seen.end() || a_now - it->second > 10.0;
-					g_seen[key] = a_now;
-					if (fresh && g_seeded) ++(base->IsDetrimental() ? bad : good);
-				}
-				g_seeded = true;
-				std::erase_if(g_seen, [a_now](const auto& kv) { return a_now - kv.second > 30.0; });
-				if ((bad || good) && a_now - g_flash < 3.0) return;  // one blink per 3 s at most
-				if (bad || good) g_flash = a_now;
-				if (bad) {
-					Edge::Flash(1);
-					Play(g_bad);
-					if (Low::g_imod) RE::ImageSpaceModifierInstanceForm::Trigger(Low::g_imod, 0.55f, nullptr);
-					Low::g_pulse = a_now + 0.8;  // the low-health pulse waits, so the blink reads on its own
-				} else if (good) {
-					Edge::Flash(2);
-					Play(g_good);
-				}
+				return;  // else the player put it there: it stays
 			}
+			g_mine = false;
+			if (pc->GetItemCount(bo) <= 0) pc->AddObjectToContainer(bo, nullptr, 1, nullptr);  // the sigil is yours: it simply appears
+			g_prev = pc->GetEquippedObject(true);
+			g_prevXL = nullptr;
+			if (g_prev) {
+				g_prevXL = WornList(g_prev, RE::ExtraDataType::kWornLeft);
+				if (!g_prevXL) g_prevXL = WornList(g_prev, RE::ExtraDataType::kWorn);
+			}
+			RE::ActorEquipManager::GetSingleton()->EquipObject(pc, bo, nullptr, 1, nullptr, true, false, false, false);  // queued
+			g_mine = true;
+			g_upAt = Now();
+			HandArt(true);
+			CastSnd::Start();
+		}
+		void Restore(int a_seq, int a_try) {
+			auto* pc = PC();
+			auto* eq = RE::ActorEquipManager::GetSingleton();
+			auto* item = RingItem();
+			if (a_seq != g_seq || g_mine || !pc || !eq || !item) return;  // raised again meanwhile
+			if (pc->GetEquippedObject(true) != item) {  // still queued, or something else took the hand
+				if (a_try < 6) Later(200, a_seq, a_try + 1);
+				else g_prev = nullptr;
+				return;
+			}
+			auto* prev = std::exchange(g_prev, nullptr);
+			if (!prev) {
+				eq->UnequipObject(pc, item->As<RE::TESBoundObject>(), nullptr, 1, nullptr, true, false, false, false);
+				return;
+			}
+			static auto* left = RE::TESForm::LookupByID<RE::BGSEquipSlot>(0x13F43);
+			if (prev->Is(RE::FormType::Spell))
+				eq->EquipSpell(pc, prev->As<RE::SpellItem>(), left);
+			else if (auto* b = prev->As<RE::TESBoundObject>()) {
+				auto* w = prev->As<RE::TESObjectWEAP>();
+				const bool both = w && (w->IsTwoHandedSword() || w->IsTwoHandedAxe() || w->IsBow() || w->IsCrossbow());
+				eq->EquipObject(pc, b, g_prevXL, 1, w && !both ? left : nullptr, true, false, false, false);
+			}
+		}
+		void Later(int a_ms, int a_seq, int a_try) {
+			std::thread([=] {
+				std::this_thread::sleep_for(std::chrono::milliseconds(a_ms));
+				SKSE::GetTaskInterface()->AddTask([=] { Restore(a_seq, a_try); });
+			}).detach();
+		}
+		void Lower() {
+			if (!g_mine) return;
+			g_mine = false;
+			HandArt(false);
+			CastSnd::Stop();
+			Later(static_cast<int>(std::max(0.0, kMinUp - (Now() - g_upAt)) * 1000.0), g_seq, 0);
+		}
+		// main thread, every frame
+		void SigilTick() {
+			auto* pc = PC();
+			auto* ui = RE::UI::GetSingleton();
+			if (!pc || !ui) return;
+			const bool paused = ui->GameIsPaused();
+			if (g_upPaused && !paused) {  // back from the pause: still held? then its release lowers it
+				g_upPaused = false;
+				if (g_keyHeld)
+					g_up = g_down = true;
+				else
+					Lower();
+			}
+			if (paused || !g_mine || Now() - g_upAt < 0.8) return;
+			if (pc->GetEquippedObject(true) != RingItem()) {  // user: another hotkey while held - that item stays, the glow goes
+				g_mine = false;
+				++g_seq;
+				g_prev = nullptr;
+				g_prevXL = nullptr;
+				HandArt(false);
+				CastSnd::Stop();
+			}
+		}
+		namespace Tab {  // the 12m names the rest still uses (the 3D HUD is not ticked any more)
+			double g_upAt = 0.0;
+			bool Active() { return g_mine; }
+			bool Shown() { return false; }
 		}
 
 		// ---- animated hand swaps (Dec 12n) ---------------------------------------------------------------------------
@@ -1927,6 +1767,127 @@ namespace FlipStatsHud {
 			}
 		}
 
+		// ---- what is left in a hand (Dec 12q) ---------------------------------------------------------------------
+		// User: the torch / compass time and weapon enchantments stay visible, but as "a white thin capsule which is getting
+		// slowly lower and lower... on the very left of it the icon of the item which is equipped... overlapping the capsule"
+		// - instead of the round blue meters and our torch / compass rings. Left hand bottom-left, right hand bottom-right; a
+		// torch or the compass whenever held, an enchanted weapon while drawn. Icons: SkyUI's set, or what Inventory
+		// Injector gives the item (as the durability icons did).
+		namespace Cap {
+			struct St { RE::TESForm* form = nullptr; std::string src, label, loaded; double frac = -2.0; };
+			St g_st[2];
+			float Charge01(bool a_left) {
+				auto* pc = PC();
+				auto* w = pc->GetEquippedObject(a_left);
+				if (!w || !w->IsWeapon()) return -1.0f;
+				const auto av = a_left ? RE::ActorValue::kLeftItemCharge : RE::ActorValue::kRightItemCharge;
+				auto* o = pc->AsActorValueOwner();
+				const float mx = o->GetPermanentActorValue(av) + pc->GetActorValueModifier(RE::ACTOR_VALUE_MODIFIER::kTemporary, av);
+				return mx > 0.0f ? std::clamp(o->GetActorValue(av) / mx, 0.0f, 1.0f) : -1.0f;
+			}
+			void Pill(GV& c, double x, double y, double w, double h) {  // a rounded-end box, top-left at (x, y)
+				const double r = std::min(w, h) / 2.0;
+				Call(c, "moveTo", { GV(x + r), GV(y) });
+				Call(c, "lineTo", { GV(x + w - r), GV(y) });
+				Call(c, "curveTo", { GV(x + w), GV(y), GV(x + w), GV(y + r) });
+				Call(c, "lineTo", { GV(x + w), GV(y + h - r) });
+				Call(c, "curveTo", { GV(x + w), GV(y + h), GV(x + w - r), GV(y + h) });
+				Call(c, "lineTo", { GV(x + r), GV(y + h) });
+				Call(c, "curveTo", { GV(x), GV(y + h), GV(x), GV(y + h - r) });
+				Call(c, "lineTo", { GV(x), GV(y + r) });
+				Call(c, "curveTo", { GV(x), GV(y), GV(x + r), GV(y) });
+			}
+			void Icon(RE::GFxMovieView* mv, St& a_s, RE::TESForm* a_f) {  // which picture, when the item changes
+				a_s.form = a_f;
+				a_s.src = "skyui/icons_item_psychosteve.swf";
+				a_s.label = a_f->Is(RE::FormType::Light) ? "misc_torch" : "default_weapon";
+				GV data;
+				if (auto* bo = a_f->As<RE::TESBoundObject>(); bo && !a_f->Is(RE::FormType::Light)) {
+					FoundEquipData fe(bo, nullptr);
+					I4Data::Items::ItemStack stack{ &fe };
+					const char* lab = stack.GetData().iconLabel.value;
+					if (lab && *lab) a_s.label = lab;
+					data = stack.BuildDataObject(mv);
+				} else {
+					mv->CreateObject(&data);
+					data.SetMember("formId", GV(static_cast<double>(a_f->GetFormID())));
+					data.SetMember("formType", GV(static_cast<double>(static_cast<std::uint8_t>(a_f->GetFormType()))));
+					data.SetMember("text", GV(a_f->GetName()));
+					data.SetMember("iconLabel", GV(a_s.label.c_str()));
+					data.SetMember("iconSource", GV(a_s.src.c_str()));
+				}
+				GV inj, m;
+				if (mv->GetVariable(&inj, "_global.skse.plugins.InventoryInjector") && inj.IsObject() && data.IsObject()) {
+					inj.Invoke("ProcessEntry", nullptr, &data, 1);
+					if (data.GetMember("iconSource", &m) && m.IsString() && *m.GetString()) a_s.src = m.GetString();
+					if (data.GetMember("iconLabel", &m) && m.IsString() && *m.GetString()) a_s.label = m.GetString();
+				}
+				a_s.loaded.clear();
+			}
+			void Draw(const Proj& pj, int a_h, RE::TESForm* a_f, float a_frac) {
+				auto* mv = pj.mv;
+				const std::string name = std::format("FLIP_Cap{}", a_h), p = "_root." + name;
+				GV c;
+				if (!Get(mv, p, c)) {
+					if (a_frac < 0.0f || !Clip(mv, "_root", name, 31010 + a_h) || !Get(mv, p, c)) return;
+					Clip(mv, p, "bar", 1);
+					Clip(mv, p, "ic", 2);
+				}
+				St& s = g_st[a_h];
+				Set(mv, p + "._visible", GV(a_frac >= 0.0f));
+				if (a_frac < 0.0f) return;
+				constexpr double kW = 8.0, kH = 70.0;
+				const double W = pj.rect.right - pj.rect.left, H = pj.rect.bottom - pj.rect.top;
+				Set(mv, p + "._x", GV(a_h == 0 ? pj.rect.left + W * 0.045 : pj.rect.right - W * 0.045 - kW));
+				Set(mv, p + "._y", GV(pj.rect.bottom - H * 0.07 - kH));
+				if (a_f != s.form) Icon(mv, s, a_f);
+				if (s.loaded != s.src + "|" + s.label) {  // load the icon movie, then pick its frame once it is in
+					GV ic, tf;
+					if (Get(mv, p + ".ic", ic)) {
+						if (s.loaded != "loading:" + s.src) {
+							Call(ic, "loadMovie", { GV(s.src.c_str()) });
+							s.loaded = "loading:" + s.src;
+						} else if (mv->GetVariable(&tf, (p + ".ic._totalframes").c_str()) && tf.IsNumber() && tf.GetNumber() > 1.0) {
+							Call(ic, "gotoAndStop", { GV(s.label.c_str()) });
+							Set(mv, p + ".ic._width", GV(30.0));
+							Set(mv, p + ".ic._height", GV(30.0));
+							Set(mv, p + ".ic._x", GV(-19.0));  // centred on the capsule's left edge, near its foot
+							Set(mv, p + ".ic._y", GV(kH - 32.0));
+							s.loaded = s.src + "|" + s.label;
+						}
+					}
+				}
+				if (std::abs(a_frac - s.frac) < 0.002) return;
+				s.frac = a_frac;
+				GV b;
+				if (!Get(mv, p + ".bar", b)) return;
+				Call(b, "clear");
+				Call(b, "lineStyle", { GV(1.5), GV(static_cast<double>(0xFFFFFF)), GV(80.0) });
+				Call(b, "beginFill", { GV(static_cast<double>(0x000000)), GV(25.0) });
+				Pill(b, 0.0, 0.0, kW, kH);
+				Call(b, "endFill");
+				const double in = kH - 4.0, fill = in * std::clamp(static_cast<double>(a_frac), 0.0, 1.0);
+				if (fill > 0.5) {
+					Call(b, "lineStyle");
+					Call(b, "beginFill", { GV(static_cast<double>(0xFFFFFF)), GV(95.0) });
+					Pill(b, 2.0, 2.0 + in - fill, kW - 4.0, fill);
+					Call(b, "endFill");
+				}
+			}
+			void Tick(const Proj& pj) {  // HUD thread, every frame
+				auto* pc = PC();
+				const bool drawn = pc->AsActorState()->IsWeaponDrawn();
+				auto* l = pc->GetEquippedObject(true);
+				auto* r = pc->GetEquippedObject(false);
+				float fl = -1.0f, fr = -1.0f;
+				if (l && l != g_sigil && l->Is(RE::FormType::Light)) fl = FlipTorchFuel();
+				else if (l && l != r && drawn) fl = Charge01(true);  // (a two-handed weapon shows once, on the right)
+				if (r && drawn) fr = Charge01(false);
+				Draw(pj, 0, l, fl);
+				Draw(pj, 1, r, fr);
+			}
+		}
+
 		struct HudHook {
 			static void thunk(RE::HUDMenu* a_this, float a_interval, std::uint32_t a_time) {
 				func(a_this, a_interval, a_time);
@@ -1934,7 +1895,7 @@ namespace FlipStatsHud {
 				auto* pc = PC();
 				if (!mv || !pc) return;
 				auto* left = pc->GetEquippedObject(true);
-				const bool rings = Tab::Active();  // Dec 12m: the sigil is a spell now (Tab:: runs it)
+				const bool rings = g_mine;  // Dec 12q: the HUD shows while the sigil is up
 				const double now = Now();
 				Hide(mv, rings, now);
 				Edge::Tick(mv, now);
@@ -1951,20 +1912,21 @@ namespace FlipStatsHud {
 				if (!h3Queued.exchange(true))  // Dec 12m: every frame - the Tab steps, and the HUD models hung or hidden
 					SKSE::GetTaskInterface()->AddTask([] {
 						h3Queued = false;
-						Tab::Step();
-						Swap::Step();
-						H3::Tick();
+						SigilTick();
+						Swap::Step();  // (off unless Native.ini [Swap] Animated=true)
 					});
 				const Proj pj = MakeProj(mv);
-				Rings(pj, rings && g_draw2D);                    // Dec 12g: the 3D HUD in both views; the drawn one only if
-				Clock(pj, left && left == g_compass && g_draw2D);  // Native.ini [StatsHud] Draw2D=1
+				Rings(pj, rings && g_draw2D);                    // Dec 12q: the drawn / 3D sigil HUDs are off; the game's own
+				Clock(pj, left && left == g_compass && g_draw2D);  // HUD shows while Tab is held (Hide), the capsules always
 				Fuel(pj, left);
+				Cap::Tick(pj);
 				if (g_low) Low::Tick();
+				CastSnd::Tick(g_mine, now);
 			}
 			static inline REL::Relocation<decltype(thunk)> func;
 		};
 
-		// ---- hold Tab: the input side (the sigil itself is Tab:: above) ---------------------------------------------
+		// ---- hold Tab: the input side -----------------------------------------------------------------------------
 		RE::MenuOpenHandler* g_handler = nullptr;
 		RE::BSFixedString g_userEvent;
 
@@ -2006,13 +1968,13 @@ namespace FlipStatsHud {
 					g_keyHeld = !b->IsUp();
 					if (b->IsHeld() && g_down && !g_up && b->HeldDuration() >= g_hold) {
 						g_up = true;
-						SKSE::GetTaskInterface()->AddTask([] { Tab::Raise(); });
+						SKSE::GetTaskInterface()->AddTask([] { Raise(); });
 					} else if (b->IsUp()) {
 						auto* ui = RE::UI::GetSingleton();
 						if (g_up && ui && ui->GameIsPaused())
-							Tab::g_upPaused = true;  // user: paused while holding Tab - it stays up until play resumes
+							g_upPaused = true;  // user: paused while holding Tab - it stays up until play resumes
 						else if (g_up)
-							SKSE::GetTaskInterface()->AddTask([] { Tab::Lower(); });
+							SKSE::GetTaskInterface()->AddTask([] { Lower(); });
 						else if (g_down)
 							SKSE::GetTaskInterface()->AddTask([] { Replay(); });
 						g_up = g_down = false;
@@ -2055,13 +2017,14 @@ namespace FlipStatsHud {
 		Low::g_beatA = RE::TESForm::LookupByID<RE::BGSSoundDescriptorForm>(0x4DAAD);
 		Low::g_beatB = RE::TESForm::LookupByID<RE::BGSSoundDescriptorForm>(0x4DAAE);
 		Low::g_imod = RE::TESForm::LookupByID<RE::TESImageSpaceModifier>(0x10C445);
-		Tab::g_spell = dh->LookupForm<RE::SpellItem>(0x801, "FLIP - Vitals.esp");  // Dec 12m: the do-nothing Healing copy
+		g_handArt = RE::TESForm::LookupByID<RE::BGSArtObject>(0x1C859);  // Dec 12q: Restore Health (healing)'s casting art
+		CastSnd::g_loop = RE::TESForm::LookupByID<RE::BGSSoundDescriptorForm>(0x3E958);  // its concentration cast loop
 		Watch::g_bad = RE::TESForm::LookupByID<RE::BGSSoundDescriptorForm>(0x3D0D3);    // MAGFailSD: a spell fizzling out
 		Watch::g_good = RE::TESForm::LookupByID<RE::BGSSoundDescriptorForm>(0x1702C);   // MAGAltarsBlessingFireA2D
-		logger::info("FlipStatsHud: compass {}, sigil spell {}, Tab key {} after {} s, low health {} (heartbeat {}, imod {})", g_compass != nullptr, Tab::g_spell != nullptr,
+		logger::info("FlipStatsHud: compass {}, sigil {}, Tab key {} after {} s, low health {} (heartbeat {}, imod {})", g_compass != nullptr, g_sigil != nullptr,
 			g_key, g_hold, g_low, Low::g_beatA != nullptr, Low::g_imod != nullptr);
 		HudHook::func = REL::Relocation<std::uintptr_t>{ RE::VTABLE_HUDMenu[0] }.write_vfunc(0x5, HudHook::thunk);
-		if (g_key && Tab::g_spell) {
+		if (g_key && RingItem()) {
 			TabHook::func = REL::Relocation<std::uintptr_t>{ RE::VTABLE_MenuOpenHandler[0] }.write_vfunc(0x5, TabHook::thunk);
 			static Sink sink;
 			RE::BSInputDeviceManager::GetSingleton()->AddEventSink(static_cast<RE::BSTEventSink<RE::InputEvent*>*>(&sink));

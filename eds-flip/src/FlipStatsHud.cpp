@@ -543,8 +543,10 @@ namespace FlipStatsHud {
 				if (!Clip(mv, "_root", "FLIP_Fuel", 31003) || !Get(mv, "_root.FLIP_Fuel", c)) return;
 			}
 			Call(c, "clear");
-			Charge(c, pj, false);
-			Charge(c, pj, true);
+			if (g_draw2D) {  // Dec 12m: a weapon's charge is a 3D ring round the fist now (H3)
+				Charge(c, pj, false);
+				Charge(c, pj, true);
+			}
 			const float f = FlipTorchFuel();
 			if (f <= 0.0f || !a_left || !a_left->Is(RE::FormType::Light) || a_left == g_sigil) return;
 			RE::NiAVObject *needle = nullptr, *body = nullptr;
@@ -656,8 +658,15 @@ namespace FlipStatsHud {
 			return w && (w->IsTwoHandedSword() || w->IsTwoHandedAxe() || w->IsBow() || w->IsCrossbow());
 		}
 
-		std::vector<FoundEquipData> Worn() {
+		// a_slots (Dec 12m): each piece's fixed slot - 0 head, 1 body, 2 hands, 3 feet, 4 left hand, 5 right hand
+		std::vector<FoundEquipData> Worn(std::vector<int>* a_slots = nullptr) {
 			std::vector<FoundEquipData> out;
+			std::vector<int> slots;
+			auto add = [&](FoundEquipData e, int s) {
+				if (!e.baseForm || e.IsUnarmed()) return;
+				out.push_back(e);
+				slots.push_back(s);
+			};
 			auto* pc = PC();
 			auto* ch = pc ? pc->GetInventoryChanges() : nullptr;
 			if (!ch) return out;
@@ -665,17 +674,18 @@ namespace FlipStatsHud {
 			FoundEquipData head = FindEquippedArmor(ch, S::kHead);
 			if (!head.baseForm) head = FindEquippedArmor(ch, S::kHair);
 			if (!head.baseForm) head = FindEquippedArmor(ch, S::kCirclet);
-			out.push_back(head);
-			for (auto sl : { S::kBody, S::kHands, S::kFeet }) out.push_back(FindEquippedArmor(ch, sl));
+			add(head, 0);
+			int s = 1;
+			for (auto sl : { S::kBody, S::kHands, S::kFeet }) add(FindEquippedArmor(ch, sl), s++);
 			auto* l = pc->GetEquippedObject(true);
-			if (g_prev) {  // up, or on its way back (Restore)
-				if (g_prev->IsWeapon() || g_prev->IsArmor()) out.emplace_back(g_prev, g_prevXL);
+			if (g_prev) {  // the sigil is up (or on its way): the piece it took the place of
+				if (g_prev->IsWeapon() || g_prev->IsArmor()) add(FoundEquipData(g_prev, g_prevXL), 4);
 			} else if (auto sh = FindEquippedArmor(ch, S::kShield); sh.baseForm)
-				out.push_back(sh);
+				add(sh, 4);
 			else if (l && l->IsWeapon() && !TwoHanded(l))
-				out.push_back(FindEquippedWeapon(ch, l, true));
-			if (auto* r = pc->GetEquippedObject(false); r && r->IsWeapon()) out.push_back(FindEquippedWeapon(ch, r, false));
-			std::erase_if(out, [](FoundEquipData& e) { return !e.baseForm || e.IsUnarmed(); });
+				add(FindEquippedWeapon(ch, l, true), 4);
+			if (auto* r = pc->GetEquippedObject(false); r && r->IsWeapon()) add(FindEquippedWeapon(ch, r, false), 5);
+			if (a_slots) *a_slots = std::move(slots);
 			return out;
 		}
 
@@ -709,7 +719,28 @@ namespace FlipStatsHud {
 		}
 
 		// one worn piece, read on the main thread (Gather below)
-		struct Piece { RE::TESForm* form = nullptr; double val = 100.0; bool brk = false; std::string label; };
+		struct Piece { RE::TESForm* form = nullptr; double val = 100.0; bool brk = false; std::string label; int slot = 0, icon = 16; };
+
+		// Dec 12m (user: "only should show the gear specific slots"): the slot's own icon (SkyUI cell numbers in hud_icons.dds),
+		// for hands the weapon kind
+		int SlotIcon(int a_slot, RE::TESForm* a_form) {
+			static constexpr int kArmor[4] = { 26, 25, 27, 29 };  // armor_head, armor_body, armor_hands, armor_feet
+			if (a_slot < 4) return kArmor[a_slot];
+			auto* w = a_form ? a_form->As<RE::TESObjectWEAP>() : nullptr;
+			if (!w) return 31;  // armor_shield
+			using T = RE::WEAPON_TYPE;
+			switch (w->GetWeaponType()) {
+			case T::kOneHandDagger: return 4;
+			case T::kOneHandAxe: return 5;
+			case T::kOneHandMace: return 7;
+			case T::kTwoHandSword: return 2;
+			case T::kTwoHandAxe: return w->HasKeywordString("WeapTypeWarhammer") ? 8 : 6;
+			case T::kStaff: return 9;
+			case T::kBow: return 10;
+			case T::kCrossbow: return 14;
+			default: return 1;  // weapon_sword
+			}
+		}
 
 		void Icons(RE::GFxMovieView* mv, const std::vector<Piece>& a_pieces) {
 			static constexpr std::uint32_t kTiers[7] = { 0x9E3B36, 0xE0782E, 0xE8CF3A, 0x5DBB45, 0x3D7BE0, 0xF2F2F2, 0xB262E6 };  // durability HUD v6
@@ -867,8 +898,13 @@ namespace FlipStatsHud {
 			auto* pc = PC();
 			if (!pc) return;
 			Snap s;
-			for (auto& e : Worn()) {
+			std::vector<int> slots;
+			auto worn = Worn(&slots);
+			for (std::size_t i = 0; i < worn.size(); ++i) {
+				auto& e = worn[i];
 				Piece p{ e.baseForm };
+				p.slot = slots[i];
+				p.icon = SlotIcon(p.slot, e.baseForm);
 				if (e.objectData) {
 					p.val = std::max(std::round((e.GetItemHealthForWidget() - Degredation::kMinHealth) * 1000.0), 0.0);
 					auto* set = Settings::GetSingleton();
@@ -1154,30 +1190,164 @@ namespace FlipStatsHud {
 			}
 		}
 
-		// Dec 12c (user: "also the actual sound... slowly playing as we are holding it down"): absorb health's own cast loop
-		// (its MGEF 0x8D5BE plays MAGShockConcentrationFireLPMSD 0x3F205 while casting), fading in while the sigil is up
-		namespace CastSnd {
-			RE::BGSSoundDescriptorForm* g_loop = nullptr;
-			RE::BSSoundHandle g_h;
-			double g_t0 = 0.0;
-			void Start() {
+		// ---- hold Tab: the Vital Sigil (Dec 12m) ---------------------------------------------------------------------
+		// User: "use the same animation as absorb health instead of the compass one... this arm animation is from healing
+		// spell... it also has a draw animation... it should appear when the hands open up... first we unequip, then we have
+		// the other thing getting in our hand". Holding Tab now readies a do-nothing copy of Healing in the left hand
+		// (FLIP - Vitals.esp SPEL 0x801: Healing's own effect at magnitude 0, cost 0 - its hand pose, orb and sounds come
+		// with it). What is drawn is put away first (the game's sheathe), the spell goes into the left hand and is drawn (the
+		// game's draw), and the HUD shows once the hands are up. On release: put away, the old left-hand piece back, drawn
+		// again if it was. Pausing (console, menus) while it is held keeps it up; equipping something else meanwhile ends it
+		// and leaves the new item alone.
+		bool g_down = false, g_up = false;
+		std::atomic<bool> g_keyHeld{ false };  // the Tab key as the input events last said
+		namespace Tab {
+			enum class S { kIdle, kSheathe, kDraw, kUp, kDown, kRestore };
+			S g_s = S::kIdle;
+			double g_t = 0.0, g_upAt = 0.0;
+			bool g_wasDrawn = false, g_wantDown = false, g_upPaused = false;
+			RE::SpellItem* g_spell = nullptr;
+
+			bool Active() { return g_s != S::kIdle; }
+			bool Shown() { return g_s == S::kUp; }
+			const RE::BGSEquipSlot* LeftSlot() {
+				static auto* s = RE::TESForm::LookupByID<RE::BGSEquipSlot>(0x13F43);
+				return s;
+			}
+			RE::ExtraDataList* WornList(RE::TESForm* a_form, RE::ExtraDataType a_type) {
+				auto* ch = PC()->GetInventoryChanges();
+				if (!ch || !ch->entryList) return nullptr;
+				for (auto* e : *ch->entryList) {
+					if (!e || e->object != a_form || !e->extraLists) continue;  // (GetObject is a Windows macro here)
+					for (auto* x : *e->extraLists)
+						if (x && x->HasType(a_type)) return x;
+				}
+				return nullptr;
+			}
+			void End() {
+				g_s = S::kIdle;
+				g_mine = false;
+				g_prev = nullptr;
+				g_prevXL = nullptr;
+				g_wantDown = g_upPaused = false;
+			}
+			void Up(RE::PlayerCharacter* a_pc) {  // the spell into the left hand, then the game's draw
+				RE::ActorEquipManager::GetSingleton()->EquipSpell(a_pc, g_spell, LeftSlot());
+				a_pc->DrawWeaponMagicHands(true);
+				g_s = S::kDraw;
+				g_t = Now();
+			}
+			void PutBack(RE::PlayerCharacter* a_pc) {  // the old left-hand piece, or an empty hand
+				auto* eq = RE::ActorEquipManager::GetSingleton();
+				auto* prev = std::exchange(g_prev, nullptr);
+				g_mine = false;
+				if (!prev) {
+					a_pc->DeselectSpell(g_spell);
+					return;
+				}
+				if (prev->Is(RE::FormType::Spell))
+					eq->EquipSpell(a_pc, prev->As<RE::SpellItem>(), LeftSlot());
+				else if (auto* b = prev->As<RE::TESBoundObject>()) {
+					auto* w = prev->As<RE::TESObjectWEAP>();
+					const bool both = w && (w->IsTwoHandedSword() || w->IsTwoHandedAxe() || w->IsBow() || w->IsCrossbow());
+					eq->EquipObject(a_pc, b, g_prevXL, 1, w && !both ? LeftSlot() : nullptr, true, false, false, false);
+				}
+			}
+			void Raise() {
 				auto* pc = PC();
-				if (!pc || !g_loop || g_h.IsValid()) return;
-				RE::BSAudioManager::GetSingleton()->BuildSoundDataFromDescriptor(g_h, g_loop);
-				g_h.SetPosition(pc->GetPosition());
-				g_h.SetVolume(0.1f);
-				g_h.Play();
-				g_t0 = Now();
+				if (!pc || !g_spell) return;
+				if (g_s == S::kSheathe || g_s == S::kDraw || g_s == S::kUp) {  // held again before it went: it stays
+					g_wantDown = false;
+					return;
+				}
+				if (g_s != S::kIdle) return;  // ponytail: still putting it away - this press is dropped, hold again
+				auto* left = pc->GetEquippedObject(true);
+				g_prev = left == g_spell ? nullptr : left;
+				g_prevXL = nullptr;
+				if (g_prev && !g_prev->Is(RE::FormType::Spell)) {
+					g_prevXL = WornList(g_prev, RE::ExtraDataType::kWornLeft);
+					if (!g_prevXL) g_prevXL = WornList(g_prev, RE::ExtraDataType::kWorn);
+				}
+				g_mine = true;
+				g_wantDown = g_upPaused = false;
+				g_wasDrawn = pc->AsActorState()->IsWeaponDrawn();
+				Gather();  // the numbers ready for the first frame it shows
+				if (g_wasDrawn) {  // put away first, with the game's own sheathe
+					pc->DrawWeaponMagicHands(false);
+					g_s = S::kSheathe;
+					g_t = Now();
+				} else
+					Up(pc);
 			}
-			void Stop() {
-				if (g_h.IsValid()) g_h.FadeOutAndRelease(500);
-				g_h = RE::BSSoundHandle{};
+			void Lower() {
+				if (g_s != S::kIdle) g_wantDown = true;
 			}
-			void Tick(bool a_on, double a_now) {  // HUD thread: follow the player, swell over 1.5 s, stop if the sigil went away
-				if (!g_h.IsValid()) return;
-				if (!a_on && a_now - g_t0 > 0.5) { Stop(); return; }   // (a moment of grace while the equip lands)
-				if (auto* pc = PC()) g_h.SetPosition(pc->GetPosition());
-				g_h.SetVolume(0.1f + 0.55f * static_cast<float>(std::clamp((a_now - g_t0) / 1.5, 0.0, 1.0)));
+			// every frame on the main thread while active
+			void Step() {
+				if (g_s == S::kIdle) return;
+				auto* pc = PC();
+				auto* ui = RE::UI::GetSingleton();
+				if (!pc || !ui) return;
+				const bool paused = ui->GameIsPaused();
+				if (g_upPaused && !paused) {  // back from the pause: still held? then its release lowers it
+					g_upPaused = false;
+					if (g_keyHeld)
+						g_up = g_down = true;
+					else
+						g_wantDown = true;
+				}
+				if (paused) return;
+				const double now = Now();
+				const auto ws = pc->AsActorState()->GetWeaponState();
+				auto* left = pc->GetEquippedObject(true);
+				switch (g_s) {
+				case S::kSheathe:
+					if (ws == RE::WEAPON_STATE::kSheathed || now - g_t > 2.0) Up(pc);
+					break;
+				case S::kDraw:
+					if (now - g_t > 0.3 && left != g_spell) {  // something else took the hand
+						End();
+						break;
+					}
+					if (ws == RE::WEAPON_STATE::kDrawn || now - g_t > 3.0) {
+						g_s = S::kUp;
+						g_upAt = now;
+					}
+					break;
+				case S::kUp:
+					if (left != g_spell) {  // user: another hotkey while held - that item stays, nothing of the sigil lingers
+						End();
+						break;
+					}
+					if (ws == RE::WEAPON_STATE::kSheathed) {  // put away by hand (R): just the old piece back
+						g_wasDrawn = false;
+						g_s = S::kDown;
+						g_t = now - 10.0;
+					} else if (g_wantDown) {
+						pc->DrawWeaponMagicHands(false);
+						g_s = S::kDown;
+						g_t = now;
+					}
+					break;
+				case S::kDown:
+					if (ws == RE::WEAPON_STATE::kSheathed || now - g_t > 2.0) {
+						PutBack(pc);
+						if (g_wasDrawn) {
+							g_s = S::kRestore;
+							g_t = now;
+						} else
+							End();
+					}
+					break;
+				case S::kRestore:
+					if (left != g_spell || now - g_t > 1.0) {  // the old piece is back in hand: draw as before
+						pc->DrawWeaponMagicHands(true);
+						End();
+					}
+					break;
+				default:
+					break;
+				}
 			}
 		}
 
@@ -1356,19 +1526,16 @@ namespace FlipStatsHud {
 			}
 		}
 
-		// ---- Dec 12e: the 3D HUD ------------------------------------------------------------------------------------
-		// User: "nothing has worked because we are trying to draw it as HUD - the compass works perfectly, make these real
-		// 3D items". The Vital Sigil's model (FLIP - Steadfast meshes\FLIP\hud3d\VitalSigil.nif) is now the three rings and
-		// the level, and Plain Compass's Compass.nif carries the clock (time, date) and its fuel ring - all inside a
-		// camera-facing billboard at the dial centre, so they ride the hand like the needle does: no projection, nothing to
-		// line up, the same in first and third person. Rings are 72 ink segments each (R_x_00..71) shown up to the value,
-		// a start blot (R_x_B0) and an end blot turned round to the value (node R_x_E). Text is ready-made tiles: one per
-		// choice in each slot node (TT_* time, TD_* date, LV_* level), shown and packed here. Main thread, every frame
-		// while one is held; only what changed is touched.
+		// ---- the 3D HUD (Dec 12e, rebuilt Dec 12m) -------------------------------------------------------------------
+		// User: "make these real 3D items" - camera-facing billboards that ride the hand like the compass needle: no projection,
+		// the same in first and third person. Rings are 72 ink segments each (R_x_00..71) shown up to the value, a start blot
+		// (R_x_B0) and an end blot turned round to the value (node R_x_E). Words are ready-made tiles (one per choice in each
+		// slot node: TT_* time, TD_* date, LV_* level); free text is character quads. Main thread, every frame; only what
+		// changed is touched. Since Dec 12m the models are our own, hung on the skeleton by Tick below.
 		namespace H3 {
 			constexpr int kSeg = 72;
 			float g_tpScale = 2.0f;  // third person: the camera is far, the faced groups are drawn this much bigger
-			constexpr std::pair<std::string_view, float> kTileW[] = { { "0", 0.4262f }, { "1", 0.3279f }, { "2", 0.4098f }, { "3", 0.3934f }, { "4", 0.4262f }, { "5", 0.4098f }, { "6", 0.4098f }, { "7", 0.3770f }, { "8", 0.3934f }, { "9", 0.4098f }, { ":", 0.2131f }, { "AM", 1.0328f }, { "PM", 0.9508f }, { ",", 0.2295f }, { "of", 0.5902f }, { "st", 0.4590f }, { "nd", 0.7705f }, { "rd", 0.6393f }, { "th", 0.5410f }, { "Sundas", 2.1311f }, { "Morndas", 2.5738f }, { "Tirdas", 1.7705f }, { "Middas", 2.1639f }, { "Turdas", 1.9016f }, { "Fredas", 1.9508f }, { "Loredas", 2.3115f }, { "Morning Star", 3.8361f }, { "Sun's Dawn", 3.3607f }, { "First Seed", 2.9344f }, { "Rain's Hand", 3.4754f }, { "Second Seed", 3.9344f }, { "Midyear", 2.3934f }, { "Sun's Height", 3.6885f }, { "Last Seed", 2.8197f }, { "Hearthfire", 2.9508f }, { "Frostfall", 2.2623f }, { "Sun's Dusk", 3.1475f }, { "Evening Star", 3.6885f } };  // Dec 12g: Jost (the UI font)
+			constexpr std::pair<std::string_view, float> kTileW[] = { { "0", 0.4925f }, { "1", 0.4030f }, { "2", 0.4925f }, { "3", 0.4776f }, { "4", 0.5075f }, { "5", 0.4925f }, { "6", 0.4925f }, { "7", 0.4627f }, { "8", 0.4776f }, { "9", 0.4925f }, { ":", 0.2985f }, { "AM", 1.0896f }, { "PM", 1.0149f }, { ",", 0.2985f }, { "of", 0.6567f }, { "st", 0.5522f }, { "nd", 0.8209f }, { "rd", 0.7164f }, { "th", 0.6269f }, { "Sundas", 2.1493f }, { "Morndas", 2.5821f }, { "Tirdas", 1.8209f }, { "Middas", 2.1642f }, { "Turdas", 1.9552f }, { "Fredas", 1.9851f }, { "Loredas", 2.3433f }, { "Morning Star", 3.8060f }, { "Sun's Dawn", 3.3284f }, { "First Seed", 2.9403f }, { "Rain's Hand", 3.4328f }, { "Second Seed", 3.8507f }, { "Midyear", 2.4030f }, { "Sun's Height", 3.6418f }, { "Last Seed", 2.8358f }, { "Hearthfire", 2.9851f }, { "Frostfall", 2.3284f }, { "Sun's Dusk", 3.1493f }, { "Evening Star", 3.6866f } };  // Dec 12m: Jost 600 with its dark outline
 			float TileW(std::string_view a_t) {
 				for (const auto& [k, w] : kTileW)
 					if (k == a_t) return w;
@@ -1381,8 +1548,7 @@ namespace FlipStatsHud {
 				std::string key[3];
 				std::unordered_map<std::string, std::string> txt;  // last text per slot row
 			};
-			Group g_g[3][2];  // [sigil, compass, torch][third, first person]
-			bool g_logged[3][2]{};
+			Group g_g[4][2];  // [vitals, clock, left fist ring, right fist ring][third, first person]
 			void Index(Group& a_g, RE::NiAVObject* a_root) {
 				a_g = Group{};
 				a_g.root = a_root;
@@ -1404,28 +1570,16 @@ namespace FlipStatsHud {
 			void Vis(RE::NiAVObject* a_o, bool a_on) {
 				if (a_o) a_o->SetAppCulled(!a_on);
 			}
-			// Dec 12h: icons and free text pick their picture at run time - each such shape has a material of its own
-			// (the nif gives each a distinct tiny UV offset), so moving its UVs (atlas cell) or colour touches only it
-			constexpr float kAdv[95] = { 0.2312f, 0.2349f, 0.3542f, 0.4556f, 0.4360f, 0.5698f, 0.5073f, 0.2227f, 0.2412f, 0.2412f, 0.4412f, 0.4626f, 0.2385f, 0.1672f, 0.2334f, 0.3938f, 0.4519f, 0.3440f, 0.4319f, 0.4146f, 0.4448f, 0.4282f, 0.4375f, 0.3994f, 0.4153f, 0.4375f, 0.2334f, 0.2585f, 0.4756f, 0.4585f, 0.4756f, 0.4216f, 0.5691f, 0.4966f, 0.4260f, 0.5095f, 0.5088f, 0.4153f, 0.3794f, 0.5762f, 0.5359f, 0.1982f, 0.1960f, 0.4331f, 0.3455f, 0.6050f, 0.5740f, 0.5864f, 0.4160f, 0.5898f, 0.4253f, 0.4160f, 0.3584f, 0.4719f, 0.4966f, 0.7336f, 0.4260f, 0.4275f, 0.4138f, 0.2363f, 0.3887f, 0.2363f, 0.3821f, 0.3779f, 0.2852f, 0.3665f, 0.4297f, 0.3606f, 0.4297f, 0.3909f, 0.2263f, 0.4290f, 0.3965f, 0.2039f, 0.1975f, 0.3433f, 0.1846f, 0.5798f, 0.3972f, 0.4116f, 0.4297f, 0.4297f, 0.2678f, 0.3096f, 0.1946f, 0.3972f, 0.3391f, 0.5115f, 0.3269f, 0.3391f, 0.3513f, 0.2463f, 0.2190f, 0.2463f, 0.4290f };  // Jost glyph advances, ASCII 32..126, in cell widths
-			constexpr std::pair<std::string_view, int> kIconIdx[] = { { "default_weapon", 0 }, { "weapon_sword", 1 }, { "weapon_greatsword", 2 }, { "weapon_daedra", 3 }, { "weapon_dagger", 4 }, { "weapon_waraxe", 5 }, { "weapon_battleaxe", 6 }, { "weapon_mace", 7 }, { "weapon_hammer", 8 }, { "weapon_staff", 9 }, { "weapon_bow", 10 }, { "weapon_arrow", 11 }, { "weapon_pickaxe", 12 }, { "weapon_woodaxe", 13 }, { "weapon_crossbow", 14 }, { "weapon_bolt", 15 }, { "default_armor", 16 }, { "lightarmor_body", 17 }, { "lightarmor_head", 18 }, { "lightarmor_hands", 19 }, { "lightarmor_forearms", 20 }, { "lightarmor_feet", 21 }, { "lightarmor_calves", 22 }, { "lightarmor_shield", 23 }, { "lightarmor_mask", 24 }, { "armor_body", 25 }, { "armor_head", 26 }, { "armor_hands", 27 }, { "armor_forearms", 28 }, { "armor_feet", 29 }, { "armor_calves", 30 }, { "armor_shield", 31 }, { "armor_mask", 32 }, { "armor_bracer", 33 }, { "armor_daedra", 34 }, { "clothing_body", 35 }, { "clothing_robe", 36 }, { "clothing_head", 37 }, { "clothing_pants", 38 }, { "clothing_hands", 39 }, { "clothing_forearms", 40 }, { "clothing_feet", 41 }, { "clothing_calves", 42 }, { "clothing_shoes", 43 }, { "clothing_shield", 44 }, { "clothing_mask", 45 }, { "armor_amulet", 46 }, { "armor_ring", 47 }, { "armor_circlet", 48 }, { "default_scroll", 49 }, { "default_book", 50 }, { "default_book_read", 51 }, { "book_tome", 52 }, { "book_tome_read", 53 }, { "book_journal", 54 }, { "book_note", 55 }, { "book_map", 56 }, { "default_food", 57 }, { "food_wine", 58 }, { "food_beer", 59 }, { "default_ingredient", 60 }, { "default_key", 61 }, { "key_house", 62 }, { "default_potion", 63 }, { "potion_health", 64 }, { "potion_stam", 65 }, { "potion_magic", 66 }, { "potion_poison", 67 }, { "potion_frost", 68 }, { "potion_fire", 69 }, { "potion_shock", 70 }, { "default_misc", 71 }, { "misc_artifact", 72 }, { "misc_clutter", 73 }, { "misc_lockpick", 74 }, { "misc_soulgem", 75 }, { "soulgem_empty", 76 }, { "soulgem_partial", 77 }, { "soulgem_full", 78 }, { "soulgem_grandempty", 79 }, { "soulgem_grandpartial", 80 }, { "soulgem_grandfull", 81 }, { "soulgem_azura", 82 }, { "misc_gem", 83 }, { "misc_ore", 84 }, { "misc_ingot", 85 }, { "misc_hide", 86 }, { "misc_strips", 87 }, { "misc_leather", 88 }, { "misc_wood", 89 }, { "misc_remains", 90 }, { "misc_trollskull", 91 }, { "misc_torch", 92 }, { "misc_goldsack", 93 }, { "misc_gold", 94 }, { "misc_dragonclaw", 95 }, { "default_alteration", 96 }, { "default_illusion", 97 }, { "default_destruction", 98 }, { "default_conjuration", 99 }, { "default_restoration", 100 }, { "default_shout", 101 }, { "default_power", 102 }, { "default_effect", 103 }, { "magic_fire", 104 }, { "magic_frost", 105 }, { "magic_shock", 106 }, { "weapon_spear", 107 }, { "weapon_javelin", 108 }, { "weapon_pike", 109 }, { "weapon_halberd", 110 }, { "weapon_rapier", 111 }, { "weapon_quarterstaff", 112 }, { "weapon_claw", 113 }, { "weapon_whip", 114 }, { "weapon_katana", 115 }, { "weapon_scythe", 116 }, { "weapon_gun", 117 } };
-			int IconIdx(std::string_view a_label) {
-				for (const auto& [k, i] : kIconIdx)
-					if (k == a_label) return i;
-				return 16;  // default_armor
-			}
-			RE::BSEffectShaderProperty* Prop(RE::NiAVObject* a_o) {
+			// free text picks each glyph at run time: every character quad has a material of its own (the nif gives each a
+			// distinct tiny UV offset), so moving its UVs to an atlas cell touches only it. Works for both looks (lit / fx).
+			constexpr float kAdv[95] = { 0.2219f, 0.2424f, 0.3601f, 0.4612f, 0.4343f, 0.6116f, 0.5161f, 0.2219f, 0.2432f, 0.2432f, 0.4226f, 0.4666f, 0.2349f, 0.1663f, 0.2322f, 0.4136f, 0.4578f, 0.3533f, 0.4480f, 0.4260f, 0.4707f, 0.4419f, 0.4556f, 0.4136f, 0.4294f, 0.4556f, 0.2322f, 0.2720f, 0.4556f, 0.4438f, 0.4556f, 0.4316f, 0.5449f, 0.5044f, 0.4495f, 0.4941f, 0.5078f, 0.4185f, 0.3840f, 0.5669f, 0.5408f, 0.2192f, 0.2231f, 0.4680f, 0.3621f, 0.6111f, 0.5574f, 0.5732f, 0.4275f, 0.5938f, 0.4419f, 0.4287f, 0.3806f, 0.4810f, 0.5044f, 0.7312f, 0.4590f, 0.4480f, 0.4253f, 0.2515f, 0.3840f, 0.2515f, 0.3662f, 0.3738f, 0.2734f, 0.3738f, 0.4294f, 0.3518f, 0.4294f, 0.3972f, 0.2397f, 0.4268f, 0.3972f, 0.2019f, 0.1978f, 0.3828f, 0.1931f, 0.5710f, 0.3999f, 0.4116f, 0.4294f, 0.4294f, 0.2837f, 0.3174f, 0.2178f, 0.3999f, 0.3594f, 0.5217f, 0.3574f, 0.3567f, 0.3613f, 0.2708f, 0.2412f, 0.2708f, 0.4109f };  // Jost 600 glyph advances, ASCII 32..126, in cell widths
+			RE::BSShaderProperty* Prop(RE::NiAVObject* a_o) {
 				auto* g = a_o ? a_o->AsGeometry() : nullptr;
-				return g ? netimmerse_cast<RE::BSEffectShaderProperty*>(g->GetGeometryRuntimeData().properties[RE::BSGeometry::States::kEffect].get()) : nullptr;
+				return g ? netimmerse_cast<RE::BSShaderProperty*>(g->GetGeometryRuntimeData().properties[RE::BSGeometry::States::kEffect].get()) : nullptr;
 			}
 			void Cell(RE::NiAVObject* a_o, int a_cell) {  // atlases are 16 x 8 cells
 				auto* p = Prop(a_o);
 				if (p && p->material) p->material->texCoordOffset[0] = RE::NiPoint2(static_cast<float>(a_cell % 16) / 16.0f, static_cast<float>(a_cell / 16) / 8.0f);
-			}
-			void Tint(RE::NiAVObject* a_o, std::uint32_t a_rgb) {
-				auto* p = Prop(a_o);
-				if (!p || !p->material) return;
-				static_cast<RE::BSEffectShaderMaterial*>(p->material)->baseColor =
-					RE::NiColorA(((a_rgb >> 16) & 0xFF) / 255.0f, ((a_rgb >> 8) & 0xFF) / 255.0f, (a_rgb & 0xFF) / 255.0f, 1.0f);
 			}
 			void Ring(Group& a_g, int a_i, const char* a_id, float a_frac) {
 				const int k = static_cast<int>(std::lround(std::clamp(a_frac, 0.0f, 1.0f) * kSeg));
@@ -1515,83 +1669,173 @@ namespace FlipStatsHud {
 					sn = g_snap;
 				}
 				if (!sn.ready) return;
-				static constexpr std::uint32_t kTier[7] = { 0x9E3B36, 0xE0782E, 0xE8CF3A, 0x5DBB45, 0x3D7BE0, 0xF2F2F2, 0xB262E6 };  // durability HUD v6
-				const int n = std::min(static_cast<int>(sn.pieces.size()), 6);
-				for (int i = 0; i < 6; ++i) {
-					auto* slot = N(a_g, std::format("DU_{}", i));
+				// Dec 12m (user: a sword stacked on every durability icon): no picture swapping any more - each slot node DU_<s>
+				// holds a ready-made icon per kind and condition colour (DU_<s>_<icon>_<tier>, tier 7 = about to break); the
+				// one that fits is shown, the rest stay hidden
+				const Piece* bySlot[6]{};
+				for (const auto& p : sn.pieces)
+					if (p.slot >= 0 && p.slot < 6) bySlot[p.slot] = &p;
+				int n = 0;
+				for (const auto* p : bySlot) n += p != nullptr;
+				int idx = 0;
+				for (int s = 0; s < 6; ++s) {
+					auto* slot = N(a_g, std::format("DU_{}", s));
 					if (!slot) continue;
-					Vis(slot, i < n);
-					if (i >= n) continue;
-					const Piece& pc = sn.pieces[i];
-					const float a = static_cast<float>((90.0 + (i - (n - 1) / 2.0) * 22.0) * kPi / 180.0), r = 5.8f;
+					const Piece* p = bySlot[s];
+					Vis(slot, p != nullptr);
+					if (!p) continue;
+					const float a = static_cast<float>((90.0 + (idx++ - (n - 1) / 2.0) * 22.0) * kPi / 180.0), r = 5.9f;
 					slot->local.translate = RE::NiPoint3(r * std::sin(a), r * std::cos(a), 0.0f);
-					const int tier = std::clamp(static_cast<int>(std::floor((pc.val - 100.0) / (2000.0 / 7.0))), 0, 6);
-					const std::uint32_t col = pc.brk ? static_cast<std::uint32_t>(Settings::GetSingleton()->ED_Color_Broken) : kTier[tier];
-					const int cell = IconIdx(pc.label);
-					const std::string key = std::format("{}|{}", cell, col);
-					auto& last = a_g.txt[std::format("DU_{}", i)];
-					if (last == key) continue;
-					last = key;
-					auto* ic = N(a_g, std::format("DU_{}_I", i));  // Dec 12i: one icon per piece, its condition as the tint
-					Cell(ic, cell);
-					Tint(ic, col);
+					const int tier = p->brk ? 7 : std::clamp(static_cast<int>(std::floor((p->val - 100.0) / (2000.0 / 7.0))), 0, 6);
+					const std::string want = std::format("DU_{}_{}_{}", s, p->icon, tier);
+					auto& last = a_g.txt[std::format("DU_{}", s)];
+					if (last == want) continue;
+					last = want;
+					if (auto* nd = slot->AsNode())
+						for (auto& c : nd->GetChildren())
+							if (c) Vis(c.get(), want == c->name.c_str());
 				}
-				for (int i = 0; i < kRes; ++i) Text(a_g, std::format("RS_{}_c", i), 5, std::format("{:.0f}{}", sn.res[i], kResist[i].pct ? "%" : ""), 0.62f, 2, -0.55f);
-				Text(a_g, "GD_c", 7, std::to_string(sn.gold), 0.66f, 0, 0.55f);
-				Text(a_g, "WT_c", 11, std::format("{:.0f}/{:.0f}", sn.weight, sn.carry), 0.66f, 0, 0.55f);
+				for (int i = 0; i < kRes; ++i) Text(a_g, std::format("RS_{}_c", i), 5, std::format("{:.0f}{}", sn.res[i], kResist[i].pct ? "%" : ""), 0.66f, 2, -0.6f);
+				Text(a_g, "GD_c", 7, std::to_string(sn.gold), 0.7f, 0, 0.6f);
+				Text(a_g, "WT_c", 11, std::format("{:.0f}/{:.0f}", sn.weight, sn.carry), 0.7f, 0, 0.6f);
 				int row = 0;
 				for (int j = 0; j < 7; ++j) {
 					const auto& list = j < 3 ? sn.bad : sn.good;
-					const std::size_t idx = j < 3 ? j : j - 3;
+					const std::size_t idx2 = j < 3 ? j : j - 3;
 					auto* line = N(a_g, std::format("EF_{}", j));
-					const bool on = idx < list.size();
+					const bool on = idx2 < list.size();
 					Vis(line, on);
 					if (!on || !line) continue;
-					line->local.translate.y = 5.3f + 0.7f * row++;
-					Text(a_g, std::format("EF_{}_c", j), 34, list[idx], 0.55f, 1, 0.0f);
+					line->local.translate.y = 5.3f + 0.75f * row++;
+					Text(a_g, std::format("EF_{}_c", j), 34, list[idx2], 0.58f, 1, 0.0f);
 				}
 			}
+
+			// ---- Dec 12m: our own models, hung on the skeleton --------------------------------------------------------
+			// User: the HUD clipped into the hand, the torch / enchant rings were gone, and Tab is the healing spell now - so
+			// the pieces no longer live inside held items: meshes\FLIP\hud3d\VitalsHUD / ClockHUD / RingHUD.nif are loaded
+			// once and a copy is hung on the skeleton of the view in use (the other view's copy hidden): the vitals on the left
+			// magic node (the healing orb), the clock on the left hand's SHIELD node at the compass dial, a fist ring on SHIELD
+			// (torch fuel, left weapon charge) or WEAPON (right weapon charge). Each sits g_fwd towards the camera ("it
+			// shouldn't clip into our hand, so we can have it a bit forward") and faces it; first-person vitals also move a
+			// little towards the middle of the screen (g_centre: "the hands in this animation are a little bit towards the side").
+			std::string g_style;  // "" lit (default), "_fx" the old blended look - Native.ini [StatsHud] Hud3DStyle
+			float g_fwd = 6.0f, g_centre = 0.25f;
+			RE::NiPointer<RE::NiNode> g_src[3];
+			bool g_tried[3]{};
+			RE::NiPointer<RE::NiAVObject> g_inst[4][2];
+			RE::NiPointer<RE::NiNode> g_at[4][2];  // held, so the node it hangs on stays valid until it is moved
+
+			RE::NiNode* Src(int a_m) {
+				if (g_tried[a_m]) return g_src[a_m].get();
+				g_tried[a_m] = true;
+				static constexpr const char* kName[3] = { "VitalsHUD", "ClockHUD", "RingHUD" };
+				RE::BSModelDB::DBTraits::ArgsType args{};
+				for (const char* pre : { "FLIP\\hud3d\\", "Meshes\\FLIP\\hud3d\\" }) {
+					const std::string path = std::format("{}{}{}.nif", pre, kName[a_m], g_style);
+					RE::NiPointer<RE::NiNode> m;
+					const auto err = RE::BSModelDB::Demand(path.c_str(), m, args);
+					logger::info("FlipStatsHud 3D: {} {} ({})", path, m ? "loaded" : "not loaded", static_cast<int>(err));
+					if (m) {
+						g_src[a_m] = m;
+						break;
+					}
+				}
+				return g_src[a_m].get();
+			}
+			RE::NiAVObject* Inst(int a_k, int a_v) {
+				if (!g_inst[a_k][a_v]) {
+					auto* s = Src(a_k >= 2 ? 2 : a_k);
+					auto* c = s ? s->Clone() : nullptr;
+					if (!c) return nullptr;
+					g_inst[a_k][a_v].reset(static_cast<RE::NiAVObject*>(c));
+				}
+				return g_inst[a_k][a_v].get();
+			}
+			// shows copy k of view v hung on a_at (nullptr: hidden where it is)
+			RE::NiAVObject* Hang(int a_k, int a_v, RE::NiAVObject* a_at) {
+				auto* nd = a_at ? a_at->AsNode() : nullptr;
+				if (!nd) {
+					if (g_inst[a_k][a_v]) g_inst[a_k][a_v]->SetAppCulled(true);
+					return nullptr;
+				}
+				auto* o = Inst(a_k, a_v);
+				if (!o) return nullptr;
+				if (g_at[a_k][a_v].get() != nd || o->parent != nd) {
+					if (o->parent) o->parent->DetachChild2(o);
+					nd->AttachChild(o, true);
+					g_at[a_k][a_v].reset(nd);
+					Index(g_g[a_k][a_v], o);
+					logger::info("FlipStatsHud 3D: piece {} hung in {} person on {} ({} named nodes)", a_k, a_v ? "first" : "third", nd->name.c_str(), g_g[a_k][a_v].n.size());
+				}
+				o->SetAppCulled(false);
+				return o;
+			}
+			// at a_base in the node's frame, moved a_fwd towards the camera and (a_centre) sideways towards the screen middle
+			void Place(RE::NiAVObject* a_o, const RE::NiPoint3& a_base, float a_fwd, float a_centre, float a_scale) {
+				auto* p = a_o->parent;
+				auto* pcam = RE::PlayerCamera::GetSingleton();
+				if (!p || !pcam || !pcam->cameraRoot) return;
+				const auto& W = p->world;
+				const float ws = W.scale > 1e-4f ? W.scale : 1.0f;
+				const RE::NiPoint3 at = W.translate + (W.rotate * a_base) * ws;
+				const RE::NiPoint3 cam = pcam->cameraRoot->world.translate;
+				RE::NiPoint3 off{};
+				RE::NiPoint3 d = cam - at;
+				const float len = d.Length();
+				if (len > 1.0f) off = d * (a_fwd / len);
+				if (a_centre > 0.0f) {  // first person: the camera turns with the player - its right is the player's right
+					const float z = PC()->GetAngleZ();
+					const RE::NiPoint3 right(std::cos(z), -std::sin(z), 0.0f);
+					off -= right * ((at - cam).Dot(right) * a_centre);
+				}
+				a_o->local.translate = a_base + (W.rotate.Transpose() * off) / ws;
+				a_o->local.rotate = RE::NiMatrix3();
+				a_o->local.scale = a_scale;
+			}
+			float ChargeOf(bool a_left) {  // an enchanted weapon's charge 0..1, -1 for none
+				auto* pc = PC();
+				auto* w = pc->GetEquippedObject(a_left);
+				if (!w || !w->IsWeapon()) return -1.0f;
+				const auto av = a_left ? RE::ActorValue::kLeftItemCharge : RE::ActorValue::kRightItemCharge;
+				auto* o = pc->AsActorValueOwner();
+				const float mx = o->GetPermanentActorValue(av) + pc->GetActorValueModifier(RE::ACTOR_VALUE_MODIFIER::kTemporary, av);
+				return mx > 0.0f ? std::clamp(o->GetActorValue(av) / mx, 0.0f, 1.0f) : -1.0f;
+			}
+
 			void Tick() {
 				auto* pc = PC();
-				if (!pc) return;
-				static const char* kGroup[3] = { "FLIP_Vitals", "FLIP_Clock", "FLIP_FistRing" };
+				auto* pcam = RE::PlayerCamera::GetSingleton();
+				if (!pc || !pcam) return;
+				const int v = pcam->IsInFirstPerson() ? 1 : 0;
+				auto* left = pc->GetEquippedObject(true);
+				const bool drawn = pc->AsActorState()->IsWeaponDrawn();
 				const float fuel = FlipTorchFuel();
-				for (int v = 0; v < 2; ++v) {
-					auto* sh = Node(v == 1, "SHIELD");
-					for (int kind = 0; kind < 3; ++kind) {
-						Group& g = g_g[kind][v];
-						auto* o = sh ? sh->GetObjectByName(RE::BSFixedString(kGroup[kind])) : nullptr;
-						if (!o) {
-							g.root = nullptr;
-							continue;
+				const bool torch = left && left->Is(RE::FormType::Light) && left != g_compass && left != g_sigil && fuel >= 0.0f;
+				const float chL = ChargeOf(true), chR = ChargeOf(false);
+				const bool on[4] = { Tab::Shown(), left && left == g_compass, torch || (drawn && chL >= 0.0f && !Tab::Active()), drawn && chR >= 0.0f };
+				static constexpr const char* kAt[4] = { "NPC L MagicNode [LMag]", "SHIELD", "SHIELD", "WEAPON" };
+				static constexpr float kBase[4][3] = { { 0.0f, 0.0f, 0.0f }, { -0.48f, 0.72f, 4.01f }, { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f } };  // the compass dial in SHIELD's frame
+				for (int k = 0; k < 4; ++k) {
+					for (int w = 0; w < 2; ++w) {
+						auto* o = Hang(k, w, on[k] && w == v ? Node(w == 1, kAt[k]) : nullptr);
+						if (!o) continue;
+						Group& g = g_g[k][w];
+						float sc = w == 1 ? 1.0f : g_tpScale;
+						if (k == 0) {  // grows in over a quarter second as the hand opens
+							const float t = std::clamp(static_cast<float>((Now() - Tab::g_upAt) / 0.25), 0.0f, 1.0f);
+							sc *= std::max(0.05f, t * t * (3.0f - 2.0f * t));
 						}
-						if (o != g.root) {
-							Index(g, o);
-							if (!g_logged[kind][v]) {
-								g_logged[kind][v] = true;
-								logger::info("FlipStatsHud 3D: {} found in {} person ({} named nodes)", kGroup[kind], v ? "first" : "third", g.n.size());
-							}
-						}
-						// Dec 12g (user: "I want everything to change"): both views; third person draws the faced groups larger
-						o->local.scale = v == 1 ? 1.0f : g_tpScale;
-						Vis(o, kind < 2 || fuel >= 0.0f);
-						if (kind == 0) {
-							// Dec 12j (user: off centre from the absorb-health glow): centred on the hand's magic node, where that glow sits
-							auto* mn = Node(v == 1, "NPC L MagicNode [LMag]");
-							auto* pos = o->parent;
-							auto* base = pos ? pos->parent : nullptr;
-							if (mn && base && base->world.scale > 1e-4f) {
-								const RE::NiPoint3 d = mn->world.translate - base->world.translate;
-								pos->local.translate = (base->world.rotate.Transpose() * d) / base->world.scale;
-							}
+						Place(o, RE::NiPoint3(kBase[k][0], kBase[k][1], kBase[k][2]), w == 1 ? g_fwd : g_fwd * 0.5f, w == 1 && k == 0 ? g_centre : 0.0f, sc);
+						if (k == 0) {
 							Ring(g, 0, "R_H", TruePct(RE::ActorValue::kHealth));
 							Ring(g, 1, "R_S", TruePct(RE::ActorValue::kStamina));
 							Ring(g, 2, "R_M", TruePct(RE::ActorValue::kMagicka));
 							Extras(g);
 							const std::string lv = D(std::clamp<int>(pc->GetLevel(), 1, 999));
 							Line(g, 0, { { "LV_a", lv.substr(0, 1), 0.02f }, { "LV_b", lv.size() > 1 ? lv.substr(1, 1) : "", 0.02f }, { "LV_c", lv.size() > 2 ? lv.substr(2, 1) : "", 0.0f } }, 1.9f);
-						} else if (kind == 2) {
-							Ring(g, 4, "R_T", fuel < 0.0f ? 0.0f : fuel);
+						} else if (k >= 2) {
+							Ring(g, 4, "R_T", k == 3 ? chR : torch ? fuel : chL);
 						} else {
 							Ring(g, 3, "R_F", fuel < 0.0f ? 0.0f : fuel);
 							auto* cal = RE::Calendar::GetSingleton();
@@ -1616,7 +1860,7 @@ namespace FlipStatsHud {
 				auto* pc = PC();
 				if (!mv || !pc) return;
 				auto* left = pc->GetEquippedObject(true);
-				const bool rings = left && left == RingItem();
+				const bool rings = Tab::Active();  // Dec 12m: the sigil is a spell now (Tab:: runs it)
 				const double now = Now();
 				Hide(mv, rings, now);
 				Edge::Tick(mv, now);
@@ -1630,138 +1874,24 @@ namespace FlipStatsHud {
 					});
 				}
 				static std::atomic<bool> h3Queued{ false };  // Dec 12e: the 3D HUD, every frame on the main thread
-				if (left && left->Is(RE::FormType::Light) && !h3Queued.exchange(true))
-					SKSE::GetTaskInterface()->AddTask([] { h3Queued = false; H3::Tick(); });
+				if (!h3Queued.exchange(true))  // Dec 12m: every frame - the Tab steps, and the HUD models hung or hidden
+					SKSE::GetTaskInterface()->AddTask([] {
+						h3Queued = false;
+						Tab::Step();
+						H3::Tick();
+					});
 				const Proj pj = MakeProj(mv);
 				Rings(pj, rings && g_draw2D);                    // Dec 12g: the 3D HUD in both views; the drawn one only if
 				Clock(pj, left && left == g_compass && g_draw2D);  // Native.ini [StatsHud] Draw2D=1
 				Fuel(pj, left);
 				if (g_low) Low::Tick();
-				CastSnd::Tick(rings && g_mine, now);
 			}
 			static inline REL::Relocation<decltype(thunk)> func;
 		};
 
-		// ---- hold Tab: raise the sigil -------------------------------------------------------------------------------
-		bool g_down = false, g_up = false;
+		// ---- hold Tab: the input side (the sigil itself is Tab:: above) ---------------------------------------------
 		RE::MenuOpenHandler* g_handler = nullptr;
 		RE::BSFixedString g_userEvent;
-
-		RE::ExtraDataList* WornList(RE::TESForm* a_form, RE::ExtraDataType a_type) {
-			auto* ch = PC()->GetInventoryChanges();
-			if (!ch || !ch->entryList) return nullptr;
-			for (auto* e : *ch->entryList) {
-				if (!e || e->object != a_form || !e->extraLists) continue;  // (GetObject is a Windows macro here)
-				for (auto* x : *e->extraLists)
-					if (x && x->HasType(a_type)) return x;
-			}
-			return nullptr;
-		}
-
-		// Dec 12b (user: "no magical effect... absorb health already has an effect that comes out of the hand"): the
-		// absorb-health hand art (Skyrim ARTO 0xABF02 AbsorbRedHandFX01) on the left hand while the sigil is up
-		RE::BGSArtObject* g_handArt = nullptr;
-		void HandArt(bool a_on) {
-			auto* pc = PC();
-			if (!pc || !g_handArt) return;
-			if (a_on) {
-				RE::NiAVObject* hand = Node(true, "NPC L MagicNode [LMag]");  // Dec 12c: where a spell sits (the hand node is the wrist)
-				pc->ApplyArtObject(g_handArt, -1.0f, nullptr, false, false, hand);
-				return;
-			}
-			const auto me = pc->CreateRefHandle();
-			RE::ProcessLists::GetSingleton()->ForEachModelEffect([&](RE::ModelReferenceEffect* a_e) {
-				if (a_e && a_e->artObject == g_handArt && a_e->target == me) a_e->finished = true;
-				return RE::BSContainer::ForEachResult::kContinue;
-			});
-		}
-
-		// Dec 12k (user: "hands get stuck in combat... as soon as we leave the tab button, the thing which was being swapped
-		// out comes back almost immediately... the shield kind of flickers"): both swaps now go through the game's own
-		// equip queue (it waits while an attack, draw or sheathe plays, so the arm's animation state follows) instead of
-		// applying at once, and the hand stays up at least kMinUpMs, so a quick tap never swaps twice within a few frames
-		constexpr int kMinUpMs = 450;
-		std::chrono::steady_clock::time_point g_upAt;
-		int g_seq = 0;  // a new Raise cancels a restore still waiting
-		void Later(int a_ms, int a_seq, int a_try);
-
-		void Raise() {
-			auto* pc = PC();
-			auto* item = RingItem();
-			auto* bo = item ? item->As<RE::TESBoundObject>() : nullptr;
-			if (!pc || !bo) return;
-			++g_seq;
-			if (pc->GetEquippedObject(true) == item) {  // already in hand
-				if (g_prev && !g_mine) {  // raised again before the old piece came back: keep it up
-					g_mine = true;
-					g_upAt = std::chrono::steady_clock::now();
-					HandArt(true);
-					CastSnd::Start();
-				}
-				return;  // else the player put it there: it stays
-			}
-			g_mine = false;
-			if (pc->GetItemCount(bo) <= 0) {
-				if (bo != g_sigil) {
-					RE::DebugNotification("You have no compass.");
-					return;
-				}
-				pc->AddObjectToContainer(bo, nullptr, 1, nullptr);  // the sigil is yours: it simply appears
-			}
-			g_prev = pc->GetEquippedObject(true);
-			g_prevXL = nullptr;
-			if (g_prev) {
-				g_prevXL = WornList(g_prev, RE::ExtraDataType::kWornLeft);
-				if (!g_prevXL) g_prevXL = WornList(g_prev, RE::ExtraDataType::kWorn);
-			}
-			RE::ActorEquipManager::GetSingleton()->EquipObject(pc, bo, nullptr, 1, nullptr, true, false, false, false);  // queued
-			g_mine = true;
-			g_upAt = std::chrono::steady_clock::now();
-			HandArt(true);
-			CastSnd::Start();
-		}
-
-		// the old piece goes back once the sigil is really in hand (a queued equip lands a moment later)
-		void Restore(int a_seq, int a_try) {
-			auto* pc = PC();
-			auto* eq = RE::ActorEquipManager::GetSingleton();
-			auto* item = RingItem();
-			if (a_seq != g_seq || g_mine || !pc || !eq || !item) return;  // raised again meanwhile
-			if (pc->GetEquippedObject(true) != item) {  // still queued, or something else took the hand
-				if (a_try < 6) Later(200, a_seq, a_try + 1);
-				else g_prev = nullptr;
-				return;
-			}
-			auto* prev = std::exchange(g_prev, nullptr);
-			if (!prev) {
-				eq->UnequipObject(pc, item->As<RE::TESBoundObject>(), nullptr, 1, nullptr, true, false, false, false);
-				return;
-			}
-			static auto* left = RE::TESForm::LookupByID<RE::BGSEquipSlot>(0x13F43);
-			if (prev->Is(RE::FormType::Spell))
-				eq->EquipSpell(pc, prev->As<RE::SpellItem>(), left);
-			else if (auto* b = prev->As<RE::TESBoundObject>()) {
-				auto* w = prev->As<RE::TESObjectWEAP>();
-				const bool both = w && (w->IsTwoHandedSword() || w->IsTwoHandedAxe() || w->IsBow() || w->IsCrossbow());
-				eq->EquipObject(pc, b, g_prevXL, 1, w && !both ? left : nullptr, true, false, false, false);
-			}
-		}
-
-		void Later(int a_ms, int a_seq, int a_try) {
-			std::thread([=] {
-				std::this_thread::sleep_for(std::chrono::milliseconds(a_ms));
-				SKSE::GetTaskInterface()->AddTask([=] { Restore(a_seq, a_try); });
-			}).detach();
-		}
-
-		void Lower() {
-			if (!g_mine) return;
-			g_mine = false;
-			HandArt(false);
-			CastSnd::Stop();
-			const auto up = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - g_upAt).count();
-			Later(static_cast<int>(std::max<long long>(0, kMinUpMs - up)), g_seq, 0);
-		}
 
 		// Tab never reaches the game's menu opener directly: the input sink below decides
 		struct TabHook {
@@ -1798,12 +1928,18 @@ namespace FlipStatsHud {
 				for (auto* ev = a_ev ? *a_ev : nullptr; ev; ev = ev->next) {
 					auto* b = ev->AsButtonEvent();
 					if (!b || b->GetDevice() != RE::INPUT_DEVICE::kKeyboard || b->GetIDCode() != g_key) continue;
+					g_keyHeld = !b->IsUp();
 					if (b->IsHeld() && g_down && !g_up && b->HeldDuration() >= g_hold) {
 						g_up = true;
-						SKSE::GetTaskInterface()->AddTask([] { Raise(); });
+						SKSE::GetTaskInterface()->AddTask([] { Tab::Raise(); });
 					} else if (b->IsUp()) {
-						if (g_up) SKSE::GetTaskInterface()->AddTask([] { Lower(); });
-						else if (g_down) SKSE::GetTaskInterface()->AddTask([] { Replay(); });
+						auto* ui = RE::UI::GetSingleton();
+						if (g_up && ui && ui->GameIsPaused())
+							Tab::g_upPaused = true;  // user: paused while holding Tab - it stays up until play resumes
+						else if (g_up)
+							SKSE::GetTaskInterface()->AddTask([] { Tab::Lower(); });
+						else if (g_down)
+							SKSE::GetTaskInterface()->AddTask([] { Replay(); });
 						g_up = g_down = false;
 					}
 				}
@@ -1832,6 +1968,9 @@ namespace FlipStatsHud {
 			g_draw2D = ini.GetBoolValue("StatsHud", "Draw2D", false);
 			g_low = ini.GetBoolValue("LowHealth", "Enabled", true);
 			g_lowAt = static_cast<float>(ini.GetDoubleValue("LowHealth", "LowAt", 0.35));
+			H3::g_style = std::string(ini.GetValue("StatsHud", "Hud3DStyle", "lit")) == "fx" ? "_fx" : "";  // Dec 12m: fx = the old blended look
+			H3::g_fwd = static_cast<float>(ini.GetDoubleValue("StatsHud", "HudForward", 6.0));
+			H3::g_centre = static_cast<float>(ini.GetDoubleValue("StatsHud", "HudCentre", 0.25));
 		}
 		if (!on) return;
 		auto* dh = RE::TESDataHandler::GetSingleton();
@@ -1840,14 +1979,13 @@ namespace FlipStatsHud {
 		Low::g_beatA = RE::TESForm::LookupByID<RE::BGSSoundDescriptorForm>(0x4DAAD);
 		Low::g_beatB = RE::TESForm::LookupByID<RE::BGSSoundDescriptorForm>(0x4DAAE);
 		Low::g_imod = RE::TESForm::LookupByID<RE::TESImageSpaceModifier>(0x10C445);
-		g_handArt = RE::TESForm::LookupByID<RE::BGSArtObject>(0xABF02);  // AbsorbRedHandFX01
-		CastSnd::g_loop = RE::TESForm::LookupByID<RE::BGSSoundDescriptorForm>(0x3F205);  // MAGShockConcentrationFireLPMSD
+		Tab::g_spell = dh->LookupForm<RE::SpellItem>(0x801, "FLIP - Vitals.esp");  // Dec 12m: the do-nothing Healing copy
 		Watch::g_bad = RE::TESForm::LookupByID<RE::BGSSoundDescriptorForm>(0x3D0D3);    // MAGFailSD: a spell fizzling out
 		Watch::g_good = RE::TESForm::LookupByID<RE::BGSSoundDescriptorForm>(0x1702C);   // MAGAltarsBlessingFireA2D
-		logger::info("FlipStatsHud: compass {}, sigil {}, Tab key {} after {} s, low health {} (heartbeat {}, imod {})", g_compass != nullptr, g_sigil != nullptr,
+		logger::info("FlipStatsHud: compass {}, sigil spell {}, Tab key {} after {} s, low health {} (heartbeat {}, imod {})", g_compass != nullptr, Tab::g_spell != nullptr,
 			g_key, g_hold, g_low, Low::g_beatA != nullptr, Low::g_imod != nullptr);
 		HudHook::func = REL::Relocation<std::uintptr_t>{ RE::VTABLE_HUDMenu[0] }.write_vfunc(0x5, HudHook::thunk);
-		if (g_key && RingItem()) {
+		if (g_key && Tab::g_spell) {
 			TabHook::func = REL::Relocation<std::uintptr_t>{ RE::VTABLE_MenuOpenHandler[0] }.write_vfunc(0x5, TabHook::thunk);
 			static Sink sink;
 			RE::BSInputDeviceManager::GetSingleton()->AddEventSink(static_cast<RE::BSTEventSink<RE::InputEvent*>*>(&sink));

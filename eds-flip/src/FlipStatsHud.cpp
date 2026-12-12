@@ -1591,6 +1591,102 @@ namespace FlipStatsHud {
 				if (auto* a = a_o->As<RE::TESObjectARMO>()) return a->IsShield();
 				return a_o->Is(RE::FormType::Light);
 			}
+			// ---- one hand only (Dec 12s, first person, a small test set) ----------------------------------------------
+			// The game's own swap draw drives BOTH arms (its mask), and CFPAO's clips for it are full draws, so the other
+			// hand dropped and came back. Here: the changing arm alone puts the old item away / reaches down on the GPMA
+			// one-arm layer (OAR clip picked by FLIP_HandSwap = plan code), the swap happens with that hand at the hip, then
+			// the game's swap draw plays a one-arm copy of CFPAO's draw (OAR, FLIP_HandSwap == 50). Other combos: as before.
+			namespace Hand {
+				RE::TESGlobal* g_glob = nullptr;  // FLIP - Vitals.esp 0x803 FLIP_HandSwap
+				bool g_on = true;
+				struct Plan {
+					int code = 0;
+					bool left = false;
+					float hide = -1.0f, swap = 0.0f;  // seconds into the layer clip: hide the old item's 3D, swap
+				};
+				Plan g_plan;
+				int g_phase = 0;  // 0 idle, 1 layer playing, 2 the game's draw playing
+				double g_t0 = 0.0;
+				bool g_hidden = false, g_stopped = false, g_abort = false;
+				enum class K { kNone, kSword, kMace, kShield, kOther };
+				K Kind(RE::TESForm* a_f) {
+					if (!a_f) return K::kNone;
+					if (auto* w = a_f->As<RE::TESObjectWEAP>()) return w->IsOneHandedSword() ? K::kSword : w->IsOneHandedMace() ? K::kMace : K::kOther;
+					if (auto* a = a_f->As<RE::TESObjectARMO>(); a && a->IsShield()) return K::kShield;
+					return K::kOther;
+				}
+				bool Pick(RE::PlayerCharacter* a_pc, RE::TESBoundObject* a_obj, const RE::ObjectEquipParams& a_p) {
+					auto* cam = RE::PlayerCamera::GetSingleton();
+					if (!g_on || !g_glob || !cam || !cam->IsInFirstPerson()) return false;
+					const K nw = Kind(a_obj), l = Kind(a_pc->GetEquippedObject(true)), r = Kind(a_pc->GetEquippedObject(false));
+					const bool left = nw == K::kShield || (a_p.equipSlot && a_p.equipSlot->GetFormID() == 0x13F43);  // LeftHand slot
+					if (left && nw == K::kSword && l == K::kShield && r == K::kSword) g_plan = { 1, true, 0.9f, 1.3f };      // shield -> left sword
+					else if (!left && nw == K::kMace && r == K::kSword && l == K::kShield) g_plan = { 2, false, -1.0f, 1.0f };  // sword -> mace
+					else if (left && nw == K::kShield && l == K::kNone && r == K::kSword) g_plan = { 3, true, -1.0f, 0.35f };  // empty -> shield
+					else return false;
+					return true;
+				}
+				void Hide(RE::PlayerCharacter* a_pc, bool a_on) {  // the old left item's 1st-person 3D (it hangs on SHIELD)
+					if (g_hidden == a_on) return;
+					g_hidden = a_on;
+					if (auto* root = a_pc->Get3D(true))
+						if (auto* n = root->GetObjectByName("SHIELD")) n->SetAppCulled(a_on);
+				}
+			}
+			struct Pend {
+				RE::TESBoundObject* obj = nullptr;
+				RE::ExtraDataList* xl = nullptr;
+				const RE::BGSEquipSlot* slot = nullptr;
+				std::int32_t count = 1;
+				bool snd = true;
+			};
+			Pend g_pend;  // pressed during a one-hand swap: equipped (through the hook again) once it is done
+			void EquipNow(RE::PlayerCharacter* a_pc) {  // under g_lock; g_bypass keeps the hook from taking the lock again
+				g_bypass = true;
+				if (g_obj) RE::ActorEquipManager::GetSingleton()->EquipObject(a_pc, g_obj, g_xl, g_count, g_slot, false, false, g_snd, false);
+				g_bypass = false;
+				g_obj = nullptr;
+			}
+			void HandStep(RE::PlayerCharacter* a_pc, double a_now, RE::WEAPON_STATE a_ws, Pend& a_re) {  // under g_lock
+				using namespace Hand;
+				const double t = a_now - g_t0;
+				if (g_phase == 1 && g_t0 < 0.0) {  // start the one-arm layer (main thread)
+					g_glob->value = static_cast<float>(g_plan.code);
+					a_pc->SetGraphVariableInt("iGPMAOffsetType", g_plan.left ? 2 : 1);
+					if (!a_pc->NotifyAnimationGraph("OffsetGPMA")) {  // refused by the graph: a plain swap, as the game does it
+						g_glob->value = 0.0f;
+						EquipNow(a_pc);
+						g_phase = 0;
+						return;
+					}
+					g_t0 = a_now;
+					return;
+				}
+				if (g_phase == 1) {
+					const bool abort = a_ws != RE::WEAPON_STATE::kDrawn || t > 4.0;  // sheathing, or stuck
+					if (!abort && g_plan.hide >= 0.0f && t >= g_plan.hide) Hide(a_pc, true);
+					if ((abort || t >= g_plan.swap) && !g_stopped) {  // the hand is at the hip: stop the layer first...
+						a_pc->NotifyAnimationGraph("OffsetGPMAStop");
+						g_stopped = true;
+						g_abort = abort;
+					} else if (g_stopped) {  // ...and swap on the next frame, so the game's draw starts in the normal graph
+						g_glob->value = g_abort ? 0.0f : 50.0f;
+						Hide(a_pc, false);
+						EquipNow(a_pc);
+						g_stopped = false;
+						g_phase = 2;
+						g_t0 = a_now;
+					}
+					return;
+				}
+				if (t > 1.8) {  // our one-arm draw is over
+					g_glob->value = 0.0f;
+					a_pc->SetGraphVariableInt("iGPMAOffsetType", 0);
+					g_phase = 0;
+					a_re = g_pend;
+					g_pend = {};
+				}
+			}
 			// the EquipObject hook (Events.cpp): true = held back, Step() equips it after the sheathe
 			bool Intercept(RE::Actor* a_actor, RE::TESBoundObject* a_obj, const RE::ObjectEquipParams& a_p) {
 				if (!g_on || g_bypass || !a_obj || a_p.forceEquip) return false;
@@ -1600,22 +1696,40 @@ namespace FlipStatsHud {
 				if (!HandItem(a_obj) || !pc->AsActorState()->IsWeaponDrawn()) return false;
 				if (pc->GetEquippedObject(false) == a_obj || pc->GetEquippedObject(true) == a_obj) return false;
 				std::scoped_lock l(g_lock);
+				if (Hand::g_phase) {
+					g_pend = { a_obj, a_p.extraDataList, a_p.equipSlot, a_p.count > 0 ? a_p.count : 1, a_p.playEquipSounds };
+					return true;
+				}
 				g_obj = a_obj;  // a second press during a swap just changes what comes out
 				g_xl = a_p.extraDataList;
 				g_slot = a_p.equipSlot;
 				g_count = a_p.count > 0 ? a_p.count : 1;
 				g_snd = a_p.playEquipSounds;
+				if (g_s == S::kIdle && Hand::Pick(pc, a_obj, a_p)) {  // Dec 12s: only the changing arm moves
+					Hand::g_phase = 1;
+					Hand::g_t0 = -1.0;
+					return true;
+				}
 				if (g_s == S::kIdle) g_s = S::kStart;
 				return true;
 			}
+			void Full(RE::PlayerCharacter* pc, double now, RE::WEAPON_STATE ws);
 			void Step() {  // main thread, every frame
-				if (g_s == S::kIdle) return;
+				if (g_s == S::kIdle && !Hand::g_phase) return;
 				auto* pc = PC();
 				auto* ui = RE::UI::GetSingleton();
 				if (!pc || !ui || ui->GameIsPaused()) return;
 				const double now = Now();
 				const auto ws = pc->AsActorState()->GetWeaponState();
-				std::scoped_lock l(g_lock);
+				Pend re;
+				{
+					std::scoped_lock l(g_lock);
+					if (Hand::g_phase) HandStep(pc, now, ws, re);
+					else Full(pc, now, ws);
+				}
+				if (re.obj) RE::ActorEquipManager::GetSingleton()->EquipObject(pc, re.obj, re.xl, re.count, re.slot, false, false, re.snd, false);
+			}
+			void Full(RE::PlayerCharacter* pc, double now, RE::WEAPON_STATE ws) {  // under g_lock: full sheathe, swap, draw (Dec 12n)
 				switch (g_s) {
 				case S::kStart:
 					pc->DrawWeaponMagicHands(false);
@@ -1624,10 +1738,7 @@ namespace FlipStatsHud {
 					break;
 				case S::kSheathe:
 					if (ws == RE::WEAPON_STATE::kSheathed || now - g_t > 2.0) {
-						g_bypass = true;
-						if (g_obj) RE::ActorEquipManager::GetSingleton()->EquipObject(pc, g_obj, g_xl, g_count, g_slot, false, false, g_snd, false);
-						g_bypass = false;
-						g_obj = nullptr;
+						EquipNow(pc);
 						pc->DrawWeaponMagicHands(true);
 						g_s = S::kDraw;
 						g_t = now;
@@ -2035,6 +2146,11 @@ namespace FlipStatsHud {
 					Clip(mv, p, "bar", 1);
 					Clip(mv, p, "ic", 2);
 				}
+				// Dec 12s (preview: the timers drew OVER the eyelids): keep our clip under SkyUI's WidgetContainer, which
+				// holds the eyelids widget - swap places with it whenever we sit above it
+				if (GV wc, dw, dc; Get(mv, "_root.WidgetContainer", wc) && wc.IsDisplayObject() && c.Invoke("getDepth", &dc, nullptr, 0) &&
+					wc.Invoke("getDepth", &dw, nullptr, 0) && dc.IsNumber() && dw.IsNumber() && dc.GetNumber() > dw.GetNumber())
+					c.Invoke("swapDepths", nullptr, &wc, 1);
 				St& s = g_st[a_h];
 				Set(mv, p + "._visible", GV(a_frac >= 0.0f));
 				if (a_frac < 0.0f) return;
@@ -2223,12 +2339,14 @@ namespace FlipStatsHud {
 			H3::g_fwd = static_cast<float>(ini.GetDoubleValue("StatsHud", "HudForward", 6.0));
 			H3::g_centre = static_cast<float>(ini.GetDoubleValue("StatsHud", "HudCentre", 0.25));
 			Swap::g_on = ini.GetBoolValue("Swap", "Animated", true);  // Dec 12n
+			Swap::Hand::g_on = ini.GetBoolValue("Swap", "OneHand", true);  // Dec 12s
 		}
 		if (!on) return;
 		auto* dh = RE::TESDataHandler::GetSingleton();
 		g_compass = dh->LookupForm(0x801, "PlainCompass.esp");
 		if (auto* f = dh->LookupForm(0x800, "FLIP - Vitals.esp")) g_sigil = f->As<RE::TESBoundObject>();
 		if (auto* f = dh->LookupForm(0x802, "FLIP - Vitals.esp")) g_away = f->As<RE::TESGlobal>();
+		if (auto* f = dh->LookupForm(0x803, "FLIP - Vitals.esp")) Swap::Hand::g_glob = f->As<RE::TESGlobal>();  // Dec 12s FLIP_HandSwap
 		Low::g_beatA = RE::TESForm::LookupByID<RE::BGSSoundDescriptorForm>(0x4DAAD);
 		Low::g_beatB = RE::TESForm::LookupByID<RE::BGSSoundDescriptorForm>(0x4DAAE);
 		Low::g_imod = RE::TESForm::LookupByID<RE::TESImageSpaceModifier>(0x10C445);

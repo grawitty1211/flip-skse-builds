@@ -2022,32 +2022,6 @@ namespace FlipStatsHud {
 				a_o->local.rotate = RE::NiMatrix3();
 				a_o->local.scale = a_scale;
 			}
-			// Dec 12u (user: the hand HUD flickers): DLSS Performance rebuilds 1080p from 960x540 and the fx look gives it no
-			// motion, so anything that moves on screen smears / trembles. First person: the vitals hold still in camera space
-			// while Tab is up (the hand sways under them); the compass clock follows its dial only slowly (0.6 s).
-			struct Steady { bool on = false; RE::NiPoint3 pos{}; double t = 0.0; };
-			Steady g_steady[2];
-			void Hold(RE::NiAVObject* a_o, int a_k, float a_tau) {
-				auto* pcam = RE::PlayerCamera::GetSingleton();
-				auto* p = a_o->parent;
-				if (!pcam || !pcam->cameraRoot || !p) return;
-				const auto& C = pcam->cameraRoot->world;
-				const auto& W = p->world;
-				const float ws = W.scale > 1e-4f ? W.scale : 1.0f;
-				const RE::NiPoint3 want = W.translate + (W.rotate * a_o->local.translate) * ws;  // where Place() put it
-				const RE::NiPoint3 cl = C.rotate.Transpose() * (want - C.translate);            // ... in camera space
-				auto& s = g_steady[a_k];
-				const double now = Now();
-				if (!s.on) {
-					s = { true, cl, now };
-				} else if (a_tau > 0.0f) {
-					const float k = 1.0f - std::exp(-static_cast<float>(std::min(0.1, now - s.t)) / a_tau);
-					s.pos = s.pos + (cl - s.pos) * k;
-				}
-				s.t = now;
-				const RE::NiPoint3 world = C.translate + C.rotate * s.pos;
-				a_o->local.translate = (W.rotate.Transpose() * (world - W.translate)) / ws;
-			}
 			float ChargeOf(bool a_left) {  // an enchanted weapon's charge 0..1, -1 for none
 				auto* pc = PC();
 				auto* w = pc->GetEquippedObject(a_left);
@@ -2074,7 +2048,6 @@ namespace FlipStatsHud {
 				for (int k = 0; k < 4; ++k) {
 					for (int w = 0; w < 2; ++w) {
 						auto* o = Hang(k, w, on[k] && k < 2 && w == v ? Node(w == 1, kAt[k]) : nullptr);  // Dec 12t: fist rings stay off (capsules)
-						if (k < 2 && w == 1 && !(on[k] && v == 1)) g_steady[k].on = false;  // next showing starts where the hand is
 						if (!o) continue;
 						Group& g = g_g[k][w];
 						float sc = w == 1 ? 1.0f : g_tpScale;
@@ -2083,7 +2056,6 @@ namespace FlipStatsHud {
 							sc *= std::max(0.05f, t * t * (3.0f - 2.0f * t));
 						}
 						Place(o, RE::NiPoint3(kBase[k][0], kBase[k][1], kBase[k][2]), w == 1 ? g_fwd : g_fwd * 0.5f, w == 1 && k == 0 ? g_centre : 0.0f, sc);
-						if (w == 1 && k < 2) Hold(o, k, k == 1 ? 0.6f : Now() - Tab::g_upAt < 0.4 ? 1e-4f : 0.0f);  // vitals: follow while the hand settles, then hold
 						if (k == 0) {
 							Ring(g, 0, "R_H", TruePct(RE::ActorValue::kHealth));
 							Ring(g, 1, "R_S", TruePct(RE::ActorValue::kStamina));

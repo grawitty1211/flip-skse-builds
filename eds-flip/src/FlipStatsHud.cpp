@@ -106,17 +106,13 @@ namespace FlipStatsHud {
 			float k = 1.0f;
 			bool fp = false;
 
-			float m[4][4]{};                          // the game's world -> screen matrix, copied once a frame, translation zeroed
+			float m[4][4]{};                          // world -> screen (first person: the frozen one, see Fp)
 			const RE::NiRect<float>* port = nullptr;
-			RE::NiPoint3 cam{};                       // the camera's spot, read with the nodes (see To)
-			// Dec 12b: from the camera, not from the world origin. Improved Camera moves the camera and the first-person
-			// arms together each frame (TranslateCamera / TranslateFirstPersonModel); the HUD runs on its own thread and
-			// may read before or after that, so only the offset from the camera is steady. Rows 0, 1 and 3 of the matrix
-			// are linear in (point - camera), so the turn part alone maps that offset. No near-plane cut (hands are near).
+			RE::NiPoint3 cam{};                       // the camera's spot, matching m
 			bool To(const RE::NiPoint3& a_p, float& a_x, float& a_y) const {
 				float z = 0.0f;
-				if (!port || (m[3][0] * (a_p.x - cam.x) + m[3][1] * (a_p.y - cam.y) + m[3][2] * (a_p.z - cam.z)) < 1e-5f) return false;
-				if (!RE::NiCamera::WorldPtToScreenPt3(m, *port, a_p - cam, a_x, a_y, z, 1e-5f)) return false;
+				if (!port || (m[3][0] * a_p.x + m[3][1] * a_p.y + m[3][2] * a_p.z + m[3][3]) < 1e-5f) return false;
+				if (!RE::NiCamera::WorldPtToScreenPt3(m, *port, a_p, a_x, a_y, z, 1e-5f)) return false;
 				a_x = 0.5f + (a_x - 0.5f) * k;
 				a_y = 0.5f + (a_y - 0.5f) * k;
 				a_x = rect.left + (rect.right - rect.left) * a_x;
@@ -134,10 +130,39 @@ namespace FlipStatsHud {
 			}
 		};
 
+		// Dec 12c (user: perfect in third person; in Improved Camera's first person it swims, flickers when turning while
+		// moving and sits off the hand): Improved Camera moves the first-person arms (TranslateFirstPersonModel, after the
+		// arms' update - so they lag a frame) and the camera at other moments than this HUD reads them. The arms sit still in
+		// front of the camera, so here first person works in a frozen copy of the world: the camera matrix, the camera spot
+		// and the first-person root's world are taken together only on frames where the camera has held still (then any
+		// read order gives the same), and every node is placed by its local transforms up from that root (XW). The hand's
+		// own animation still moves the HUD; walking, turning and Improved Camera's timing no longer do.
+		namespace Fp {
+			RE::NiAVObject* g_root = nullptr;   // this frame's first-person root (null: third person, plain worlds)
+			RE::NiTransform g_w0{};
+			float g_m0[4][4]{}, g_mPrev[4][4]{};
+			RE::NiPoint3 g_cam0{}, g_camPrev{};
+			const void* g_rootSeen = nullptr;
+			bool g_have = false;
+			int g_still = 0;
+		}
+		RE::NiTransform XW(const RE::NiAVObject* a_o) {  // the node's world: real (third person) or in the frozen copy
+			if (!Fp::g_root || !a_o) return a_o ? a_o->world : RE::NiTransform{};
+			RE::NiTransform rel = a_o->local;
+			const RE::NiAVObject* p = a_o->parent;
+			for (int d = 0; p && p != Fp::g_root; ++d) {
+				if (d > 64) return a_o->world;
+				rel = p->local * rel;
+				p = p->parent;
+			}
+			return p ? Fp::g_w0 * rel : a_o->world;
+		}
+
 		Proj MakeProj(RE::GFxMovieView* mv) {
 			Proj p;
 			p.mv = mv;
 			p.rect = mv->GetVisibleFrameRect();
+			Fp::g_root = nullptr;
 			auto* cam = RE::PlayerCamera::GetSingleton();
 			if (!cam) return p;
 			static auto* gm = reinterpret_cast<float(*)[4]>(RELOCATION_ID(519579, 406126).address());
@@ -146,7 +171,6 @@ namespace FlipStatsHud {
 				std::memcpy(p.m, gm, sizeof p.m);
 				if (std::memcmp(p.m, gm, sizeof p.m) == 0) break;
 			}
-			for (int i = 0; i < 4; ++i) p.m[i][3] = 0.0f;  // (point - camera) goes in: the turn part alone
 			p.port = gport;
 			if (cam->cameraRoot) p.cam = cam->cameraRoot->world.translate;
 			p.fp = cam->IsInFirstPerson();
@@ -154,6 +178,29 @@ namespace FlipStatsHud {
 				constexpr float half = std::numbers::pi_v<float> / 360.0f;  // first-person arms are drawn with their own field of view
 				p.k = std::tan(rt.worldFOV * half) / std::tan(rt.firstPersonFOV * half);
 			}
+			auto* pc = PC();
+			auto* root = p.fp && pc ? pc->Get3D(true) : nullptr;
+			if (!root) {
+				Fp::g_still = 0;
+				return p;
+			}
+			float dm = 0.0f;  // how far the matrix's turn part moved since the last frame
+			for (int r = 0; r < 4; ++r)
+				for (int c = 0; c < 3; ++c) dm = std::max(dm, std::abs(p.m[r][c] - Fp::g_mPrev[r][c]));
+			const bool still = dm < 0.004f && p.cam.GetDistance(Fp::g_camPrev) < 0.4f;
+			std::memcpy(Fp::g_mPrev, p.m, sizeof p.m);
+			Fp::g_camPrev = p.cam;
+			Fp::g_still = still ? Fp::g_still + 1 : 0;
+			if (!Fp::g_have || Fp::g_rootSeen != root || Fp::g_still >= 3) {
+				std::memcpy(Fp::g_m0, p.m, sizeof p.m);
+				Fp::g_cam0 = p.cam;
+				Fp::g_w0 = root->world;
+				Fp::g_have = true;
+				Fp::g_rootSeen = root;
+			}
+			std::memcpy(p.m, Fp::g_m0, sizeof p.m);
+			p.cam = Fp::g_cam0;
+			Fp::g_root = root;
 			return p;
 		}
 
@@ -301,7 +348,7 @@ namespace FlipStatsHud {
 		constexpr float kCompassCase = 2.84f;
 		float CaseRadius(const RE::NiAVObject* a_needle) {
 			const auto* dial = a_needle->parent ? static_cast<const RE::NiAVObject*>(a_needle->parent) : a_needle;
-			return kCompassCase * dial->world.scale;
+			return kCompassCase * XW(dial).scale;
 		}
 
 		// the dial: its centre (the needle's pivot) and the compass model around it
@@ -321,7 +368,7 @@ namespace FlipStatsHud {
 			bool show = false;
 			RE::NiAVObject *needle = nullptr, *body = nullptr;
 			if (a_held && Dial(pj.fp, needle, body)) {
-				const auto ctr = needle->world.translate;
+				const auto ctr = XW(needle).translate;
 				show = pj.To(ctr, x, y);
 				if (show) px = pj.Px(ctr, CaseRadius(needle) * g_size, x, y);
 				show = show && px > 1.0f;
@@ -359,8 +406,8 @@ namespace FlipStatsHud {
 		// staff: the same flat around the hand. Arcs are full from their left end to the right and empty from the right.
 		using V3 = RE::NiPoint3;
 		V3 Col(const RE::NiAVObject* a_o, int a_c) {
-			const auto& R = a_o->world.rotate.entry;
-			return V3(R[0][a_c], R[1][a_c], R[2][a_c]);
+			const auto R = XW(a_o).rotate;
+			return V3(R.entry[0][a_c], R.entry[1][a_c], R.entry[2][a_c]);
 		}
 
 		constexpr double kBand = static_cast<double>(0xFFFFFF);
@@ -385,9 +432,8 @@ namespace FlipStatsHud {
 		}
 
 		void FrontBand(GV& c, const Proj& pj, const V3& a_c, const V3& a_u, const V3& a_v, float a_r, float a_frac, float a_width = 0.24f) {
-			auto* cam = RE::PlayerCamera::GetSingleton();
-			if (a_frac <= 0.0f || !cam || !cam->cameraRoot) return;
-			const V3 d = cam->cameraRoot->world.translate - a_c;
+			if (a_frac <= 0.0f) return;
+			const V3 d = pj.cam - a_c;
 			const double mid = std::atan2(d.Dot(a_v), d.Dot(a_u));  // the side facing us
 			constexpr double half = 75.0 * kPi / 180.0;
 			double a0 = mid - half, a1 = mid + half;
@@ -406,7 +452,7 @@ namespace FlipStatsHud {
 			const float mx = o->GetPermanentActorValue(av) + pc->GetActorValueModifier(RE::ACTOR_VALUE_MODIFIER::kTemporary, av);
 			if (mx <= 0.0f) return;  // not enchanted
 			auto* hand = Node(pj.fp, a_left ? "NPC L Hand [LHnd]" : "NPC R Hand [RHnd]");
-			if (hand) FrontBand(c, pj, hand->world.translate, V3(1, 0, 0), V3(0, 1, 0), g_torchRing * 0.8f, std::clamp(o->GetActorValue(av) / mx, 0.0f, 1.0f));
+			if (hand) FrontBand(c, pj, XW(hand).translate, V3(1, 0, 0), V3(0, 1, 0), g_torchRing * 0.8f, std::clamp(o->GetActorValue(av) / mx, 0.0f, 1.0f));
 		}
 
 		void Fuel(const Proj& pj, RE::TESForm* a_left) {
@@ -423,7 +469,7 @@ namespace FlipStatsHud {
 			RE::NiAVObject *needle = nullptr, *body = nullptr;
 			if (a_left == g_compass && Dial(pj.fp, needle, body)) {
 				const auto* dial = needle->parent ? static_cast<RE::NiAVObject*>(needle->parent) : needle;
-				const V3 ctr = needle->world.translate, u = Col(dial, 0), v = Col(dial, 1);
+				const V3 ctr = XW(needle).translate, u = Col(dial, 0), v = Col(dial, 1);
 				const float cr = CaseRadius(needle), r = cr * g_dial;
 				auto at = [&](double a) { return ctr + u * (r * static_cast<float>(std::cos(a))) + v * (r * static_cast<float>(std::sin(a))); };
 				double top = 0.0;  // start at the point highest on screen, run clockwise as you see it
@@ -441,8 +487,9 @@ namespace FlipStatsHud {
 				// Dec 12b (user, photo: "the dark surface right at the end of the handle... that is where it can line up"):
 				// the band lies on the torch's dark plate - Embers XD torch.nif: the shaft runs along the model's +Y, the plate
 				// is a disc of radius 4.45 at y 25 (centred x 0, z 0.98) - from just outside its rim, the near 150 degrees.
-				const float sc = t->world.scale;
-				const V3 ctr = t->world.translate + (Col(t, 1) * g_plateY + Col(t, 2) * 0.98f) * sc;
+				const auto tw = XW(t);
+				const float sc = tw.scale;
+				const V3 ctr = tw.translate + (Col(t, 1) * g_plateY + Col(t, 2) * 0.98f) * sc;
 				FrontBand(c, pj, ctr, Col(t, 0), Col(t, 2), g_plateR * 1.22f * sc, f, 0.18f);
 			}
 		}
@@ -764,10 +811,9 @@ namespace FlipStatsHud {
 			g_snap = std::move(s);
 		}
 
-		// Dec 12b (user: "the scale lines along it are unnecessary - just keep it solid, but with paint / ink line effects",
-		// two brush strokes as the look): each ring is one filled stroke with ragged edges (fixed noise along the angle, so
-		// a redraw doesn't shimmer), pressed down at the start, thinning into a dry, frayed tail with bristle streaks, and a
-		// few thin dry-brush gaps inside it. No glow, ticks or motes.
+		// Dec 12c (user: same width all the way, no taper - only the edges and the two ends inked): one filled stroke of
+		// constant width with ragged ink edges (fixed noise along the angle, so a redraw doesn't shimmer) and a round ink
+		// blot at each end. No tail, no streaks.
 		double Noise(double a_x, double a_seed) {  // smooth value noise, -1..1
 			const double x = a_x + a_seed * 31.7;
 			const double fl = std::floor(x), f = x - fl, u = f * f * (3.0 - 2.0 * f);
@@ -788,40 +834,24 @@ namespace FlipStatsHud {
 			auto pt = [&](double a, double rr, bool line) {
 				Call(g, line ? "lineTo" : "moveTo", { GV(rr * std::sin(a)), GV(-rr * std::cos(a)) });
 			};
-			auto half = [&](double a, double edge) {  // half the stroke's width at angle a, on one edge
-				const double t = a / end;
-				double k = std::min(1.0, 0.55 + a / 0.12 * 0.45);                // pressed down at the start
-				if (t > 0.8) k *= std::max(0.15, 1.0 - (t - 0.8) / 0.2 * 0.85);  // lifting off at the end
-				const double rough = 0.16 * Noise(a * 7.0, sd + edge) + 0.07 * Noise(a * 23.0, sd + edge + 4.0);
-				return w * 0.5 * k * (1.0 + rough);
+			auto half = [&](double a, double edge) {  // half the width at angle a on one edge: constant, ragged
+				return w * 0.5 * (1.0 + 0.13 * Noise(a * 9.0, sd + edge) + 0.06 * Noise(a * 29.0, sd + edge + 4.0));
 			};
 			const int n = std::max(10, static_cast<int>(end / 0.035));
 			Call(g, "lineStyle");
-			Call(g, "beginFill", { GV(a_r.color), GV(94.0) });
-			for (int i = 0; i <= n; ++i) {
-				const double a = end * i / n;
-				pt(a, R + half(a, 0.3), i > 0);
-			}
-			for (int i = n; i >= 0; --i) {
-				const double a = end * i / n;
-				pt(a, R - half(a, 0.7), true);
-			}
+			Call(g, "beginFill", { GV(a_r.color), GV(100.0) });
+			for (int i = 0; i <= n; ++i) pt(end * i / n, R + half(end * i / n, 0.3), i > 0);
+			for (int i = n; i >= 0; --i) pt(end * i / n, R - half(end * i / n, 0.7), true);
 			Call(g, "endFill");
-			// the dry tail: bristles running on past the end, thin and fading
-			for (int b = 0; b < 6; ++b) {
-				const double off = (b - 2.5) * w * 0.15, len = 0.05 + 0.09 * (0.5 + 0.5 * Noise(b * 1.9, sd + 9.0));
-				const double a0 = std::max(0.0, end - 0.06), a1 = std::min(end + len * std::min(1.0, end / 0.6), 2.0 * kPi + 0.2);
-				Call(g, "lineStyle", { GV(0.6 + 0.5 * (0.5 + 0.5 * Noise(b * 3.1, sd))), GV(a_r.color), GV(55.0 + 30.0 * Noise(b, sd + 2.0)), GV(false), GV("normal"), GV("round"), GV("round") });
-				pt(a0, R + off, false);
-				for (int i = 1; i <= 6; ++i) pt(a0 + (a1 - a0) * i / 6.0, R + off * (1.0 + 0.25 * i / 6.0), true);
-			}
-			// dry-brush gaps inside the stroke: a few thin pale streaks along it
-			Call(g, "lineStyle", { GV(0.7), GV(a_r.light), GV(38.0), GV(false), GV("normal"), GV("round"), GV("round") });
-			for (int sIdx = 0; sIdx < 4; ++sIdx) {
-				const double a0 = (0.15 + 0.2 * sIdx + 0.08 * Noise(sIdx * 2.3, sd + 6.0)) * end, a1 = a0 + (0.06 + 0.05 * (0.5 + 0.5 * Noise(sIdx, sd + 7.0))) * end;
-				const double off = w * 0.22 * Noise(sIdx * 1.3, sd + 8.0);
-				pt(a0, R + off, false);
-				for (int i = 1; i <= 8; ++i) pt(a0 + (a1 - a0) * i / 8.0, R + off, true);
+			for (int e = 0; e < 2; ++e) {  // the ink blots: a round cap a touch wider than the line, its rim ragged
+				const double a = e ? end : 0.0, cx = R * std::sin(a), cy = -R * std::cos(a);
+				const double br = w * 0.5 * (1.1 + 0.08 * Noise(e * 5.0, sd + 11.0));
+				Call(g, "beginFill", { GV(a_r.color), GV(100.0) });
+				for (int i = 0; i <= 24; ++i) {
+					const double t = (i % 24) / 24.0 * 2.0 * kPi, rr = br * (1.0 + 0.14 * Noise((i % 24) * 0.7 + e * 13.0, sd + 12.0));
+					Call(g, i ? "lineTo" : "moveTo", { GV(cx + rr * std::cos(t)), GV(cy + rr * std::sin(t)) });
+				}
+				Call(g, "endFill");
 			}
 		}
 
@@ -988,7 +1018,8 @@ namespace FlipStatsHud {
 				// the compass model's dial centre (Plain Compass Compass.nif: PC_Dial at (-0.48, 0.72, 4.01) from its root),
 				// taken from the SHIELD node both held items hang on; never lifted, moved or clamped to the screen.
 				if (auto* sh = Node(pj.fp, "SHIELD")) {
-					const V3 ctr = sh->world.translate + (Col(sh, 0) * -0.48f + Col(sh, 1) * 0.72f + Col(sh, 2) * 4.01f) * sh->world.scale;
+					const auto sw = XW(sh);
+					const V3 ctr = sw.translate + (Col(sh, 0) * -0.48f + Col(sh, 1) * 0.72f + Col(sh, 2) * 4.01f) * sw.scale;
 					show = pj.To(ctr, hx, hy);
 				}
 			}
@@ -1043,7 +1074,7 @@ namespace FlipStatsHud {
 
 		// Dec 12c (user: "also the actual sound... slowly playing as we are holding it down"): absorb health's own cast loop
 		// (its MGEF 0x8D5BE plays MAGShockConcentrationFireLPMSD 0x3F205 while casting), fading in while the sigil is up
-		namespace Cast {
+		namespace CastSnd {
 			RE::BGSSoundDescriptorForm* g_loop = nullptr;
 			RE::BSSoundHandle g_h;
 			double g_t0 = 0.0;
@@ -1268,7 +1299,7 @@ namespace FlipStatsHud {
 				Clock(pj, left && left == g_compass);
 				Fuel(pj, left);
 				if (g_low) Low::Tick();
-				Cast::Tick(rings && g_mine, now);
+				CastSnd::Tick(rings && g_mine, now);
 			}
 			static inline REL::Relocation<decltype(thunk)> func;
 		};
@@ -1296,7 +1327,7 @@ namespace FlipStatsHud {
 			auto* pc = PC();
 			if (!pc || !g_handArt) return;
 			if (a_on) {
-				RE::NiAVObject* hand = Node(true, "NPC L Hand [LHnd]");
+				RE::NiAVObject* hand = Node(true, "NPC L MagicNode [LMag]");  // Dec 12c: where a spell sits (the hand node is the wrist)
 				pc->ApplyArtObject(g_handArt, -1.0f, nullptr, false, false, hand);
 				return;
 			}
@@ -1329,7 +1360,7 @@ namespace FlipStatsHud {
 			RE::ActorEquipManager::GetSingleton()->EquipObject(pc, bo, nullptr, 1, nullptr, false, false, false, true);
 			g_mine = true;
 			HandArt(true);
-			Cast::Start();
+			CastSnd::Start();
 		}
 
 		void Lower() {
@@ -1339,7 +1370,7 @@ namespace FlipStatsHud {
 			if (!g_mine || !pc || !eq || !item) return;
 			g_mine = false;
 			HandArt(false);
-			Cast::Stop();
+			CastSnd::Stop();
 			if (pc->GetEquippedObject(true) != item) return;  // something else took the hand meanwhile
 			auto* prev = std::exchange(g_prev, nullptr);
 			if (!prev) {
@@ -1433,7 +1464,7 @@ namespace FlipStatsHud {
 		Low::g_beatB = RE::TESForm::LookupByID<RE::BGSSoundDescriptorForm>(0x4DAAE);
 		Low::g_imod = RE::TESForm::LookupByID<RE::TESImageSpaceModifier>(0x10C445);
 		g_handArt = RE::TESForm::LookupByID<RE::BGSArtObject>(0xABF02);  // AbsorbRedHandFX01
-		Cast::g_loop = RE::TESForm::LookupByID<RE::BGSSoundDescriptorForm>(0x3F205);  // MAGShockConcentrationFireLPMSD
+		CastSnd::g_loop = RE::TESForm::LookupByID<RE::BGSSoundDescriptorForm>(0x3F205);  // MAGShockConcentrationFireLPMSD
 		Watch::g_bad = RE::TESForm::LookupByID<RE::BGSSoundDescriptorForm>(0x3D0D3);    // MAGFailSD: a spell fizzling out
 		Watch::g_good = RE::TESForm::LookupByID<RE::BGSSoundDescriptorForm>(0x1702C);   // MAGAltarsBlessingFireA2D
 		logger::info("FlipStatsHud: compass {}, sigil {}, Tab key {} after {} s, low health {} (heartbeat {}, imod {})", g_compass != nullptr, g_sigil != nullptr,

@@ -1946,6 +1946,7 @@ namespace FlipStatsHud {
 			// (torch fuel, left weapon charge) or WEAPON (right weapon charge). Each sits g_fwd towards the camera ("it
 			// shouldn't clip into our hand, so we can have it a bit forward") and faces it; first-person vitals also move a
 			// little towards the middle of the screen (g_centre: "the hands in this animation are a little bit towards the side").
+			bool g_on = true;     // Dec 12t: Native.ini [StatsHud] Hud3D - the vitals on the healing hand + the compass clock
 			std::string g_style;  // "" lit (default), "_fx" the old blended look - Native.ini [StatsHud] Hud3DStyle
 			float g_fwd = 6.0f, g_centre = 0.25f;
 			RE::NiPointer<RE::NiNode> g_src[3];
@@ -2045,7 +2046,7 @@ namespace FlipStatsHud {
 				static constexpr float kBase[4][3] = { { 0.0f, 0.0f, 0.0f }, { -0.48f, 0.72f, 4.01f }, { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f } };  // the compass dial in SHIELD's frame
 				for (int k = 0; k < 4; ++k) {
 					for (int w = 0; w < 2; ++w) {
-						auto* o = Hang(k, w, on[k] && w == v ? Node(w == 1, kAt[k]) : nullptr);
+						auto* o = Hang(k, w, on[k] && k < 2 && w == v ? Node(w == 1, kAt[k]) : nullptr);  // Dec 12t: fist rings stay off (capsules)
 						if (!o) continue;
 						Group& g = g_g[k][w];
 						float sc = w == 1 ? 1.0f : g_tpScale;
@@ -2244,6 +2245,7 @@ namespace FlipStatsHud {
 						h3Queued = false;
 						SigilTick();
 						Swap::Step();  // (off unless Native.ini [Swap] Animated=true)
+						if (H3::g_on) H3::Tick();  // Dec 12t: hand HUD v2 (thick rings + level on the healing hand, big time on the compass)
 					});
 				const Proj pj = MakeProj(mv);
 				Rings(pj, rings && g_draw2D);                    // Dec 12q: the drawn / 3D sigil HUDs are off; the game's own
@@ -2335,6 +2337,7 @@ namespace FlipStatsHud {
 			g_draw2D = ini.GetBoolValue("StatsHud", "Draw2D", false);
 			g_low = ini.GetBoolValue("LowHealth", "Enabled", true);
 			g_lowAt = static_cast<float>(ini.GetDoubleValue("LowHealth", "LowAt", 0.35));
+			H3::g_on = ini.GetBoolValue("StatsHud", "Hud3D", true);  // Dec 12t
 			H3::g_style = std::string(ini.GetValue("StatsHud", "Hud3DStyle", "lit")) == "fx" ? "_fx" : "";  // Dec 12m: fx = the old blended look
 			H3::g_fwd = static_cast<float>(ini.GetDoubleValue("StatsHud", "HudForward", 6.0));
 			H3::g_centre = static_cast<float>(ini.GetDoubleValue("StatsHud", "HudCentre", 0.25));

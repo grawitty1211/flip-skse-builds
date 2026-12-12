@@ -1689,7 +1689,7 @@ namespace FlipStatsHud {
 			}
 			// the EquipObject hook (Events.cpp): true = held back, Step() equips it after the sheathe
 			bool Intercept(RE::Actor* a_actor, RE::TESBoundObject* a_obj, const RE::ObjectEquipParams& a_p) {
-				if (!g_on || g_bypass || !a_obj || a_p.forceEquip) return false;
+				if ((!g_on && !Hand::g_on) || g_bypass || !a_obj || a_p.forceEquip) return false;
 				auto* pc = PC();
 				auto* ui = RE::UI::GetSingleton();
 				if (a_actor != pc || !ui || ui->GameIsPaused() || Tab::Active()) return false;  // menus: as before
@@ -1700,12 +1700,14 @@ namespace FlipStatsHud {
 					g_pend = { a_obj, a_p.extraDataList, a_p.equipSlot, a_p.count > 0 ? a_p.count : 1, a_p.playEquipSounds };
 					return true;
 				}
+				const bool hand = g_s == S::kIdle && Hand::Pick(pc, a_obj, a_p);  // Dec 12s: only the changing arm moves
+				if (!hand && !g_on) return false;  // [Swap] Animated=false: other swaps stay the game's own
 				g_obj = a_obj;  // a second press during a swap just changes what comes out
 				g_xl = a_p.extraDataList;
 				g_slot = a_p.equipSlot;
 				g_count = a_p.count > 0 ? a_p.count : 1;
 				g_snd = a_p.playEquipSounds;
-				if (g_s == S::kIdle && Hand::Pick(pc, a_obj, a_p)) {  // Dec 12s: only the changing arm moves
+				if (hand) {
 					Hand::g_phase = 1;
 					Hand::g_t0 = -1.0;
 					return true;

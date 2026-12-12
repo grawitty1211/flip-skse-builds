@@ -1223,6 +1223,7 @@ namespace FlipStatsHud {
 		// with it. Equips go through the game's queue; the hand stays up at least kMinUpMs; the old piece comes back once
 		// the sigil is really in hand. Pausing while held keeps it up; another hotkey meanwhile ends it and leaves that item.
 		bool g_down = false, g_up = false, g_upPaused = false;
+		std::atomic<bool> g_swapBusy{ false };  // Dec 13: a one-hand swap is playing - Tab waits
 		std::atomic<bool> g_keyHeld{ false };  // the Tab key as the input events last said
 		RE::BGSArtObject* g_handArt = nullptr;
 		void HandArt(bool a_on) {
@@ -1694,6 +1695,18 @@ namespace FlipStatsHud {
 						}
 					return false;  // torch / spell / staff / two-handed / fists: the game's own swap, as before
 				}
+				// Dec 13 (user): "locked in that animation state until it's completely cleared, just how we lock the character in
+				// Immersive Interactions": no walking, fighting, menus or activating while one hand swaps
+				bool g_locked = false;
+				void Lock(bool a_on) {
+					if (g_locked == a_on) return;
+					g_locked = a_on;
+					g_swapBusy = a_on;
+					using F = RE::ControlMap::UEFlag;
+					constexpr auto kLock = static_cast<F>(static_cast<std::uint32_t>(F::kMovement) | static_cast<std::uint32_t>(F::kFighting) | static_cast<std::uint32_t>(F::kMenu) |
+															  static_cast<std::uint32_t>(F::kActivate) | static_cast<std::uint32_t>(F::kJumping));
+					if (auto* cm = RE::ControlMap::GetSingleton()) cm->ToggleControls(kLock, !a_on, false);
+				}
 				void Hide(RE::PlayerCharacter* a_pc, bool a_on) {  // the old item's 1st-person 3D (left items hang on SHIELD, right on WEAPON)
 					if (g_hidden == a_on) return;
 					g_hidden = a_on;
@@ -1728,6 +1741,7 @@ namespace FlipStatsHud {
 						return;
 					}
 					g_t0 = a_now;
+					Lock(true);
 					return;
 				}
 				if (g_phase == 1) {
@@ -1752,6 +1766,7 @@ namespace FlipStatsHud {
 					g_glob->value = 0.0f;
 					a_pc->SetGraphVariableInt("iGPMAOffsetType", 0);
 					g_phase = 0;
+					Lock(false);
 					a_re = g_pend;
 					g_pend = {};
 				}
@@ -1761,7 +1776,11 @@ namespace FlipStatsHud {
 				if ((!g_on && !Hand::g_on) || g_bypass || !a_obj || a_p.forceEquip) return false;
 				auto* pc = PC();
 				auto* ui = RE::UI::GetSingleton();
-				if (a_actor != pc || !ui || ui->GameIsPaused() || Tab::Active()) return false;  // menus: as before
+				if (a_actor != pc || !ui || Tab::Active()) return false;
+				// Dec 13 (user): equipping from the inventory / favourites "should exit from the menu ... then play that animation" -
+				// a one-hand pair picked in those menus closes them and plays like a hotkey swap; anything else in a menu: as before
+				const bool fromMenu = ui->GameIsPaused();
+				if (fromMenu && !ui->IsMenuOpen("InventoryMenu") && !ui->IsMenuOpen("FavoritesMenu")) return false;
 				if (!HandItem(a_obj) || !pc->AsActorState()->IsWeaponDrawn()) return false;
 				if (pc->GetEquippedObject(false) == a_obj || pc->GetEquippedObject(true) == a_obj) return false;
 				std::scoped_lock l(g_lock);
@@ -1770,7 +1789,7 @@ namespace FlipStatsHud {
 					return true;
 				}
 				const bool hand = g_s == S::kIdle && Hand::Pick(pc, a_obj, a_p);  // Dec 12s: only the changing arm moves
-				if (!hand && !g_on) return false;  // [Swap] Animated=false: other swaps stay the game's own
+				if (!hand && (!g_on || fromMenu)) return false;  // [Swap] Animated=false: other swaps stay the game's own
 				g_obj = a_obj;  // a second press during a swap just changes what comes out
 				g_xl = a_p.extraDataList;
 				g_slot = a_p.equipSlot;
@@ -1779,6 +1798,9 @@ namespace FlipStatsHud {
 				if (hand) {
 					Hand::g_phase = 1;
 					Hand::g_t0 = -1.0;
+					if (fromMenu)  // the swap starts once play resumes (Step waits while paused)
+						for (const char* m : { "InventoryMenu", "FavoritesMenu", "TweenMenu" })
+							if (ui->IsMenuOpen(m)) RE::UIMessageQueue::GetSingleton()->AddMessage(m, RE::UI_MESSAGE_TYPE::kHide, nullptr);
 					return true;
 				}
 				if (g_s == S::kIdle) g_s = S::kStart;
@@ -1789,8 +1811,11 @@ namespace FlipStatsHud {
 				if (g_s == S::kIdle && !Hand::g_phase) return;
 				auto* pc = PC();
 				auto* ui = RE::UI::GetSingleton();
+				static double last = 0.0;
 				if (!pc || !ui || ui->GameIsPaused()) return;
 				const double now = Now();
+				if (now - last > 0.1 && Hand::g_phase && Hand::g_t0 > 0.0) Hand::g_t0 += now - last;  // paused mid-swap: its clock waited
+				last = now;
 				const auto ws = pc->AsActorState()->GetWeaponState();
 				Pend re;
 				{
@@ -2195,7 +2220,10 @@ namespace FlipStatsHud {
 				for (int k = 0; k < 4; ++k) {
 					for (int w = 0; w < 2; ++w) {
 						auto* o = Hang(k, w, on[k] && k < 2 && w == v ? Node(w == 1, w == 1 ? "NPC L Hand [LHnd]" : kAt[k]) : nullptr);  // fist rings off; 1st person: on the hand
-						if (!o) continue;
+						if (!o) {
+							if (k == 0) g_g[0][w].k[0] = -1;  // closed: the next open reads the vitals at once (Dec 13)
+							continue;
+						}
 						Group& g = g_g[k][w];
 						float sc = w == 1 ? 1.0f : g_tpScale;
 						if (k == 0) Pop(g);  // Dec 12u v4: rings open, the card pops out (after the draw); on release the card goes in, rings close
@@ -2203,10 +2231,16 @@ namespace FlipStatsHud {
 						if (w == 1) Lock(o, k, sc);  // Dec 12u v3: locked to the hand in 3D
 						else Face(o);
 						if (k == 0) {
-							Ring(g, 0, "R_H", TruePct(RE::ActorValue::kHealth));
-							Ring(g, 1, "R_S", TruePct(RE::ActorValue::kStamina));
-							Ring(g, 2, "R_M", TruePct(RE::ActorValue::kMagicka));
-							Extras(g);
+							// Dec 13 (user): "only refresh on a change ... health and these things can only update every 2 seconds" - the
+							// rings, gear and resistances are read when the HUD opens, then every 2 s
+							static double nextVit[2] = { 0.0, 0.0 };
+							if (const double tn = Now(); tn >= nextVit[w] || g.k[0] < 0) {
+								nextVit[w] = tn + 2.0;
+								Ring(g, 0, "R_H", TruePct(RE::ActorValue::kHealth));
+								Ring(g, 1, "R_S", TruePct(RE::ActorValue::kStamina));
+								Ring(g, 2, "R_M", TruePct(RE::ActorValue::kMagicka));
+								Extras(g);
+							}
 							const std::string lv = D(std::clamp<int>(pc->GetLevel(), 1, 999));
 							Line(g, 0, { { "LV_a", lv.substr(0, 1), 0.02f }, { "LV_b", lv.size() > 1 ? lv.substr(1, 1) : "", 0.02f }, { "LV_c", lv.size() > 2 ? lv.substr(2, 1) : "", 0.0f } }, 2.6f);
 						} else if (k >= 2) {
@@ -2480,7 +2514,7 @@ namespace FlipStatsHud {
 						if (b->IsUp()) g_swallow = g_down = g_up = false;
 						continue;
 					}
-					if (b->IsHeld() && g_down && !g_up && b->HeldDuration() >= g_hold && !InMenu()) {
+					if (b->IsHeld() && g_down && !g_up && b->HeldDuration() >= g_hold && !InMenu() && !g_swapBusy) {
 						g_up = true;
 						SKSE::GetTaskInterface()->AddTask([] { Raise(); });
 					} else if (b->IsUp()) {

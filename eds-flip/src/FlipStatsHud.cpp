@@ -1288,6 +1288,14 @@ namespace FlipStatsHud {
 		}
 		constexpr double kMinUp = 0.45;
 		double g_upAt = 0.0;
+		// Dec 12u v4: the hand HUD opens once the healing draw (0.73 s) is done; on release the card goes in (kCardIn), the rings
+		// close (kRingsIn), and only then the hand goes down
+		namespace Tab {
+			constexpr double kDrawDone = 0.85, kCardIn = 0.2, kRingsIn = 0.2;
+			bool Shown();
+		}
+		bool g_closing = false;
+		double g_closeAt = 0.0;
 		int g_seq = 0;  // a new Raise cancels a restore still waiting
 		void Later(int a_ms, int a_seq, int a_try);
 
@@ -1296,6 +1304,12 @@ namespace FlipStatsHud {
 			auto* item = RingItem();
 			auto* bo = item ? item->As<RE::TESBoundObject>() : nullptr;
 			if (!pc || !bo) return;
+			if (g_closing) {  // pressed again while the HUD was closing: it opens again, the hand stays up
+				g_closing = false;
+				++g_seq;
+				g_upAt = Now() - Tab::kDrawDone;
+				return;
+			}
 			++g_seq;
 			Away(false);  // raised again while going down: the hold comes back
 			if (pc->GetEquippedObject(true) == item) {  // already in hand
@@ -1351,7 +1365,26 @@ namespace FlipStatsHud {
 				SKSE::GetTaskInterface()->AddTask([=] { Restore(a_seq, a_try); });
 			}).detach();
 		}
+		void LowerNow();
 		void Lower() {
+			if (!g_mine || g_closing) return;
+			if (Tab::Shown()) {  // the HUD is up: card in, rings close, then the hand goes down
+				g_closing = true;
+				g_closeAt = Now();
+				const int seq = g_seq;
+				std::thread([seq] {
+					std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int>((Tab::kCardIn + Tab::kRingsIn) * 1000.0)));
+					SKSE::GetTaskInterface()->AddTask([seq] {
+						if (seq != g_seq || !g_closing) return;  // pressed again meanwhile
+						g_closing = false;
+						LowerNow();
+					});
+				}).detach();
+				return;
+			}
+			LowerNow();
+		}
+		void LowerNow() {
 			if (!g_mine) return;
 			g_mine = false;
 			HandArt(false);
@@ -1387,10 +1420,11 @@ namespace FlipStatsHud {
 				CastSnd::Stop();
 			}
 		}
-		namespace Tab {  // the 12m names the rest still uses (the 3D HUD is not ticked any more)
-			double g_upAt = 0.0;
+		namespace Tab {
 			bool Active() { return g_mine; }
-			bool Shown() { return false; }
+			double Open() { return g_mine && !g_closing ? Now() - g_upAt - kDrawDone : -1.0; }  // seconds since the HUD began opening
+			double Closing() { return g_closing ? Now() - g_closeAt : -1.0; }
+			bool Shown() { return (g_mine && Now() - g_upAt >= kDrawDone && PC()->GetEquippedObject(true) == RingItem()) || g_closing; }
 		}
 
 		// ---- low health ----------------------------------------------------------------------------------------------
@@ -1806,6 +1840,17 @@ namespace FlipStatsHud {
 				auto* g = a_o ? a_o->AsGeometry() : nullptr;
 				return g ? netimmerse_cast<RE::BSShaderProperty*>(g->GetGeometryRuntimeData().properties[RE::BSGeometry::States::kEffect].get()) : nullptr;
 			}
+			constexpr std::uint32_t kTier[8] = { 0x9E3B36, 0xE0782E, 0xE8CF3A, 0x5DBB45, 0x3D7BE0, 0xF2F2F2, 0xB262E6, 0xE02020 };  // the gear icons' temper colours
+			void Tint(RE::NiAVObject* a_o, std::uint32_t a_rgb) {  // Dec 12u: recolour one shape (fx base colour / lit emissive)
+				auto* p = Prop(a_o);
+				if (!p) return;
+				const float r = ((a_rgb >> 16) & 255) / 255.0f, g = ((a_rgb >> 8) & 255) / 255.0f, b = (a_rgb & 255) / 255.0f;
+				if (auto* fx = netimmerse_cast<RE::BSEffectShaderProperty*>(p)) {
+					if (auto* m = static_cast<RE::BSEffectShaderMaterial*>(fx->material)) m->baseColor = RE::NiColorA(r, g, b, 1.0f);
+				} else if (auto* lit = netimmerse_cast<RE::BSLightingShaderProperty*>(p); lit && lit->emissiveColor) {
+					*lit->emissiveColor = RE::NiColor(r, g, b);
+				}
+			}
 			void Cell(RE::NiAVObject* a_o, int a_cell) {  // atlases are 16 x 8 cells
 				auto* p = Prop(a_o);
 				if (p && p->material) p->material->texCoordOffset[0] = RE::NiPoint2(static_cast<float>(a_cell % 16) / 16.0f, static_cast<float>(a_cell / 16) / 8.0f);
@@ -1913,30 +1958,33 @@ namespace FlipStatsHud {
 					const Piece* p = bySlot[s];
 					Vis(slot, p != nullptr);
 					if (!p) continue;
-					slot->local.translate = RE::NiPoint3(8.0f, 4.0f - 1.6f * idx++, 0.0f);  // Dec 12u: right column (v2 HUD)
+					slot->local.translate = RE::NiPoint3(2.45f, 4.0f - 1.6f * idx++, 0.0f);  // Dec 12u v4: the right column of the card
 					const int tier = p->brk ? 7 : std::clamp(static_cast<int>(std::floor((p->val - 100.0) / (2000.0 / 7.0))), 0, 6);
-					const std::string want = std::format("DU_{}_{}_{}", s, p->icon, tier);
+					// user: the icon itself loses its fill as the piece wears - a dim base + 10 slices from the bottom up, in the temper
+					// colour (100 = sound / tempered = full, 0 = about to break)
+					const int seg = p->brk ? 0 : std::clamp(static_cast<int>(std::lround(std::min(p->val, 100.0) / 10.0)), 1, 10);
+					const std::string key = std::format("{}_{}_{}", p->icon, seg, tier);
 					auto& last = a_g.txt[std::format("DU_{}", s)];
-					if (last == want) continue;
-					last = want;
+					if (last == key) continue;
+					last = key;
+					const std::string base = std::format("DU_{}_{}", s, p->icon), fill = base + "_F";
 					if (auto* nd = slot->AsNode())
-						for (auto& c : nd->GetChildren())
-							if (c) Vis(c.get(), want == c->name.c_str());
+						for (auto& c : nd->GetChildren()) {
+							if (!c) continue;
+							const std::string_view nm = c->name.c_str();
+							if (nm == base) {
+								Vis(c.get(), true);
+								Tint(c.get(), p->brk ? kTier[7] : 0x4A4440);
+							} else if (nm.starts_with(fill) && nm.size() == fill.size() + 1) {
+								const int k = nm.back() - '0';
+								Vis(c.get(), k < seg);
+								if (k < seg) Tint(c.get(), kTier[tier]);
+							} else {
+								Vis(c.get(), false);
+							}
+						}
 				}
 				for (int i = 0; i < kRes; ++i) Text(a_g, std::format("RS_{}_c", i), 5, std::format("{:.0f}{}", sn.res[i], kResist[i].pct ? "%" : ""), 1.05f, 2, -0.85f);
-				Text(a_g, "GD_c", 7, std::to_string(sn.gold), 1.05f, 0, 0.85f);
-				Text(a_g, "WT_c", 11, std::format("{:.0f}/{:.0f}", sn.weight, sn.carry), 1.05f, 0, 0.85f);
-				int row = 0;
-				for (int j = 0; j < 7; ++j) {
-					const auto& list = j < 3 ? sn.bad : sn.good;
-					const std::size_t idx2 = j < 3 ? j : j - 3;
-					auto* line = N(a_g, std::format("EF_{}", j));
-					const bool on = idx2 < list.size();
-					Vis(line, on);
-					if (!on || !line) continue;
-					line->local.translate.y = 7.4f + 1.25f * row++;
-					Text(a_g, std::format("EF_{}_c", j), 34, list[idx2], 0.95f, 1, 0.0f);
-				}
 			}
 
 			// ---- Dec 12m: our own models, hung on the skeleton --------------------------------------------------------
@@ -2022,6 +2070,67 @@ namespace FlipStatsHud {
 				a_o->local.rotate = RE::NiMatrix3();
 				a_o->local.scale = a_scale;
 			}
+			// Dec 12u v3 (user: "the hud is completely flat... like it's tracking our camera, it needs to be moving in 3D"): no billboard
+			// any more. First person: a fixed spot + turn in NPC L Hand's frame, so it moves AND turns with the hand like a spell cast
+			// from the palm (at the rest pose it sits where the old code put it, facing the camera: preview/lock.py on the Tab hold v3 and
+			// the compass v8 hold). Third person: turned to face the camera here.
+			constexpr float kLockT[2][3] = { { -4.628f, -17.082f, 3.866f }, { -0.649f, -11.742f, 3.863f } };  // vitals: Tab hold v4
+			constexpr float kLockR[2][3][3] = { { { 0.6194f, -0.3644f, -0.6954f }, { -0.7485f, -0.5413f, -0.383f }, { -0.2368f, 0.7577f, -0.6081f } },
+				{ { 0.7213f, -0.6845f, -0.1057f }, { -0.5469f, -0.4692f, -0.6934f }, { 0.425f, 0.5579f, -0.7128f } } };
+			constexpr float kLockS[2] = { 1.3f, 1.0f };
+			// Dec 12u v4 (user): the rings and the card show only once the healing draw is done; the card pops out from behind the
+			// rings like the perk book's cards (slight overshoot); let go of Tab -> the card slides back in, then the rings close,
+			// then the hand goes down (Lower() waits for this)
+			float Ease(float x) { x = std::clamp(x, 0.0f, 1.0f); return x * x * (3.0f - 2.0f * x); }
+			float Back(float x) { x = std::clamp(x, 0.0f, 1.0f) - 1.0f; return 1.0f + 2.6f * x * x * x + 1.6f * x * x; }
+			void Pop(Group& a_g) {
+				const double op = Tab::Open(), cl = Tab::Closing();
+				float rs, cp;
+				if (cl >= 0.0) {
+					cp = 1.0f - std::min(1.0f, static_cast<float>(cl / Tab::kCardIn));
+					rs = 1.0f - Ease(static_cast<float>((cl - Tab::kCardIn) / Tab::kRingsIn));
+				} else {
+					rs = Ease(static_cast<float>(op / 0.25));
+					cp = std::clamp(static_cast<float>((op - 0.15) / 0.3), 0.0f, 1.0f);
+				}
+				if (auto* r = N(a_g, "RINGS")) {
+					Vis(r, rs > 0.01f);
+					r->local.scale = std::max(0.02f, rs);
+				}
+				if (auto* c = N(a_g, "CARD")) {
+					Vis(c, cp > 0.01f);
+					c->local.translate = RE::NiPoint3(11.6f * Back(cp), 0.0f, -0.3f * (1.0f - cp));
+					c->local.scale = 0.35f + 0.65f * Ease(cp);
+				}
+			}
+			void Lock(RE::NiAVObject* a_o, int a_k, float a_sc) {
+				a_o->local.translate = RE::NiPoint3(kLockT[a_k][0], kLockT[a_k][1], kLockT[a_k][2]);
+				for (int r = 0; r < 3; ++r)
+					for (int c = 0; c < 3; ++c) a_o->local.rotate.entry[r][c] = kLockR[a_k][r][c];
+				a_o->local.scale = a_sc * kLockS[a_k];
+			}
+			void Face(RE::NiAVObject* a_o) {  // after Place(): the plane's +Z toward the camera, +Y up
+				auto* pcam = RE::PlayerCamera::GetSingleton();
+				auto* p = a_o->parent;
+				if (!pcam || !pcam->cameraRoot || !p) return;
+				const auto& W = p->world;
+				const float ws = W.scale > 1e-4f ? W.scale : 1.0f;
+				const RE::NiPoint3 at = W.translate + (W.rotate * a_o->local.translate) * ws;
+				RE::NiPoint3 z = pcam->cameraRoot->world.translate - at;
+				if (z.Length() < 1e-3f) return;
+				z = z / z.Length();
+				RE::NiPoint3 x = RE::NiPoint3(0.0f, 0.0f, 1.0f).Cross(z);
+				if (x.Length() < 1e-3f) return;
+				x = x / x.Length();
+				const RE::NiPoint3 y = z.Cross(x);
+				RE::NiMatrix3 F;
+				for (int r = 0; r < 3; ++r) {
+					F.entry[r][0] = (&x.x)[r];
+					F.entry[r][1] = (&y.x)[r];
+					F.entry[r][2] = (&z.x)[r];
+				}
+				a_o->local.rotate = W.rotate.Transpose() * F;
+			}
 			float ChargeOf(bool a_left) {  // an enchanted weapon's charge 0..1, -1 for none
 				auto* pc = PC();
 				auto* w = pc->GetEquippedObject(a_left);
@@ -2047,15 +2156,14 @@ namespace FlipStatsHud {
 				static constexpr float kBase[4][3] = { { 0.0f, 0.0f, 0.0f }, { -0.48f, 0.72f, 4.01f }, { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f } };  // the compass dial in SHIELD's frame
 				for (int k = 0; k < 4; ++k) {
 					for (int w = 0; w < 2; ++w) {
-						auto* o = Hang(k, w, on[k] && k < 2 && w == v ? Node(w == 1, kAt[k]) : nullptr);  // Dec 12t: fist rings stay off (capsules)
+						auto* o = Hang(k, w, on[k] && k < 2 && w == v ? Node(w == 1, w == 1 ? "NPC L Hand [LHnd]" : kAt[k]) : nullptr);  // fist rings off; 1st person: on the hand
 						if (!o) continue;
 						Group& g = g_g[k][w];
 						float sc = w == 1 ? 1.0f : g_tpScale;
-						if (k == 0) {  // grows in over a quarter second as the hand opens
-							const float t = std::clamp(static_cast<float>((Now() - Tab::g_upAt) / 0.25), 0.0f, 1.0f);
-							sc *= std::max(0.05f, t * t * (3.0f - 2.0f * t));
-						}
+						if (k == 0) Pop(g);  // Dec 12u v4: rings open, the card pops out (after the draw); on release the card goes in, rings close
 						Place(o, RE::NiPoint3(kBase[k][0], kBase[k][1], kBase[k][2]), w == 1 ? g_fwd : g_fwd * 0.5f, w == 1 && k == 0 ? g_centre : 0.0f, sc);
+						if (w == 1) Lock(o, k, sc);  // Dec 12u v3: locked to the hand in 3D
+						else Face(o);
 						if (k == 0) {
 							Ring(g, 0, "R_H", TruePct(RE::ActorValue::kHealth));
 							Ring(g, 1, "R_S", TruePct(RE::ActorValue::kStamina));

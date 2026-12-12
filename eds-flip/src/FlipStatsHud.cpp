@@ -105,18 +105,22 @@ namespace FlipStatsHud {
 			RE::GRectF rect{};
 			float k = 1.0f;
 			bool fp = false;
+			float dx = 0.0f, dy = 0.0f;               // first person: the smoothing shift (Fp), added to every point
 
 			float m[4][4]{};                          // world -> screen (first person: the frozen one, see Fp)
-			const RE::NiRect<float>* port = nullptr;
+			RE::NiRect<float> port{};                 // the viewport, copied with m (Dec 12d: was read live on every call)
+			bool hasPort = false;
 			RE::NiPoint3 cam{};                       // the camera's spot, matching m
 			bool To(const RE::NiPoint3& a_p, float& a_x, float& a_y) const {
 				float z = 0.0f;
-				if (!port || (m[3][0] * a_p.x + m[3][1] * a_p.y + m[3][2] * a_p.z + m[3][3]) < 1e-5f) return false;
-				if (!RE::NiCamera::WorldPtToScreenPt3(m, *port, a_p, a_x, a_y, z, 1e-5f)) return false;
+				if (!hasPort || (m[3][0] * a_p.x + m[3][1] * a_p.y + m[3][2] * a_p.z + m[3][3]) < 1e-5f) return false;
+				if (!RE::NiCamera::WorldPtToScreenPt3(m, port, a_p, a_x, a_y, z, 1e-5f)) return false;
 				a_x = 0.5f + (a_x - 0.5f) * k;
 				a_y = 0.5f + (a_y - 0.5f) * k;
 				a_x = rect.left + (rect.right - rect.left) * a_x;
 				a_y = rect.top + (rect.bottom - rect.top) * (1.0f - a_y);
+				a_x += dx;
+				a_y += dy;
 				return true;
 			}
 			// how many movie units a world distance r spans at c (the largest of the three axes)
@@ -145,17 +149,55 @@ namespace FlipStatsHud {
 			const void* g_rootSeen = nullptr;
 			bool g_have = false;
 			int g_still = 0;
+			RE::NiRect<float> g_port0{};
+			float g_k0 = 1.0f;
+			std::uint32_t g_snaps = 0;
+			float g_sx = 0.0f, g_sy = 0.0f;   // the smoothed hand spot on screen
+			double g_st = 0.0;
+			bool g_sm = false;
+		}
+		// Dec 12d diagnostics (first person, rings up): every 3 s one log line - how often the ring centre jumped on screen,
+		// how much the SHIELD node moved against the first-person root, how often the frozen camera was retaken
+		namespace Diag {
+			double g_t0 = 0.0;
+			int g_frames = 0, g_hidden = 0, g_jumps = 0;
+			float g_lx = 0, g_ly = 0, g_maxJump = 0, g_maxRel = 0;
+			RE::NiPoint3 g_lrel{};
+			bool g_have = false;
+			std::uint32_t g_snaps0 = 0;
+			void Frame(bool a_shown, float a_x, float a_y, const RE::NiPoint3& a_rel, double a_now) {
+				if (g_t0 == 0.0) g_t0 = a_now;
+				++g_frames;
+				if (!a_shown) ++g_hidden;
+				if (a_shown && g_have) {
+					const float j = std::hypot(a_x - g_lx, a_y - g_ly);
+					g_maxJump = std::max(g_maxJump, j);
+					if (j > 12.0f) ++g_jumps;
+					g_maxRel = std::max(g_maxRel, a_rel.GetDistance(g_lrel));
+				}
+				if (a_shown) { g_lx = a_x; g_ly = a_y; g_lrel = a_rel; g_have = true; }
+				if (a_now - g_t0 < 3.0) return;
+				static int lines = 0;
+				if (++lines > 300) return;
+				logger::info("FlipStatsHud fp: {} frames, {} hidden, {} jumps over 12 px (largest {:.1f} px), SHIELD moved up to {:.2f} vs the root, camera retaken {} times",
+					g_frames, g_hidden, g_jumps, g_maxJump, g_maxRel, Fp::g_snaps - g_snaps0);
+				g_t0 = a_now; g_frames = g_hidden = g_jumps = 0; g_maxJump = g_maxRel = 0.0f; g_snaps0 = Fp::g_snaps;
+			}
+		}
+		bool RootRel(const RE::NiAVObject* a_o, RE::NiTransform& a_rel) {  // the node against the first-person root (locals)
+			a_rel = a_o->local;
+			const RE::NiAVObject* p = a_o->parent;
+			for (int d = 0; p && p != Fp::g_root; ++d) {
+				if (d > 64) return false;
+				a_rel = p->local * a_rel;
+				p = p->parent;
+			}
+			return p != nullptr;
 		}
 		RE::NiTransform XW(const RE::NiAVObject* a_o) {  // the node's world: real (third person) or in the frozen copy
 			if (!Fp::g_root || !a_o) return a_o ? a_o->world : RE::NiTransform{};
-			RE::NiTransform rel = a_o->local;
-			const RE::NiAVObject* p = a_o->parent;
-			for (int d = 0; p && p != Fp::g_root; ++d) {
-				if (d > 64) return a_o->world;
-				rel = p->local * rel;
-				p = p->parent;
-			}
-			return p ? Fp::g_w0 * rel : a_o->world;
+			RE::NiTransform rel;
+			return RootRel(a_o, rel) ? Fp::g_w0 * rel : a_o->world;
 		}
 
 		Proj MakeProj(RE::GFxMovieView* mv) {
@@ -167,11 +209,12 @@ namespace FlipStatsHud {
 			if (!cam) return p;
 			static auto* gm = reinterpret_cast<float(*)[4]>(RELOCATION_ID(519579, 406126).address());
 			static auto* gport = reinterpret_cast<RE::NiRect<float>*>(RELOCATION_ID(519618, 406160).address());
-			for (int i = 0; i < 4; ++i) {  // the main thread may be writing it: take a copy two reads agree on
+			for (int i = 0; i < 4; ++i) {  // the main thread may be writing them: take a copy two reads agree on
 				std::memcpy(p.m, gm, sizeof p.m);
-				if (std::memcmp(p.m, gm, sizeof p.m) == 0) break;
+				std::memcpy(&p.port, gport, sizeof p.port);
+				if (std::memcmp(p.m, gm, sizeof p.m) == 0 && std::memcmp(&p.port, gport, sizeof p.port) == 0) break;
 			}
-			p.port = gport;
+			p.hasPort = true;
 			if (cam->cameraRoot) p.cam = cam->cameraRoot->world.translate;
 			p.fp = cam->IsInFirstPerson();
 			if (const auto& rt = cam->GetRuntimeData2(); p.fp && g_fovFix && rt.firstPersonFOV > 1.0f && rt.worldFOV > 1.0f) {
@@ -195,12 +238,49 @@ namespace FlipStatsHud {
 				std::memcpy(Fp::g_m0, p.m, sizeof p.m);
 				Fp::g_cam0 = p.cam;
 				Fp::g_w0 = root->world;
+				Fp::g_port0 = p.port;
+				Fp::g_k0 = p.k;
 				Fp::g_have = true;
 				Fp::g_rootSeen = root;
+				++Fp::g_snaps;
 			}
 			std::memcpy(p.m, Fp::g_m0, sizeof p.m);
 			p.cam = Fp::g_cam0;
+			p.port = Fp::g_port0;
+			p.k = Fp::g_k0;
 			Fp::g_root = root;
+			// a soft follow on top (time constant 70 ms): the hand spot on screen eases instead of jumping, and every point of
+			// this frame moves with it, so a stray frame can no longer flicker the rings, bands or clock
+			if (auto* sh = root->GetObjectByName(RE::BSFixedString("SHIELD"))) {
+				RE::NiTransform rel;
+				if (RootRel(sh, rel)) {
+					const auto sw = Fp::g_w0 * rel;
+					const auto& R = sw.rotate.entry;
+					const RE::NiPoint3 o(-0.48f, 0.72f, 4.01f);
+					const RE::NiPoint3 c = sw.translate + RE::NiPoint3(R[0][0] * o.x + R[0][1] * o.y + R[0][2] * o.z, R[1][0] * o.x + R[1][1] * o.y + R[1][2] * o.z,
+						R[2][0] * o.x + R[2][1] * o.y + R[2][2] * o.z) * sw.scale;
+					float x = 0.0f, y = 0.0f;
+					const bool ok = p.To(c, x, y);
+					const double now = Now();
+					Diag::Frame(ok, x, y, rel.translate, now);
+					if (ok) {
+						const float dt = static_cast<float>(std::clamp(now - Fp::g_st, 0.0, 0.1));
+						const bool jump = std::hypot(x - Fp::g_sx, y - Fp::g_sy) > 0.25f * (p.rect.bottom - p.rect.top);
+						if (!Fp::g_sm || now - Fp::g_st > 0.3 || jump) {
+							Fp::g_sx = x;
+							Fp::g_sy = y;
+						} else {
+							const float a = 1.0f - std::exp(-dt / 0.07f);
+							Fp::g_sx += (x - Fp::g_sx) * a;
+							Fp::g_sy += (y - Fp::g_sy) * a;
+						}
+						Fp::g_sm = true;
+						Fp::g_st = now;
+						p.dx = Fp::g_sx - x;
+						p.dy = Fp::g_sy - y;
+					}
+				}
+			}
 			return p;
 		}
 

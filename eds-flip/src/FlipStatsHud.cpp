@@ -1041,6 +1041,33 @@ namespace FlipStatsHud {
 			}
 		}
 
+		// Dec 12c (user: "also the actual sound... slowly playing as we are holding it down"): absorb health's own cast loop
+		// (its MGEF 0x8D5BE plays MAGShockConcentrationFireLPMSD 0x3F205 while casting), fading in while the sigil is up
+		namespace Cast {
+			RE::BGSSoundDescriptorForm* g_loop = nullptr;
+			RE::BSSoundHandle g_h;
+			double g_t0 = 0.0;
+			void Start() {
+				auto* pc = PC();
+				if (!pc || !g_loop || g_h.IsValid()) return;
+				RE::BSAudioManager::GetSingleton()->BuildSoundDataFromDescriptor(g_h, g_loop);
+				g_h.SetPosition(pc->GetPosition());
+				g_h.SetVolume(0.1f);
+				g_h.Play();
+				g_t0 = Now();
+			}
+			void Stop() {
+				if (g_h.IsValid()) g_h.FadeOutAndRelease(500);
+				g_h = RE::BSSoundHandle{};
+			}
+			void Tick(bool a_on, double a_now) {  // HUD thread: follow the player, swell over 1.5 s, stop if the sigil went away
+				if (!g_h.IsValid()) return;
+				if (!a_on && a_now - g_t0 > 0.5) { Stop(); return; }   // (a moment of grace while the equip lands)
+				if (auto* pc = PC()) g_h.SetPosition(pc->GetPosition());
+				g_h.SetVolume(0.1f + 0.55f * static_cast<float>(std::clamp((a_now - g_t0) / 1.5, 0.0, 1.0)));
+			}
+		}
+
 		// ---- low health ----------------------------------------------------------------------------------------------
 		namespace Low {
 			RE::BGSSoundDescriptorForm *g_beatA = nullptr, *g_beatB = nullptr;
@@ -1241,6 +1268,7 @@ namespace FlipStatsHud {
 				Clock(pj, left && left == g_compass);
 				Fuel(pj, left);
 				if (g_low) Low::Tick();
+				Cast::Tick(rings && g_mine, now);
 			}
 			static inline REL::Relocation<decltype(thunk)> func;
 		};
@@ -1301,6 +1329,7 @@ namespace FlipStatsHud {
 			RE::ActorEquipManager::GetSingleton()->EquipObject(pc, bo, nullptr, 1, nullptr, false, false, false, true);
 			g_mine = true;
 			HandArt(true);
+			Cast::Start();
 		}
 
 		void Lower() {
@@ -1310,6 +1339,7 @@ namespace FlipStatsHud {
 			if (!g_mine || !pc || !eq || !item) return;
 			g_mine = false;
 			HandArt(false);
+			Cast::Stop();
 			if (pc->GetEquippedObject(true) != item) return;  // something else took the hand meanwhile
 			auto* prev = std::exchange(g_prev, nullptr);
 			if (!prev) {
@@ -1403,6 +1433,7 @@ namespace FlipStatsHud {
 		Low::g_beatB = RE::TESForm::LookupByID<RE::BGSSoundDescriptorForm>(0x4DAAE);
 		Low::g_imod = RE::TESForm::LookupByID<RE::TESImageSpaceModifier>(0x10C445);
 		g_handArt = RE::TESForm::LookupByID<RE::BGSArtObject>(0xABF02);  // AbsorbRedHandFX01
+		Cast::g_loop = RE::TESForm::LookupByID<RE::BGSSoundDescriptorForm>(0x3F205);  // MAGShockConcentrationFireLPMSD
 		Watch::g_bad = RE::TESForm::LookupByID<RE::BGSSoundDescriptorForm>(0x3D0D3);    // MAGFailSD: a spell fizzling out
 		Watch::g_good = RE::TESForm::LookupByID<RE::BGSSoundDescriptorForm>(0x1702C);   // MAGAltarsBlessingFireA2D
 		logger::info("FlipStatsHud: compass {}, sigil {}, Tab key {} after {} s, low health {} (heartbeat {}, imod {})", g_compass != nullptr, g_sigil != nullptr,

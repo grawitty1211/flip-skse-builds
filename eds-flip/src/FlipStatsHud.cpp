@@ -2112,6 +2112,34 @@ namespace FlipStatsHud {
 					x += kAdv[c - 32] * a_h;
 				}
 			}
+			// Dec 13 v4c (user: the level number never flickers, the resistances do; thicker glyphs did not help): the resistances
+			// are drawn like the level now - each character slot <prefix>_k holds ready-made tiles <prefix>_k_<c> (0-9, p = %,
+			// m = -) and one is shown; nothing changes a material at run time (Text() slid each glyph's UVs, and the engine can share
+			// one material between look-alike quads). Right-aligned: the text ends at a_xEnd.
+			void Tiles(Group& a_g, const std::string& a_prefix, int a_n, std::string a_s, float a_h, float a_xEnd) {
+				std::erase_if(a_s, [](char c) { return !((c >= '0' && c <= '9') || c == '%' || c == '-'); });
+				if (static_cast<int>(a_s.size()) > a_n) a_s = a_s.substr(a_s.size() - a_n);
+				auto& last = a_g.txt[a_prefix];
+				if (last == a_s && !last.empty()) return;
+				last = a_s.empty() ? std::string("\x01") : a_s;
+				float w = 0.0f;
+				for (const char c : a_s) w += kAdv[c - 32] * a_h;
+				float x = a_xEnd - w;
+				for (int k = 0; k < a_n; ++k) {
+					auto* o = N(a_g, std::format("{}_{}", a_prefix, k));
+					if (!o) continue;
+					const bool on = k < static_cast<int>(a_s.size());
+					Vis(o, on);
+					if (!on) continue;
+					const char c = a_s[k];
+					o->local.translate.x = x;
+					const std::string want = std::format("{}_{}_{}", a_prefix, k, c == '%' ? 'p' : c == '-' ? 'm' : c);
+					if (auto* nd = o->AsNode())
+						for (auto& ch : nd->GetChildren())
+							if (ch) Vis(ch.get(), want == ch->name.c_str());
+					x += kAdv[c - 32] * a_h;
+				}
+			}
 			// the bar against what the character would have at most without the needs penalties (user: starving / debilitated /
 			// cold shrink the maximum and the bar must show that). Dec 12j: Survival Mode Improved lowers the maximum with a
 			// permanent modifier and keeps that penalty in Variable02 (stamina) / 03 (magicka) / 04 (health) - its own
@@ -2172,7 +2200,7 @@ namespace FlipStatsHud {
 							}
 						}
 				}
-				for (int i = 0; i < kRes; ++i) Text(a_g, std::format("RS_{}_c", i), 5, std::format("{:.0f}{}", sn.res[i], kResist[i].pct ? "%" : ""), 1.5f, 2, -0.244f);  // Dec 13 v4: 1.05 -> 1.5, bolder glyphs (5 px tall digits flickered under DLSS; flick/sim.py); centred between icon and gear, all inside the inner gold line (flick/card_prev.py)
+				for (int i = 0; i < kRes; ++i) Tiles(a_g, std::format("RS_{}_c", i), 5, std::format("{:.0f}{}", sn.res[i], kResist[i].pct ? "%" : ""), 1.5f, -0.244f);  // Dec 13 v4c: tiles like the level (Tiles), thin glyphs, 1.5 tall; centred between icon and gear, all inside the inner gold line (flick/card_prev.py)
 			}
 
 			// ---- Dec 12m: our own models, hung on the skeleton --------------------------------------------------------

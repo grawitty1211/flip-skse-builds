@@ -69,6 +69,10 @@ namespace FlipStatsHud {
 
 		RE::TESForm* g_compass = nullptr;
 		RE::TESBoundObject* g_sigil = nullptr;
+		RE::TESGlobal* g_away = nullptr;  // Dec 12r: FLIP - Vitals.esp 0x802 FLIP_SigilAway - 1 = OAR plays the healing put-away
+		void Away(bool a_on) {
+			if (g_away) g_away->value = a_on ? 1.0f : 0.0f;
+		}
 		bool g_enemy = false, g_fovFix = true, g_low = true, g_draw2D = false;
 		float g_hold = 0.2f, g_size = 1.0f, g_ringScreen = 0.09f, g_dial = 1.2f, g_torchRing = 6.0f, g_torchDrop = 0.0f, g_plateY = 25.0f, g_plateR = 4.45f, g_lowAt = 0.35f;
 		std::uint32_t g_key = 15;
@@ -1293,6 +1297,7 @@ namespace FlipStatsHud {
 			auto* bo = item ? item->As<RE::TESBoundObject>() : nullptr;
 			if (!pc || !bo) return;
 			++g_seq;
+			Away(false);  // raised again while going down: the hold comes back
 			if (pc->GetEquippedObject(true) == item) {  // already in hand
 				if (g_prev && !g_mine) {  // raised again before the old piece came back: keep it up
 					g_mine = true;
@@ -1351,7 +1356,12 @@ namespace FlipStatsHud {
 			g_mine = false;
 			HandArt(false);
 			CastSnd::Stop();
-			Later(static_cast<int>(std::max(0.0, kMinUp - (Now() - g_upAt)) * 1000.0), g_seq, 0);
+			// Dec 12r (user: the healing spell's own draw and put-away): the hand goes down with the healing put-away first
+			// (OAR HealAway while FLIP_SigilAway = 1; the draw, 0.75 s, finishes first), then the old item comes back
+			const double up = Now() - g_upAt;
+			const double wait = g_away ? std::max(0.0, 0.75 - up) + 0.55 : std::max(0.0, kMinUp - up);
+			Away(true);
+			Later(static_cast<int>(wait * 1000.0), g_seq, 0);
 		}
 		// main thread, every frame
 		void SigilTick() {
@@ -1359,6 +1369,7 @@ namespace FlipStatsHud {
 			auto* ui = RE::UI::GetSingleton();
 			if (!pc || !ui) return;
 			const bool paused = ui->GameIsPaused();
+			if (g_away && g_away->value != 0.0f && !g_mine && pc->GetEquippedObject(true) != RingItem()) Away(false);  // sigil gone
 			if (g_upPaused && !paused) {  // back from the pause: still held? then its release lowers it
 				g_upPaused = false;
 				if (g_keyHeld)
@@ -2217,6 +2228,7 @@ namespace FlipStatsHud {
 		auto* dh = RE::TESDataHandler::GetSingleton();
 		g_compass = dh->LookupForm(0x801, "PlainCompass.esp");
 		if (auto* f = dh->LookupForm(0x800, "FLIP - Vitals.esp")) g_sigil = f->As<RE::TESBoundObject>();
+		if (auto* f = dh->LookupForm(0x802, "FLIP - Vitals.esp")) g_away = f->As<RE::TESGlobal>();
 		Low::g_beatA = RE::TESForm::LookupByID<RE::BGSSoundDescriptorForm>(0x4DAAD);
 		Low::g_beatB = RE::TESForm::LookupByID<RE::BGSSoundDescriptorForm>(0x4DAAE);
 		Low::g_imod = RE::TESForm::LookupByID<RE::TESImageSpaceModifier>(0x10C445);

@@ -1913,8 +1913,7 @@ namespace FlipStatsHud {
 					const Piece* p = bySlot[s];
 					Vis(slot, p != nullptr);
 					if (!p) continue;
-					const float a = static_cast<float>((90.0 + (idx++ - (n - 1) / 2.0) * 22.0) * kPi / 180.0), r = 5.9f;
-					slot->local.translate = RE::NiPoint3(r * std::sin(a), r * std::cos(a), 0.0f);
+					slot->local.translate = RE::NiPoint3(8.0f, 4.0f - 1.6f * idx++, 0.0f);  // Dec 12u: right column (v2 HUD)
 					const int tier = p->brk ? 7 : std::clamp(static_cast<int>(std::floor((p->val - 100.0) / (2000.0 / 7.0))), 0, 6);
 					const std::string want = std::format("DU_{}_{}_{}", s, p->icon, tier);
 					auto& last = a_g.txt[std::format("DU_{}", s)];
@@ -1924,9 +1923,9 @@ namespace FlipStatsHud {
 						for (auto& c : nd->GetChildren())
 							if (c) Vis(c.get(), want == c->name.c_str());
 				}
-				for (int i = 0; i < kRes; ++i) Text(a_g, std::format("RS_{}_c", i), 5, std::format("{:.0f}{}", sn.res[i], kResist[i].pct ? "%" : ""), 0.66f, 2, -0.6f);
-				Text(a_g, "GD_c", 7, std::to_string(sn.gold), 0.7f, 0, 0.6f);
-				Text(a_g, "WT_c", 11, std::format("{:.0f}/{:.0f}", sn.weight, sn.carry), 0.7f, 0, 0.6f);
+				for (int i = 0; i < kRes; ++i) Text(a_g, std::format("RS_{}_c", i), 5, std::format("{:.0f}{}", sn.res[i], kResist[i].pct ? "%" : ""), 1.05f, 2, -0.85f);
+				Text(a_g, "GD_c", 7, std::to_string(sn.gold), 1.05f, 0, 0.85f);
+				Text(a_g, "WT_c", 11, std::format("{:.0f}/{:.0f}", sn.weight, sn.carry), 1.05f, 0, 0.85f);
 				int row = 0;
 				for (int j = 0; j < 7; ++j) {
 					const auto& list = j < 3 ? sn.bad : sn.good;
@@ -1935,8 +1934,8 @@ namespace FlipStatsHud {
 					const bool on = idx2 < list.size();
 					Vis(line, on);
 					if (!on || !line) continue;
-					line->local.translate.y = 5.3f + 0.75f * row++;
-					Text(a_g, std::format("EF_{}_c", j), 34, list[idx2], 0.58f, 1, 0.0f);
+					line->local.translate.y = 7.4f + 1.25f * row++;
+					Text(a_g, std::format("EF_{}_c", j), 34, list[idx2], 0.95f, 1, 0.0f);
 				}
 			}
 
@@ -2023,6 +2022,32 @@ namespace FlipStatsHud {
 				a_o->local.rotate = RE::NiMatrix3();
 				a_o->local.scale = a_scale;
 			}
+			// Dec 12u (user: the hand HUD flickers): DLSS Performance rebuilds 1080p from 960x540 and the fx look gives it no
+			// motion, so anything that moves on screen smears / trembles. First person: the vitals hold still in camera space
+			// while Tab is up (the hand sways under them); the compass clock follows its dial only slowly (0.6 s).
+			struct Steady { bool on = false; RE::NiPoint3 pos{}; double t = 0.0; };
+			Steady g_steady[2];
+			void Hold(RE::NiAVObject* a_o, int a_k, float a_tau) {
+				auto* pcam = RE::PlayerCamera::GetSingleton();
+				auto* p = a_o->parent;
+				if (!pcam || !pcam->cameraRoot || !p) return;
+				const auto& C = pcam->cameraRoot->world;
+				const auto& W = p->world;
+				const float ws = W.scale > 1e-4f ? W.scale : 1.0f;
+				const RE::NiPoint3 want = W.translate + (W.rotate * a_o->local.translate) * ws;  // where Place() put it
+				const RE::NiPoint3 cl = C.rotate.Transpose() * (want - C.translate);            // ... in camera space
+				auto& s = g_steady[a_k];
+				const double now = Now();
+				if (!s.on) {
+					s = { true, cl, now };
+				} else if (a_tau > 0.0f) {
+					const float k = 1.0f - std::exp(-static_cast<float>(std::min(0.1, now - s.t)) / a_tau);
+					s.pos = s.pos + (cl - s.pos) * k;
+				}
+				s.t = now;
+				const RE::NiPoint3 world = C.translate + C.rotate * s.pos;
+				a_o->local.translate = (W.rotate.Transpose() * (world - W.translate)) / ws;
+			}
 			float ChargeOf(bool a_left) {  // an enchanted weapon's charge 0..1, -1 for none
 				auto* pc = PC();
 				auto* w = pc->GetEquippedObject(a_left);
@@ -2049,6 +2074,7 @@ namespace FlipStatsHud {
 				for (int k = 0; k < 4; ++k) {
 					for (int w = 0; w < 2; ++w) {
 						auto* o = Hang(k, w, on[k] && k < 2 && w == v ? Node(w == 1, kAt[k]) : nullptr);  // Dec 12t: fist rings stay off (capsules)
+						if (k < 2 && w == 1 && !(on[k] && v == 1)) g_steady[k].on = false;  // next showing starts where the hand is
 						if (!o) continue;
 						Group& g = g_g[k][w];
 						float sc = w == 1 ? 1.0f : g_tpScale;
@@ -2057,13 +2083,14 @@ namespace FlipStatsHud {
 							sc *= std::max(0.05f, t * t * (3.0f - 2.0f * t));
 						}
 						Place(o, RE::NiPoint3(kBase[k][0], kBase[k][1], kBase[k][2]), w == 1 ? g_fwd : g_fwd * 0.5f, w == 1 && k == 0 ? g_centre : 0.0f, sc);
+						if (w == 1 && k < 2) Hold(o, k, k == 1 ? 0.6f : Now() - Tab::g_upAt < 0.4 ? 1e-4f : 0.0f);  // vitals: follow while the hand settles, then hold
 						if (k == 0) {
 							Ring(g, 0, "R_H", TruePct(RE::ActorValue::kHealth));
 							Ring(g, 1, "R_S", TruePct(RE::ActorValue::kStamina));
 							Ring(g, 2, "R_M", TruePct(RE::ActorValue::kMagicka));
 							Extras(g);
 							const std::string lv = D(std::clamp<int>(pc->GetLevel(), 1, 999));
-							Line(g, 0, { { "LV_a", lv.substr(0, 1), 0.02f }, { "LV_b", lv.size() > 1 ? lv.substr(1, 1) : "", 0.02f }, { "LV_c", lv.size() > 2 ? lv.substr(2, 1) : "", 0.0f } }, 1.9f);
+							Line(g, 0, { { "LV_a", lv.substr(0, 1), 0.02f }, { "LV_b", lv.size() > 1 ? lv.substr(1, 1) : "", 0.02f }, { "LV_c", lv.size() > 2 ? lv.substr(2, 1) : "", 0.0f } }, 2.6f);
 						} else if (k >= 2) {
 							Ring(g, 4, "R_T", k == 3 ? chR : torch ? fuel : chL);
 						} else {
@@ -2073,10 +2100,10 @@ namespace FlipStatsHud {
 							const float hr = cal->GetHour();
 							const int h = static_cast<int>(hr) % 24, mi = std::clamp(static_cast<int>((hr - static_cast<int>(hr)) * 60.0f), 0, 59), h12 = h % 12 == 0 ? 12 : h % 12;
 							Line(g, 1, { { "TT_a", h12 >= 10 ? "1" : "", 0.0f }, { "TT_b", D(h12 % 10), 0.02f }, { "TT_c", ":", 0.02f }, { "TT_d", D(mi / 10), 0.0f },
-								{ "TT_e", D(mi % 10), 0.25f }, { "TT_f", h < 12 ? "AM" : "PM", 0.0f } }, 1.15f);
+								{ "TT_e", D(mi % 10), 0.25f }, { "TT_f", h < 12 ? "AM" : "PM", 0.0f } }, 1.6f);
 							const int day = std::clamp(static_cast<int>(cal->GetDay()), 1, 31);
 							Line(g, 2, { { "TD_a", std::string(cal->GetDayName()), 0.0f }, { "TD_b", ",", 0.3f }, { "TD_c", day >= 10 ? D(day / 10) : "", 0.0f }, { "TD_d", D(day % 10), 0.0f },
-								{ "TD_e", std::string(cal->GetOrdinalSuffix()), 0.3f }, { "TD_f", "of", 0.3f }, { "TD_g", std::string(cal->GetMonthName()), 0.0f } }, 0.8f);
+								{ "TD_e", std::string(cal->GetOrdinalSuffix()), 0.3f }, { "TD_f", "of", 0.3f }, { "TD_g", std::string(cal->GetMonthName()), 0.0f } }, 1.0f);
 						}
 					}
 				}

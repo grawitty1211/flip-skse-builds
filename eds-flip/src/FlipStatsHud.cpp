@@ -547,6 +547,7 @@ namespace FlipStatsHud {
 			const float f = FlipTorchFuel();
 			if (f <= 0.0f || !a_left || !a_left->Is(RE::FormType::Light) || a_left == g_sigil) return;
 			RE::NiAVObject *needle = nullptr, *body = nullptr;
+			if (a_left == g_compass && pj.fp) return;  // Dec 12e: first person: the compass's fuel ring is 3D (Compass.nif R_F)
 			if (a_left == g_compass && Dial(pj.fp, needle, body)) {
 				const auto* dial = needle->parent ? static_cast<RE::NiAVObject*>(needle->parent) : needle;
 				const V3 ctr = XW(needle).translate, u = Col(dial, 0), v = Col(dial, 1);
@@ -1354,6 +1355,135 @@ namespace FlipStatsHud {
 			}
 		}
 
+		// ---- Dec 12e: the 3D HUD ------------------------------------------------------------------------------------
+		// User: "nothing has worked because we are trying to draw it as HUD - the compass works perfectly, make these real
+		// 3D items". The Vital Sigil's model (FLIP - Steadfast meshes\FLIP\hud3d\VitalSigil.nif) is now the three rings and
+		// the level, and Plain Compass's Compass.nif carries the clock (time, date) and its fuel ring - all inside a
+		// camera-facing billboard at the dial centre, so they ride the hand like the needle does: no projection, nothing to
+		// line up, the same in first and third person. Rings are 72 ink segments each (R_x_00..71) shown up to the value,
+		// a start blot (R_x_B0) and an end blot turned round to the value (node R_x_E). Text is ready-made tiles: one per
+		// choice in each slot node (TT_* time, TD_* date, LV_* level), shown and packed here. Main thread, every frame
+		// while one is held; only what changed is touched.
+		namespace H3 {
+			constexpr int kSeg = 72;
+			constexpr std::pair<std::string_view, float> kTileW[] = { { "0", 0.5417f }, { "1", 0.5417f }, { "2", 0.5417f }, { "3", 0.5417f }, { "4", 0.5417f }, { "5", 0.5417f }, { "6", 0.5417f }, { "7", 0.5417f }, { "8", 0.5417f }, { "9", 0.5417f }, { ":", 0.2917f }, { "AM", 1.4167f }, { "PM", 1.3958f }, { ",", 0.2708f }, { "of", 0.8333f }, { "st", 0.7708f }, { "nd", 1.0833f }, { "rd", 0.9375f }, { "th", 0.8958f }, { "Sundas", 3.0833f }, { "Morndas", 3.7083f }, { "Tirdas", 2.6875f }, { "Middas", 3.0833f }, { "Turdas", 2.8542f }, { "Fredas", 2.8333f }, { "Loredas", 3.3333f }, { "Morning Star", 5.6667f }, { "Sun's Dawn", 4.8750f }, { "First Seed", 4.2708f }, { "Rain's Hand", 5.1458f }, { "Second Seed", 5.3333f }, { "Midyear", 3.4375f }, { "Sun's Height", 5.4375f }, { "Last Seed", 4.0625f }, { "Hearthfire", 4.3958f }, { "Frostfall", 3.5625f }, { "Sun's Dusk", 4.6875f }, { "Evening Star", 5.4167f } };
+			float TileW(std::string_view a_t) {
+				for (const auto& [k, w] : kTileW)
+					if (k == a_t) return w;
+				return 0.5f;
+			}
+			struct Group {
+				RE::NiAVObject* root = nullptr;
+				std::unordered_map<std::string, RE::NiAVObject*> n;
+				int k[4]{ -1, -1, -1, -1 };
+				std::string key[3];
+			};
+			Group g_g[2][2];  // [sigil, compass][third, first person]
+			void Index(Group& a_g, RE::NiAVObject* a_root) {
+				a_g = Group{};
+				a_g.root = a_root;
+				std::vector<RE::NiAVObject*> st{ a_root };
+				while (!st.empty()) {
+					auto* o = st.back();
+					st.pop_back();
+					if (!o) continue;
+					if (!o->name.empty()) a_g.n[o->name.c_str()] = o;
+					if (auto* nd = o->AsNode())
+						for (auto& c : nd->GetChildren()) st.push_back(c.get());
+				}
+			}
+			RE::NiAVObject* N(Group& a_g, const std::string& a_n) {
+				const auto it = a_g.n.find(a_n);
+				return it == a_g.n.end() ? nullptr : it->second;
+			}
+			void Vis(RE::NiAVObject* a_o, bool a_on) {
+				if (a_o) a_o->SetAppCulled(!a_on);
+			}
+			void Ring(Group& a_g, int a_i, const char* a_id, float a_frac) {
+				const int k = static_cast<int>(std::lround(std::clamp(a_frac, 0.0f, 1.0f) * kSeg));
+				if (k == a_g.k[a_i]) return;
+				a_g.k[a_i] = k;
+				for (int i = 0; i < kSeg; ++i) Vis(N(a_g, std::format("{}_{:02}", a_id, i)), i < k);
+				Vis(N(a_g, std::format("{}_B0", a_id)), k > 0);
+				if (auto* e = N(a_g, std::format("{}_E", a_id))) {
+					Vis(e, k > 0 && k < kSeg);
+					const float th = 2.0f * std::numbers::pi_v<float> * k / kSeg, c = std::cos(th), sn = std::sin(th);
+					auto& m = e->local.rotate.entry;  // turned clockwise (as seen) from the top: (0, r) -> (r sin, r cos)
+					m[0][0] = c;
+					m[0][1] = sn;
+					m[0][2] = 0.0f;
+					m[1][0] = -sn;
+					m[1][1] = c;
+					m[1][2] = 0.0f;
+					m[2][0] = 0.0f;
+					m[2][1] = 0.0f;
+					m[2][2] = 1.0f;
+				}
+			}
+			struct S { const char* slot; std::string tile; float gap; };
+			void Line(Group& a_g, int a_i, const std::vector<S>& a_s, float a_h) {
+				std::string key;
+				for (const auto& e : a_s) key += e.tile + "|";
+				if (key == a_g.key[a_i]) return;
+				a_g.key[a_i] = key;
+				float total = 0.0f;
+				for (const auto& e : a_s)
+					if (!e.tile.empty()) total += (TileW(e.tile) + e.gap) * a_h;
+				float x = -total / 2.0f;
+				for (const auto& e : a_s) {
+					auto* o = N(a_g, e.slot);
+					if (!o) continue;
+					Vis(o, !e.tile.empty());
+					if (e.tile.empty()) continue;
+					o->local.translate.x = x;
+					if (auto* nd = o->AsNode()) {
+						const std::string want = std::string(e.slot) + "_" + e.tile;
+						for (auto& c : nd->GetChildren())
+							if (c) Vis(c.get(), want == c->name.c_str());
+					}
+					x += (TileW(e.tile) + e.gap) * a_h;
+				}
+			}
+			std::string D(int a_v) { return std::to_string(a_v); }
+			void Tick() {
+				auto* pc = PC();
+				if (!pc) return;
+				for (int v = 0; v < 2; ++v) {
+					auto* sh = Node(v == 1, "SHIELD");
+					for (int kind = 0; kind < 2; ++kind) {
+						Group& g = g_g[kind][v];
+						auto* o = sh ? sh->GetObjectByName(RE::BSFixedString(kind ? "FLIP_Clock" : "FLIP_Vitals")) : nullptr;
+						if (!o) {
+							g.root = nullptr;
+							continue;
+						}
+						if (o != g.root) Index(g, o);
+						Vis(o, v == 1);  // first person only: third person keeps the drawn HUD
+						if (v == 0) continue;
+						if (kind == 0) {
+							Ring(g, 0, "R_H", Pct(RE::ActorValue::kHealth));
+							Ring(g, 1, "R_S", Pct(RE::ActorValue::kStamina));
+							Ring(g, 2, "R_M", Pct(RE::ActorValue::kMagicka));
+							const std::string lv = D(std::clamp<int>(pc->GetLevel(), 1, 999));
+							Line(g, 0, { { "LV_a", lv.substr(0, 1), 0.02f }, { "LV_b", lv.size() > 1 ? lv.substr(1, 1) : "", 0.02f }, { "LV_c", lv.size() > 2 ? lv.substr(2, 1) : "", 0.0f } }, 1.9f);
+						} else {
+							const float f = FlipTorchFuel();
+							Ring(g, 3, "R_F", f < 0.0f ? 0.0f : f);
+							auto* cal = RE::Calendar::GetSingleton();
+							if (!cal) continue;
+							const float hr = cal->GetHour();
+							const int h = static_cast<int>(hr) % 24, mi = std::clamp(static_cast<int>((hr - static_cast<int>(hr)) * 60.0f), 0, 59), h12 = h % 12 == 0 ? 12 : h % 12;
+							Line(g, 1, { { "TT_a", h12 >= 10 ? "1" : "", 0.0f }, { "TT_b", D(h12 % 10), 0.02f }, { "TT_c", ":", 0.02f }, { "TT_d", D(mi / 10), 0.0f },
+								{ "TT_e", D(mi % 10), 0.25f }, { "TT_f", h < 12 ? "AM" : "PM", 0.0f } }, 1.15f);
+							const int day = std::clamp(static_cast<int>(cal->GetDay()), 1, 31);
+							Line(g, 2, { { "TD_a", std::string(cal->GetDayName()), 0.0f }, { "TD_b", ",", 0.3f }, { "TD_c", day >= 10 ? D(day / 10) : "", 0.0f }, { "TD_d", D(day % 10), 0.0f },
+								{ "TD_e", std::string(cal->GetOrdinalSuffix()), 0.3f }, { "TD_f", "of", 0.3f }, { "TD_g", std::string(cal->GetMonthName()), 0.0f } }, 0.8f);
+						}
+					}
+				}
+			}
+		}
+
 		struct HudHook {
 			static void thunk(RE::HUDMenu* a_this, float a_interval, std::uint32_t a_time) {
 				func(a_this, a_interval, a_time);
@@ -1374,9 +1504,12 @@ namespace FlipStatsHud {
 						if (rings) Gather();
 					});
 				}
+				static std::atomic<bool> h3Queued{ false };  // Dec 12e: the 3D HUD, every frame on the main thread
+				if (left && (rings || left == g_compass) && !h3Queued.exchange(true))
+					SKSE::GetTaskInterface()->AddTask([] { h3Queued = false; H3::Tick(); });
 				const Proj pj = MakeProj(mv);
-				Rings(pj, rings);
-				Clock(pj, left && left == g_compass);
+				Rings(pj, rings && !pj.fp);                         // third person keeps the drawn HUD (user: perfect there);
+				Clock(pj, left && left == g_compass && !pj.fp);     // first person gets the 3D one
 				Fuel(pj, left);
 				if (g_low) Low::Tick();
 				CastSnd::Tick(rings && g_mine, now);

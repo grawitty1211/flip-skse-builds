@@ -350,9 +350,13 @@ namespace FlipStatsHud {
 			const double a = 100.0 * g_fade * g_fade * (3.0 - 2.0 * g_fade);
 			const bool vis = a > 0.5;
 			const std::string base = "_root.HUDMovieBaseInstance.";
-			for (const char* n : { "Health", "Magica", "Stamina", "CompassShoutMeterHolder" }) {
-				Set(mv, base + n + "._visible", GV(vis));
-				Set(mv, base + n + "._alpha", GV(a));
+			// Dec 12r: health / magicka / stamina are TrueHUD's player bars again (as before Dec 11; TrueHUD hides the
+			// vanilla meters itself and its menu draws under the eyelids) - those fade, the vanilla meters are left alone
+			Set(mv, base + "CompassShoutMeterHolder._visible", GV(vis));
+			Set(mv, base + "CompassShoutMeterHolder._alpha", GV(a));
+			if (auto th = RE::UI::GetSingleton()->GetMenu("TrueHUD"); th && th->uiMovie) {
+				th->uiMovie->SetVariable("_root.TrueHUD.playerWidget._visible", GV(vis));
+				th->uiMovie->SetVariable("_root.TrueHUD.playerWidget._alpha", GV(a));
 			}
 			for (const char* n : { "LeftChargeMeterAnim", "RightChargeMeterAnim", "ChargeMeterBaseAlt", "ChargeMeterBase" })
 				Set(mv, base + n + "._visible", GV(false));
@@ -1230,12 +1234,21 @@ namespace FlipStatsHud {
 			});
 		}
 		namespace CastSnd {
-			RE::BGSSoundDescriptorForm* g_loop = nullptr;
+			RE::BGSSoundDescriptorForm *g_loop = nullptr, *g_draw = nullptr, *g_release = nullptr;
 			RE::BSSoundHandle g_h;
 			double g_t0 = 0.0;
+			void Once(RE::BGSSoundDescriptorForm* a_d) {  // Dec 12r: the healing spell's draw / release sounds too
+				auto* pc = PC();
+				if (!pc || !a_d) return;
+				RE::BSSoundHandle h;
+				RE::BSAudioManager::GetSingleton()->BuildSoundDataFromDescriptor(h, a_d);
+				h.SetPosition(pc->GetPosition());
+				h.Play();
+			}
 			void Start() {
 				auto* pc = PC();
 				if (!pc || !g_loop || g_h.IsValid()) return;
+				Once(g_draw);
 				RE::BSAudioManager::GetSingleton()->BuildSoundDataFromDescriptor(g_h, g_loop);
 				g_h.SetPosition(pc->GetPosition());
 				g_h.SetVolume(0.1f);
@@ -1243,7 +1256,10 @@ namespace FlipStatsHud {
 				g_t0 = Now();
 			}
 			void Stop() {
-				if (g_h.IsValid()) g_h.FadeOutAndRelease(400);
+				if (g_h.IsValid()) {
+					g_h.FadeOutAndRelease(400);
+					Once(g_release);
+				}
 				g_h = RE::BSSoundHandle{};
 			}
 			void Tick(bool a_on, double a_now) {  // HUD thread: follow the player, swell in over 0.6 s
@@ -2011,24 +2027,35 @@ namespace FlipStatsHud {
 				St& s = g_st[a_h];
 				Set(mv, p + "._visible", GV(a_frac >= 0.0f));
 				if (a_frac < 0.0f) return;
-				constexpr double kW = 8.0, kH = 70.0;
-				const double W = pj.rect.right - pj.rect.left, H = pj.rect.bottom - pj.rect.top;
-				Set(mv, p + "._x", GV(a_h == 0 ? pj.rect.left + W * 0.045 : pj.rect.right - W * 0.045 - kW));
-				Set(mv, p + "._y", GV(pj.rect.bottom - H * 0.07 - kH));
+				// Dec 12r (user): very thin and small, on the screen's left / right edge (outline still clear of it), centred
+				// top to bottom, the icon under the bar and only twice the bar's width
+				constexpr double kW = 4.0, kH = 84.0, kEdge = 5.0, kIc = 2.0 * kW, kGap = 3.0;
+				const double H = pj.rect.bottom - pj.rect.top;
+				Set(mv, p + "._x", GV(a_h == 0 ? pj.rect.left + kEdge : pj.rect.right - kEdge - kW));
+				Set(mv, p + "._y", GV(pj.rect.top + (H - kH - kGap - kIc) / 2.0));
 				if (a_f != s.form) Icon(mv, s, a_f);
 				if (s.loaded != s.src + "|" + s.label) {  // load the icon movie, then pick its frame once it is in
 					GV ic, tf;
 					if (Get(mv, p + ".ic", ic)) {
 						if (s.loaded != "loading:" + s.src) {
+							Set(mv, p + ".ic._visible", GV(false));  // hidden until sized (it showed full size for a moment)
 							Call(ic, "loadMovie", { GV(s.src.c_str()) });
 							s.loaded = "loading:" + s.src;
 						} else if (mv->GetVariable(&tf, (p + ".ic._totalframes").c_str()) && tf.IsNumber() && tf.GetNumber() > 1.0) {
 							Call(ic, "gotoAndStop", { GV(s.label.c_str()) });
-							Set(mv, p + ".ic._width", GV(30.0));
-							Set(mv, p + ".ic._height", GV(30.0));
-							Set(mv, p + ".ic._x", GV(-19.0));  // centred on the capsule's left edge, near its foot
-							Set(mv, p + ".ic._y", GV(kH - 32.0));
-							s.loaded = s.src + "|" + s.label;
+							GV iw, ih;
+							mv->GetVariable(&iw, (p + ".ic._width").c_str());
+							mv->GetVariable(&ih, (p + ".ic._height").c_str());
+							const double w0 = iw.IsNumber() ? iw.GetNumber() : 0.0, h0 = ih.IsNumber() ? ih.GetNumber() : 0.0;
+							if (w0 > 0.0 && h0 > 0.0) {  // fit inside kIc x kIc, keep its shape
+								const double k = kIc / std::max(w0, h0);
+								Set(mv, p + ".ic._width", GV(w0 * k));
+								Set(mv, p + ".ic._height", GV(h0 * k));
+								Set(mv, p + ".ic._x", GV((kW - w0 * k) / 2.0));
+								Set(mv, p + ".ic._y", GV(kH + kGap + (kIc - h0 * k) / 2.0));
+								Set(mv, p + ".ic._visible", GV(true));
+								s.loaded = s.src + "|" + s.label;
+							}
 						}
 					}
 				}
@@ -2037,15 +2064,16 @@ namespace FlipStatsHud {
 				GV b;
 				if (!Get(mv, p + ".bar", b)) return;
 				Call(b, "clear");
-				Call(b, "lineStyle", { GV(1.5), GV(static_cast<double>(0xFFFFFF)), GV(80.0) });
+				Call(b, "lineStyle", { GV(0.8), GV(static_cast<double>(0xFFFFFF)), GV(85.0) });
 				Call(b, "beginFill", { GV(static_cast<double>(0x000000)), GV(25.0) });
 				Pill(b, 0.0, 0.0, kW, kH);
 				Call(b, "endFill");
-				const double in = kH - 4.0, fill = in * std::clamp(static_cast<double>(a_frac), 0.0, 1.0);
-				if (fill > 0.5) {
+				constexpr double kIn = 1.2;  // the gap between the outline and the fill
+				const double in = kH - 2.0 * kIn, fill = in * std::clamp(static_cast<double>(a_frac), 0.0, 1.0);
+				if (fill > 0.3) {
 					Call(b, "lineStyle");
 					Call(b, "beginFill", { GV(static_cast<double>(0xFFFFFF)), GV(95.0) });
-					Pill(b, 2.0, 2.0 + in - fill, kW - 4.0, fill);
+					Pill(b, kIn, kIn + in - fill, kW - 2.0 * kIn, fill);
 					Call(b, "endFill");
 				}
 			}
@@ -2194,6 +2222,8 @@ namespace FlipStatsHud {
 		Low::g_imod = RE::TESForm::LookupByID<RE::TESImageSpaceModifier>(0x10C445);
 		g_handArt = RE::TESForm::LookupByID<RE::BGSArtObject>(0x1C859);  // Dec 12q: Restore Health (healing)'s casting art
 		CastSnd::g_loop = RE::TESForm::LookupByID<RE::BGSSoundDescriptorForm>(0x3E958);  // its concentration cast loop
+		CastSnd::g_draw = RE::TESForm::LookupByID<RE::BGSSoundDescriptorForm>(0x3E957);  // its draw (Dec 12r)
+		CastSnd::g_release = RE::TESForm::LookupByID<RE::BGSSoundDescriptorForm>(0x57C61);  // its release
 		Watch::g_bad = RE::TESForm::LookupByID<RE::BGSSoundDescriptorForm>(0x3D0D3);    // MAGFailSD: a spell fizzling out
 		Watch::g_good = RE::TESForm::LookupByID<RE::BGSSoundDescriptorForm>(0x1702C);   // MAGAltarsBlessingFireA2D
 		logger::info("FlipStatsHud: compass {}, sigil {}, Tab key {} after {} s, low health {} (heartbeat {}, imod {})", g_compass != nullptr, g_sigil != nullptr,

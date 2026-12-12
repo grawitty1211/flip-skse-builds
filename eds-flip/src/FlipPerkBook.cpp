@@ -1,4 +1,9 @@
 // FlipPerkBook (Dec 10, user): the skills menu on parchment, flat, in place of the 3D star menu.
+// v26 (Dec 12, user): every art tree runs bottom-up by level - the ranks are dealt to the pictures by the level they need,
+// lowest at the bottom of the picture; a level box's line starts at a dot inside its perk and meets the box at the corner
+// facing it (top corner when the line runs down to the box, bottom corner when it runs up); the boxes (and the hovered
+// name) stay inside the page; the jagged outer outline shows at all times again (zoomed in too); the perk menus of other
+// trees (Destiny...) open under a short black curtain, so the game's camera pan into the sky doesn't show.
 // v25 (Dec 11, user): the hovered (or zoomed) perk: its inner border turns maroon and goes over every other border, with a
 // light maroon fill (no glow at all). Zoomed in, the thick outer outline goes away. Each perk's level sits in a small box
 // outside the picture with a line to the perk; the boxes are placed once per tree (beside the picture's edge at that height,
@@ -146,6 +151,7 @@ namespace FlipPerkTree {
 				double                   lx = 0.0, ly = 0.0;   // its level label on the tree page
 				int                      side = 1;             // the label's side (1 right, -1 left)
 				double                   bx = 0.0, by = 0.0;   // v25 art trees: its level box's middle (placed once, PlaceBoxes)
+				double                   dx = 0.0, dy = 0.0;   // v26 art trees: a dot inside the perk (page units), where its line starts
 				int                      rank = -1;            // art trees: this rank only (0 = the first); -1 = all ranks
 				int                      art = -1;             // art trees: its section index
 			};
@@ -720,6 +726,7 @@ namespace FlipPerkTree {
 			// a dark box (the card back's brown), light number, thicker line, its name beside the box; the ones it opens: a light
 			// box, dark number (reddish while the skill is below it), thin line. Box border = line colour. Nothing else shows.
 			constexpr double  kBoxW = 64.0, kBoxH = 26.0, kBoxGap = 16.0, kBoxStep = 6.0;
+			constexpr double  kPageL = 60.0, kPageR = 1860.0, kPageT = 150.0, kPageB = 968.0;   // v26: the boxes stay inside these
 			std::vector<double> g_lbA;    // v25 (user): each box's fade (0..1); the last one is the name
 			std::vector<char>   g_lbOn;   // ... and whether it should be up
 			std::string         LbPath(int k) { return k < static_cast<int>(g_defs.size()) ? "_root.pageTree.lv.q" + std::to_string(k) : "_root.pageTree.lv.nm"; }
@@ -742,7 +749,7 @@ namespace FlipPerkTree {
 						std::string       name = Name(i.next ? i.next : i.first);
 						if (i.ranks > 1) name += " (" + std::to_string(i.owned) + "/" + std::to_string(i.ranks) + ")";
 						const std::string n = "_root.pageTree.lv.nm";
-						const double      w = 300.0, x0 = d.bx + (left ? -(kBoxW / 2 + 8.0) - w : kBoxW / 2 + 8.0);
+						const double      w = 300.0, x0 = std::clamp(d.bx + (left ? -(kBoxW / 2 + 8.0) - w : kBoxW / 2 + 8.0), kPageL, kPageR - w);
 						Set(a_mv, n + ".tx.htmlText", std::string("<p align='") + (left ? "right" : "left") + "'><font size='20' color='#3C2816'>" + name + "</font></p>");
 						SetNum(a_mv, n + "._x", x0);
 						SetNum(a_mv, n + "._y", d.by - (2.0 + 0.55 * 20.0));
@@ -763,9 +770,21 @@ namespace FlipPerkTree {
 						for (double x : a_args) v.emplace_back(x);
 						c.Invoke(a_f, nullptr, v.data(), v.size());
 					};
+					// v26 (user): from a dot inside the perk to the box's corner that faces it - the top corner when the line runs
+					// down to the box, the bottom one when it runs up, the side's middle when the perk is level with the box
+					const double ax = d.dx - d.bx, ay = d.dy - d.by;
+					const double ey = ay < -kBoxH / 2 ? -kBoxH / 2 : (ay > kBoxH / 2 ? kBoxH / 2 : 0.0);
 					call("lineStyle", { main ? 2.0 : 1.0, static_cast<double>(0x2A1A0C), 100.0 });
-					call("moveTo", { d.lx - d.bx, d.ly - d.by });
-					call("lineTo", { nx, 0.0 });
+					call("moveTo", { ax, ay });
+					call("lineTo", { nx, ey });
+					call("lineStyle", {});
+					call("beginFill", { static_cast<double>(0x2A1A0C), 100.0 });
+					{
+						const double rr = main ? 3.4 : 2.6;
+						call("moveTo", { ax + rr, ay });
+						for (int a = 1; a <= 12; ++a) call("lineTo", { ax + rr * std::cos(a * 3.14159265 / 6.0), ay + rr * std::sin(a * 3.14159265 / 6.0) });
+					}
+					c.Invoke("endFill", nullptr, nullptr, 0);
 					call("lineStyle", { 1.0, static_cast<double>(0x2A1A0C), 100.0 });
 					call("beginFill", { static_cast<double>(main ? 0x3A2614 : 0xE9DBB8), 100.0 });
 					call("moveTo", { -kBoxW / 2, -kBoxH / 2 });
@@ -820,6 +839,14 @@ namespace FlipPerkTree {
 								}
 						const double ex = std::abs(edge) < 1e17 ? pageX(edge) : d.lx;
 						d.bx = (side < 0 ? (std::min)(ex, d.lx) : (std::max)(ex, d.lx)) + side * (kBoxGap + kBoxW / 2);
+						d.bx = std::clamp(d.bx, kPageL + kBoxW / 2, kPageR - kBoxW / 2);   // v26: inside the page
+					}
+					// v26 (user: boxes ran off the page): a stack that runs past the bottom moves up as a whole, never above the top
+					if (!ks.empty()) {
+						const double over = g_defs[ks.back()].by + kBoxH / 2 - kPageB, room = g_defs[ks.front()].by - kBoxH / 2 - kPageT;
+						const double up = (std::min)((std::max)(0.0, over), (std::max)(0.0, room));
+						for (const int k : ks) g_defs[k].by -= up;
+						for (const int k : ks) g_defs[k].by = std::clamp(g_defs[k].by, kPageT + kBoxH / 2, kPageB - kBoxH / 2);
 					}
 				}
 			}
@@ -1128,6 +1155,31 @@ namespace FlipPerkTree {
 					nm.SetMember("_alpha", RE::GFxValue(0.0));
 				}
 			}
+			// v26: the skill level one rank of a perk needs (0: none), learned or not
+			float ReqOf(RE::BGSPerk* a_first, int a_rank) {
+				RE::BGSPerk* p = a_first;
+				for (int n = 0; n < a_rank && p; ++n) p = p->nextPerk;
+				if (!p) return 0.f;
+				for (auto* c = p->perkConditions.head; c; c = c->next)
+					if (c->data.functionData.function.get() == RE::FUNCTION_DATA::FunctionID::kGetBaseActorValue &&
+						reinterpret_cast<std::uintptr_t>(c->data.functionData.params[0]) == g_tree)
+						return c->data.comparisonValue.f;
+				return 0.f;
+			}
+			// v26: a point well inside section j (the hover-map cell of that section nearest its middle), in art units
+			std::pair<double, double> InsideOf(const ArtTree& t, int j) {
+				const auto& s = t.secs[j];
+				if (t.hit.empty() || t.cell <= 0) return { s.mx, s.my };
+				const double cx = s.mx / t.cell, cy = s.my / t.cell;
+				double best = 1e18, bx = s.mx, by = s.my;
+				for (int y = 0; y < t.hh; ++y)
+					for (int x = 0; x < t.hw; ++x)
+						if (t.hit[static_cast<std::size_t>(y) * t.hw + x] == j + 1) {
+							const double d = (x + 0.5 - cx) * (x + 0.5 - cx) + (y + 0.5 - cy) * (y + 0.5 - cy);
+							if (d < best) best = d, bx = (x + 0.5) * t.cell, by = (y + 0.5) * t.cell;
+						}
+				return { bx, by };
+			}
 			void BuildTree(RE::GFxMovieView* a_mv) {
 				g_defs.clear();
 				g_lines.clear();
@@ -1141,20 +1193,48 @@ namespace FlipPerkTree {
 				SetBool(a_mv, "_root.pageTree.sw2._visible", IsArt(g_tree));
 				if (const auto* t = Art(g_tree)) {   // v16: an art tree, one section per perk rank
 					BuildArt(a_mv, g_tree);
+					// v26 (user: "the very bottom of the tree should be level 0 perk or level 1 perk, and then it should go
+					// upward... every single tree"): the ranks are dealt to the pictures by the level they need, the lowest
+					// at the bottom of the picture and upward from there (same level: lower picture first)
+					struct Pk
+					{
+						RE::BGSPerk* first;
+						int          rank;
+						float        req;
+						double       y;
+					};
+					std::vector<Pk>  pk;
+					std::vector<int> order;
 					for (int j = 0; j < static_cast<int>(t->secs.size()); ++j) {
 						const auto& s = t->secs[j];
 						auto*       f = RE::TESDataHandler::GetSingleton()->LookupForm(s.id, s.plugin);
-						Def         d{ f ? f->As<RE::BGSPerk>() : nullptr, { "sw2.art.p" + std::to_string(j), "sw2.art.ed.e" + std::to_string(j) }, "",
-							g_artX + s.mx * g_artK, 10.0 + s.my * g_artK };
-						if (!d.first) {
+						auto*       perk = f ? f->As<RE::BGSPerk>() : nullptr;
+						if (!perk) {
 							logger::warn("FlipPerkBook: art section {} ({:X}~{}) is no perk", s.key, s.id, s.plugin);
 							continue;
 						}
-						d.rank = s.rank;
+						pk.push_back({ perk, s.rank, ReqOf(perk, s.rank), s.my });
+						order.push_back(j);
+					}
+					std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return t->secs[a].my > t->secs[b].my; });
+					std::stable_sort(pk.begin(), pk.end(), [](const Pk& a, const Pk& b) {
+						if (a.req != b.req) return a.req < b.req;
+						if (a.first == b.first) return a.rank < b.rank;
+						return a.y > b.y;
+					});
+					for (std::size_t i = 0; i < order.size(); ++i) {
+						const int   j = order[i];
+						const auto& s = t->secs[j];
+						Def         d{ pk[i].first, { "sw2.art.p" + std::to_string(j), "sw2.art.ed.e" + std::to_string(j) }, "",
+							g_artX + s.mx * g_artK, 10.0 + s.my * g_artK };
+						d.rank = pk[i].rank;
 						d.art = j;
 						d.lx = kSX + (g_artX + s.lx * g_artK) * kSC;
 						d.ly = kSY + d.ay * kSC;
 						d.side = s.side;
+						const auto [ix, iy] = InsideOf(*t, j);
+						d.dx = kSX + (g_artX + ix * g_artK) * kSC;
+						d.dy = kSY + (10.0 + iy * g_artK) * kSC;
 						g_defs.push_back(std::move(d));
 					}
 					MakeLabels(a_mv);
@@ -2169,8 +2249,8 @@ namespace FlipPerkTree {
 					}
 				}
 				if (g_page == 1 && IsArt(g_tree)) LabelFade(a_mv, dt);   // v25: the level boxes fade in / out
-				if (g_page == 1 && g_olShown != (g_zoomDef < 0) && IsArt(g_tree)) {   // v25: zoomed in, the thick outer outline goes away
-					g_olShown = g_zoomDef < 0;
+				if (g_page == 1 && !g_olShown && IsArt(g_tree)) {   // v26 (user): the jagged outer outline shows at all times (v25 hid it zoomed in)
+					g_olShown = true;
 					SetBool(a_mv, "_root.pageTree.sw2.art.ol._visible", g_olShown);
 				}
 				if (g_page == 1) {   // the caption and the prompt fade in after a change
@@ -2456,12 +2536,59 @@ namespace FlipPerkTree {
 			// another tree): the book opens only once the skills menu says it shows the 18 skills; until then (a frame or two)
 			// it is checked again every frame, and after 0.6 s of not knowing it opens anyway
 			double g_statsAt = 0.0;
+			// v26 (user: "the Destiny perk tree entering animation still has that weird see-through at the start"): the game's
+			// skills menu pans the camera up into the sky as it opens; for the other trees (the book stays away) a black curtain
+			// in the menu's own movie covers that - held 0.45 s from the opening, then faded out in 0.3 s
+			double g_curtainAt = -1.0;
+			void   CurtainTick() {
+				auto* ui = RE::UI::GetSingleton();
+				auto  m = ui ? ui->GetMenu(RE::StatsMenu::MENU_NAME) : nullptr;
+				auto* mv = m ? m->uiMovie.get() : nullptr;
+				if (!mv || g_curtainAt < 0.0) {
+					g_curtainAt = -1.0;
+					return;
+				}
+				RE::GFxValue c;
+				if (!mv->GetVariable(&c, "_root.flipCurtain") || !c.IsDisplayObject()) {
+					RE::GFxValue root, a[2]{ RE::GFxValue("flipCurtain"), RE::GFxValue(99990.0) };
+					if (!mv->GetVariable(&root, "_root") || !root.IsDisplayObject()) return;
+					root.Invoke("createEmptyMovieClip", &c, a, 2);
+					if (!c.IsDisplayObject()) {
+						g_curtainAt = -1.0;
+						return;
+					}
+					const auto   r = mv->GetVisibleFrameRect();
+					RE::GFxValue f[2]{ RE::GFxValue(0.0), RE::GFxValue(100.0) };
+					c.Invoke("beginFill", nullptr, f, 2);
+					const double xs[5] = { r.left - 20.0, r.right + 20.0, r.right + 20.0, r.left - 20.0, r.left - 20.0 },
+								 ys[5] = { r.top - 20.0, r.top - 20.0, r.bottom + 20.0, r.bottom + 20.0, r.top - 20.0 };
+					for (int i = 0; i < 5; ++i) {
+						RE::GFxValue p[2]{ RE::GFxValue(xs[i]), RE::GFxValue(ys[i]) };
+						c.Invoke(i ? "lineTo" : "moveTo", nullptr, p, 2);
+					}
+					c.Invoke("endFill", nullptr, nullptr, 0);
+				}
+				const double t = Now() - g_curtainAt, al = t < 0.45 ? 100.0 : (std::max)(0.0, 100.0 * (1.0 - (t - 0.45) / 0.3));
+				c.SetMember("_alpha", RE::GFxValue(al));
+				if (al <= 0.0) {
+					c.Invoke("removeMovieClip", nullptr, nullptr, 0);
+					g_curtainAt = -1.0;
+					return;
+				}
+				if (auto* tk = SKSE::GetTaskInterface()) tk->AddUITask([] { CurtainTick(); });
+			}
+			void Curtain() {
+				if (g_curtainAt >= 0.0 || Now() - g_statsAt > 0.6) return;   // (only while the menu is still opening)
+				g_curtainAt = g_statsAt;
+				if (auto* tk = SKSE::GetTaskInterface()) tk->AddUITask([] { CurtainTick(); });
+			}
 			void   Decide() {
 				auto* ui = RE::UI::GetSingleton();
 				if (!ui || !ui->IsMenuOpen(RE::StatsMenu::MENU_NAME) || g_open || g_want || g_suppress) return;
 				const int kind = StatsKind();
 				if (kind == 0) {
 					g_suppress = true;
+					Curtain();   // v26
 					logger::info("FlipPerkBook: a perk menu of other trees - the book stays away");
 				} else if (kind == 1 || Now() - g_statsAt > 0.6) {
 					if (kind < 0) logger::info("FlipPerkBook: the skills menu didn't say its trees - opening the book anyway");
@@ -2509,6 +2636,7 @@ namespace FlipPerkTree {
 				}
 				if (!g_suppress && StatsKind() == 0) {   // v22: known only now: not the 18 skills - give the menu back
 					g_suppress = true;
+					Curtain();   // v26
 					logger::info("FlipPerkBook: a perk menu of other trees - the book stays away");
 					if (g_open) Hide();
 					return;

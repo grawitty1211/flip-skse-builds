@@ -1524,21 +1524,14 @@ namespace FlipStatsHud {
 					slot->local.translate = RE::NiPoint3(r * std::sin(a), r * std::cos(a), 0.0f);
 					const int tier = std::clamp(static_cast<int>(std::floor((pc.val - 100.0) / (2000.0 / 7.0))), 0, 6);
 					const std::uint32_t col = pc.brk ? static_cast<std::uint32_t>(Settings::GetSingleton()->ED_Color_Broken) : kTier[tier];
-					double v = pc.val;
-					while (v > 100.0) v -= 100.0;
-					const int fill = static_cast<int>(std::lround(std::clamp(v / 100.0, 0.0, 1.0) * 8.0));
 					const int cell = IconIdx(pc.label);
-					const std::string key = std::format("{}|{}|{}", cell, fill, col);
+					const std::string key = std::format("{}|{}", cell, col);
 					auto& last = a_g.txt[std::format("DU_{}", i)];
 					if (last == key) continue;
 					last = key;
-					Cell(N(a_g, std::format("DU_{}_B", i)), cell);
-					for (int k = 0; k < 8; ++k) {
-						auto* st = N(a_g, std::format("DU_{}_F_{}", i, k));
-						Vis(st, k < fill);
-						Cell(st, cell);
-						Tint(st, col);
-					}
+					auto* ic = N(a_g, std::format("DU_{}_I", i));  // Dec 12i: one icon per piece, its condition as the tint
+					Cell(ic, cell);
+					Tint(ic, col);
 				}
 				for (int i = 0; i < kRes; ++i) Text(a_g, std::format("RS_{}_c", i), 5, std::format("{:.0f}{}", sn.res[i], kResist[i].pct ? "%" : ""), 0.7f, 2, -0.62f);
 				Text(a_g, "GD_c", 7, std::to_string(sn.gold), 0.75f, 0, 0.65f);

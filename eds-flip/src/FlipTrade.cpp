@@ -1,8 +1,8 @@
 // FLIP Dec 11 (user): turn-in odd jobs, one list per kind of vendor. Every vendor of a kind shows the SAME 5 wanted items
-// this week (one of them pays BonusMult); selling an item to any of them takes it off that kind's list for everyone until
-// the list rolls again 7 days after it was made. Each sale takes at most Max of it (what you carry, minus what you bought).
-//   0 fish -> food vendors        1 hunting trophies -> general goods stores (with that hold's hunting permit)
-//   2 smithing goods -> smiths     3 drink -> innkeepers         4 arrows and firewood -> fletchers
+// this week (one of them pays BonusMult); the list rolls again 7 days after it was made (Dec 13: a sold line stays on it,
+// so you can bring more). Each sale takes at most Max of it (what you carry, minus what you bought).
+//   0 fish -> innkeepers (Dec 13)  1 hunting trophies -> named general stores (with that hold's hunting permit)
+//   2 smithing goods -> smiths     3 drink -> food stalls (Dec 13)  4 arrows and firewood -> fletchers
 //   5 horse feed -> stable masters 6 cloth and furs -> tailors   7 ingredients -> apothecaries
 // FLIP - Odd Jobs.esp, kind c at base B = 0xC00 + 0x40 c: GLOB B Vendor (1 = the NPC you look at / talk to is one),
 // B+1 Ok (trophies: you hold the hold's permit), B+2..6 Slot0-4 (0 none on you, 1 you carry it, 2 gone / empty: hidden),
@@ -137,7 +137,6 @@ namespace FlipTrade {
 			if (static_cast<int>(idx.size()) > c.kinds) idx.resize(c.kinds);
 			return idx;
 		}
-		bool Sold(const Cat& c, int i) { return (static_cast<int>(c.sold->value) >> i) & 1; }
 
 		int KindOf(RE::Actor* a) {
 			for (int k : g_order)
@@ -153,7 +152,7 @@ namespace FlipTrade {
 			if (c.ok) c.ok->value = !c.permit || PermitOK(a) ? 1.f : 0.f;
 			const auto w = Week(c);
 			for (int i = 0; i < kSlots; ++i) {
-				const bool there = i < static_cast<int>(w.size()) && !Sold(c, i);
+				const bool there = i < static_cast<int>(w.size());  // Dec 13 (user): a sold line stays - bring more any time
 				if (c.topics[i]) {
 					const std::string t = there ? Name(c.pool[w[i]].id) + (i == 0 ? std::format(" [Hot x{}]", static_cast<int>(c.bonus)) : "") : "-";
 					c.topics[i]->fullName = t.c_str();
@@ -229,7 +228,7 @@ namespace FlipTrade {
 			auto& c = g_cats[a_cat];
 			if (KindOf(npc) != c.idx || (c.permit && !PermitOK(npc))) return;
 			const auto w = Week(c);
-			if (a_slot >= static_cast<int>(w.size()) || Sold(c, a_slot)) return;
+			if (a_slot >= static_cast<int>(w.size())) return;
 			const auto& it = c.pool[w[a_slot]];
 			auto* obj = RE::TESForm::LookupByID<RE::TESBoundObject>(it.id);
 			const auto n = (std::min)(Sellable(c, it.id), it.max);
@@ -244,7 +243,6 @@ namespace FlipTrade {
 				pc->AddObjectToContainer(g_gold, nullptr, gold, nullptr);
 				GoldSound();
 			}
-			c.sold->value = static_cast<float>(static_cast<int>(c.sold->value) | (1 << a_slot));
 			RE::DebugNotification(std::format("Sold {} {} for {} gold.", n, Name(it.id), gold).c_str());
 			logger::info("FlipTrade: kind {} sold {} x{} to {} for {}", c.idx, Name(it.id), n, npc->GetName(), gold);
 			Refresh(c, npc, c.idx);

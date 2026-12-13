@@ -358,7 +358,15 @@ namespace FlipShot {
 	}
 
 	bool Ready() {
-		if (Journal()) return g_ready();
+		// the first save of a session still takes its picture the normal way: the save code reads the picture's buffer,
+		// so it must have been filled once (safety; one hitch per launch at most)
+		static bool s_had = false;
+		if (Journal() || !s_had) {
+			const bool r = g_ready();
+			s_had = s_had || r;
+			if (r && !Journal()) Watch();
+			return r;
+		}
 		Watch();
 		return true;
 	}

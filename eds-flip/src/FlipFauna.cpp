@@ -235,8 +235,8 @@ namespace FlipHunt {
 			static Sink* Get() { static Sink s; return &s; }
 			RE::BSEventNotifyControl ProcessEvent(const RE::TESHitEvent* e, RE::BSTEventSource<RE::TESHitEvent>*) override {
 				if (!e || !e->cause || !e->cause->IsPlayerRef() || !e->target) return RE::BSEventNotifyControl::kContinue;
-				auto* src = e->source ? RE::TESForm::LookupByID(e->source) : nullptr;
-				if (!src || !src->Is(RE::FormType::Weapon)) return RE::BSEventNotifyControl::kContinue;  // spells (our slow too) don't count
+				// Dec 13 (user): any damage of yours counts (weapons, arrows, spells); only our own slow spell doesn't
+				if (g_slow && e->source == g_slow->GetFormID()) return RE::BSEventNotifyControl::kContinue;
 				auto* a = e->target->As<RE::Actor>();
 				if (!a || a->IsDead() || a->IsPlayerTeammate()) return RE::BSEventNotifyControl::kContinue;
 				const auto h = a->GetHandle();
@@ -250,7 +250,7 @@ namespace FlipHunt {
 					std::thread([h] {
 						std::this_thread::sleep_for(std::chrono::milliseconds(300));
 						Nudge(h);
-						std::this_thread::sleep_for(std::chrono::milliseconds(10300));
+						std::this_thread::sleep_for(std::chrono::milliseconds(4000));   // Dec 13: the slow lasts 4 s (FLIP_HunterSlow)
 						Nudge(h);
 					}).detach();
 				});

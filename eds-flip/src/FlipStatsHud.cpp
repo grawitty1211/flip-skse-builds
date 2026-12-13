@@ -2077,9 +2077,30 @@ namespace FlipStatsHud {
 					*lit->emissiveColor = RE::NiColor(r, g, b);
 				}
 			}
+			// Dec 13 p2b (user screenshot: page 2 showed no text and every bar full): the nif loader shares one lit material
+			// between look-alike quads, so a glyph's / bar's UV slide went to all of them. Each such quad gets its own copy
+			// (the engine's own way: a new material, then SetMaterial(.., true) + SetupGeometry).
+			int Unique(Group& a_g, std::string_view a_prefix) {
+				int n = 0;
+				for (auto& [nm, o] : a_g.n) {
+					auto* g = o && std::string_view(nm).starts_with(a_prefix) ? o->AsGeometry() : nullptr;
+					auto* p = g ? Prop(o) : nullptr;
+					auto* m = p ? p->material : nullptr;
+					auto* c = m ? m->Create() : nullptr;
+					if (!c) continue;
+					c->CopyMembers(m);
+					p->SetMaterial(c, true);
+					p->SetupGeometry(g);
+					p->FinishSetupGeometry(g);
+					c->~BSShaderMaterial();
+					RE::free(c);
+					++n;
+				}
+				return n;
+			}
 			void Cell(RE::NiAVObject* a_o, int a_cell) {  // atlases are 16 x 8 cells
 				auto* p = Prop(a_o);
-				if (p && p->material) p->material->texCoordOffset[0] = RE::NiPoint2(static_cast<float>(a_cell % 16) / 16.0f, static_cast<float>(a_cell / 16) / 8.0f);
+				if (p && p->material) p->material->texCoordOffset[0] = p->material->texCoordOffset[1] = RE::NiPoint2(static_cast<float>(a_cell % 16) / 16.0f, static_cast<float>(a_cell / 16) / 8.0f);
 			}
 			void Ring(Group& a_g, int a_i, const char* a_id, float a_frac) {
 				const int k = static_cast<int>(std::lround(std::clamp(a_frac, 0.0f, 1.0f) * kSeg));
@@ -2353,6 +2374,7 @@ namespace FlipStatsHud {
 					g_at[a_k][a_v].reset(nd);
 					Index(g_g[a_k][a_v], o);
 					logger::info("FlipStatsHud 3D: piece {} hung in {} person on {} ({} named nodes)", a_k, a_v ? "first" : "third", nd->name.c_str(), g_g[a_k][a_v].n.size());
+					if (a_k == 0) logger::info("FlipStatsHud 3D: page 2 - {} quads got their own material", Unique(g_g[a_k][a_v], "P2_"));
 				}
 				o->SetAppCulled(false);
 				return o;
@@ -2431,7 +2453,7 @@ namespace FlipStatsHud {
 			void Bar(RE::NiAVObject* a_o, float a_f) {  // a_f < 0: hidden
 				Vis(a_o, a_f >= 0.0f);
 				auto* p = a_f >= 0.0f ? Prop(a_o) : nullptr;
-				if (p && p->material) p->material->texCoordOffset[0] = RE::NiPoint2(0.5f - 0.5f * std::clamp(a_f, 0.0f, 1.0f), 0.0f);
+				if (p && p->material) p->material->texCoordOffset[0] = p->material->texCoordOffset[1] = RE::NiPoint2(0.5f - 0.5f * std::clamp(a_f, 0.0f, 1.0f), 0.0f);
 			}
 			struct Row {
 				std::string name, val, sub;

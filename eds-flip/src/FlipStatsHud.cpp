@@ -2153,7 +2153,7 @@ namespace FlipStatsHud {
 			// m = -) and one is shown; nothing changes a material at run time (Text() slid each glyph's UVs, and the engine can share
 			// one material between look-alike quads). Right-aligned: the text ends at a_xEnd.
 			void Tiles(Group& a_g, const std::string& a_prefix, int a_n, std::string a_s, float a_h, float a_xEnd, int a_align = 2) {
-				std::erase_if(a_s, [](char c) { return !((c >= '0' && c <= '9') || c == '%' || c == '-'); });
+				std::erase_if(a_s, [](char c) { return !((c >= '0' && c <= '9') || c == '%' || c == '-' || c == '.' || c == 'k' || c == 'M'); });  // Dec 13 v10: . k M for the gold amount
 				if (static_cast<int>(a_s.size()) > a_n) a_s = a_s.substr(a_s.size() - a_n);
 				auto& last = a_g.txt[a_prefix];
 				if (last == a_s && !last.empty()) return;
@@ -2169,7 +2169,7 @@ namespace FlipStatsHud {
 					if (!on) continue;
 					const char c = a_s[k];
 					o->local.translate.x = x;
-					const std::string want = std::format("{}_{}_{}", a_prefix, k, c == '%' ? 'p' : c == '-' ? 'm' : c);
+					const std::string want = std::format("{}_{}_{}", a_prefix, k, c == '%' ? 'p' : c == '-' ? 'm' : c == '.' ? 'd' : c);
 					if (auto* nd = o->AsNode())
 						for (auto& ch : nd->GetChildren())
 							if (ch) Vis(ch.get(), want == ch->name.c_str());
@@ -2187,6 +2187,100 @@ namespace FlipStatsHud {
 				const RE::ActorValue pen = a_av == RE::ActorValue::kHealth ? RE::ActorValue::kVariable04 : a_av == RE::ActorValue::kStamina ? RE::ActorValue::kVariable02 : RE::ActorValue::kVariable03;
 				const float mx = o->GetPermanentActorValue(a_av) + pc->GetActorValueModifier(RE::ACTOR_VALUE_MODIFIER::kTemporary, a_av) + std::max(0.0f, o->GetActorValue(pen));
 				return mx > 0.0f ? std::clamp(o->GetActorValue(a_av) / mx, 0.0f, 1.0f) : 0.0f;
+			}
+			// Dec 13 v10 (user's changes.psd): side cards - an icon's black outline + 10 fill strips from the bottom, tan (_0_j) or
+			// red (_1_j); hunger / thirst fill as you are fed / watered (red at a quarter or less), the pack fills as you carry
+			// more (red over the limit)
+			void FillIcon(Group& a_g, const char* a_id, float a_frac, bool a_red) {
+				const int seg = a_frac <= 0.0f ? 0 : std::clamp(static_cast<int>(std::lround(a_frac * 10.0f)), 1, 10);
+				const std::string key = std::format("{}{}", seg, a_red ? 'r' : 't');
+				auto& last = a_g.txt[a_id];
+				if (last == key) return;
+				last = key;
+				for (int j = 0; j < 10; ++j) {
+					Vis(N(a_g, std::format("{}_0_{}", a_id, j)), !a_red && j < seg);
+					Vis(N(a_g, std::format("{}_1_{}", a_id, j)), a_red && j < seg);
+				}
+			}
+			std::string GoldStr(std::int32_t a_g) {  // never more than 5 characters: 845, 12.4k, 456k, 1.2M
+				if (a_g < 1000) return std::to_string(std::max(a_g, 0));
+				if (a_g < 100000) {
+					auto s = std::format("{:.1f}k", a_g / 1000.0);
+					if (s.ends_with(".0k")) s.erase(s.size() - 3, 2);
+					return s;
+				}
+				if (a_g < 1000000) return std::format("{}k", a_g / 1000);
+				auto s = std::format("{:.1f}M", std::min(a_g / 1000000.0, 99.9));
+				if (s.ends_with(".0M")) s.erase(s.size() - 3, 2);
+				return s;
+			}
+			float NeedFill(RE::FormID a_val, RE::FormID a_max, const char* a_file, float a_defMax) {  // 1 = full / watered, -1 = no mod
+				auto* dh = RE::TESDataHandler::GetSingleton();
+				auto* v = dh ? dh->LookupForm<RE::TESGlobal>(a_val, a_file) : nullptr;
+				auto* m = dh ? dh->LookupForm<RE::TESGlobal>(a_max, a_file) : nullptr;
+				const float mx = m && m->value > 0.0f ? m->value : a_defMax;
+				return v ? std::clamp(1.0f - v->value / mx, 0.0f, 1.0f) : -1.0f;
+			}
+			void Sides(Group& a_g, const Snap& a_sn) {
+				const float hu = NeedFill(0x81A, 0x80C, "ccQDRSSE001-SurvivalMode.esl", 468.0f);   // Survival Mode hunger (0 = full)
+				const float th = NeedFill(0x800, 0x802, "DVSsurvivaltweaks.esp", 600.0f);          // DVS thirst (0 = full)
+				FillIcon(a_g, "NH", hu, hu >= 0.0f && hu <= 0.25f);
+				FillIcon(a_g, "NT", th, th >= 0.0f && th <= 0.25f);
+				const float wf = a_sn.carry > 0.0f ? a_sn.weight / a_sn.carry : 0.0f;
+				FillIcon(a_g, "WT", std::min(wf, 1.0f), wf > 1.0f);
+				Tiles(a_g, "GD_c", 5, GoldStr(a_sn.gold), 0.85f, 0.0f, 1);
+			}
+			// the level's XP progress (0..1)
+			float XpFrac() {
+				auto* pc = PC();
+				auto* sk = pc ? pc->GetInfoRuntimeData().skills : nullptr;
+				auto* d = sk ? sk->data : nullptr;
+				return d && d->levelThreshold > 0.0f ? std::clamp(d->xp / d->levelThreshold, 0.0f, 1.0f) : 0.0f;
+			}
+			// Adrenaline Gate: seconds left before it is ready again = AG_PlayerAlias's own Rest (read from the script, so
+			// whatever speeds it up - Second Chance - is in it); -1 = not found
+			float AdrenalineRest() {
+				static RE::BGSRefAlias* alias = nullptr;
+				static bool tried = false;
+				if (!tried) {
+					tried = true;
+					auto* q = RE::TESDataHandler::GetSingleton()->LookupForm<RE::TESQuest>(0x800, "Adrenaline Gate.esp");
+					if (q && !q->aliases.empty() && q->aliases[0] && q->aliases[0]->GetVMTypeID() == RE::BGSRefAlias::VMTYPEID) alias = static_cast<RE::BGSRefAlias*>(q->aliases[0]);
+					logger::info("FlipStatsHud: adrenaline arc {}", alias ? "reads AG_PlayerAlias.Rest" : "off (Adrenaline Gate's alias not found)");
+				}
+				auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
+				auto* pol = vm ? vm->GetObjectHandlePolicy() : nullptr;
+				if (!alias || !pol) return -1.0f;
+				RE::BSTSmartPointer<RE::BSScript::Object> obj;
+				if (!vm->FindBoundObject(pol->GetHandleForObject(RE::BGSRefAlias::VMTYPEID, alias), "AG_PlayerAlias", obj) || !obj) return -1.0f;
+				auto* ti = obj->GetTypeInfo();
+				auto* it = ti ? ti->GetVariableIter() : nullptr;
+				if (!it) return -1.0f;
+				for (std::uint32_t i = 0; i < ti->GetNumVariables(); ++i)  // AG_PlayerAlias extends ReferenceAlias (no variables of its own): index = i
+					if (_stricmp(it[i].name.c_str(), "Rest") == 0) return obj->variables[i].IsFloat() ? obj->variables[i].GetFloat() : -1.0f;
+				return -1.0f;
+			}
+			// the arc right of the health ring: gold while ready; during the cooldown a grey arc fills from the bottom up
+			void Adrenaline(Group& a_g) {
+				static float restMax = 180.0f;
+				const float rest = AdrenalineRest();
+				int k;
+				if (rest < 0.0f) k = -1;
+				else if (rest <= 0.0f) {
+					k = 100;
+					restMax = 180.0f;
+				} else {
+					restMax = std::max(restMax, rest);
+					k = std::clamp(static_cast<int>(std::lround((1.0f - rest / restMax) * 18.0f)), 0, 18);
+				}
+				const std::string key = std::to_string(k);
+				auto& last = a_g.txt["R_A"];
+				if (last == key) return;
+				last = key;
+				for (int i = 0; i < 18; ++i) {
+					Vis(N(a_g, std::format("R_A_g_{:02}", i)), k == 100);
+					Vis(N(a_g, std::format("R_A_c_{:02}", i)), k >= 0 && k < 100 && i < k);
+				}
 			}
 			void Extras(Group& a_g) {  // icons + numbers round the rings, from the 4-a-second snapshot
 				Snap sn;
@@ -2233,6 +2327,7 @@ namespace FlipStatsHud {
 						}
 				}
 				for (int i = 0; i < kRes; ++i) Tiles(a_g, std::format("RS_{}_c", i), 4, std::format("{:.0f}", sn.res[i]), 1.05f, 0.0f, 1);  // Dec 13 v9: small numbers centred above their icons, no % (tiles like the level)
+				Sides(a_g, sn);  // Dec 13 v10
 			}
 
 			// ---- Dec 12m: our own models, hung on the skeleton --------------------------------------------------------
@@ -2462,10 +2557,12 @@ namespace FlipStatsHud {
 								Ring(g, 0, "R_H", TruePct(RE::ActorValue::kHealth));
 								Ring(g, 1, "R_S", TruePct(RE::ActorValue::kStamina));
 								Ring(g, 2, "R_M", TruePct(RE::ActorValue::kMagicka));
+								Ring(g, 3, "R_X", XpFrac());  // Dec 13 v10: XP ring inside the plate
+								Adrenaline(g);
 								Extras(g);
 							}
 							const std::string lv = D(std::clamp<int>(pc->GetLevel(), 1, 999));
-							Line(g, 0, { { "LV_a", lv.substr(0, 1), 0.02f }, { "LV_b", lv.size() > 1 ? lv.substr(1, 1) : "", 0.02f }, { "LV_c", lv.size() > 2 ? lv.substr(2, 1) : "", 0.0f } }, 1.9f);  // Dec 13 v9: smaller, on the round plate
+							Line(g, 0, { { "LV_a", lv.substr(0, 1), 0.02f }, { "LV_b", lv.size() > 1 ? lv.substr(1, 1) : "", 0.02f }, { "LV_c", lv.size() > 2 ? lv.substr(2, 1) : "", 0.0f } }, 1.7f);  // Dec 13 v9: smaller, on the round plate; v10 1.7 (smaller plate)
 							// Dec 13 v9 (user): the shout cooldown line between the gear and the resistances - full right after a shout, both
 							// halves collapse into the centre as the cooldown runs out (black outline always there)
 							static float shoutMax = 0.0f;

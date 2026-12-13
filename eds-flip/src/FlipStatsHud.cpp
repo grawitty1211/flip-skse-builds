@@ -60,7 +60,8 @@
 
 float FlipTorchFuel();                                                    // FlipTorch.cpp: what's left of the held torch / compass, -1 none
 std::vector<std::pair<std::string, double>> FlipDurabilityIcons();       // DurabilityMenu.cpp: icon label + health (0-100+) per worn piece
-void FlipAudioMuffle(float a_cutoffHz, float a_gain);                     // FlipAudio.cpp
+void FlipAudioMuffle(float a_cutoffHz, float a_gain);
+void FlipAudioRing(float a_level);  // FlipAudio.cpp (Dec 13: ear ringing)
 
 namespace FlipStatsHud {
 	namespace {
@@ -1244,22 +1245,33 @@ namespace FlipStatsHud {
 			RE::BGSSoundDescriptorForm *g_loop = nullptr, *g_draw = nullptr, *g_release = nullptr;
 			RE::BSSoundHandle g_h;
 			double g_t0 = 0.0;
-			void Once(RE::BGSSoundDescriptorForm* a_d) {  // Dec 12r: the healing spell's draw / release sounds too
+			// Dec 13 (user: no healing sound with the HUD open): the sounds followed nothing - placed once at the feet, the 3D
+			// cast loop barely reached the first-person camera, starting at 10 % volume; and the old "draw" sound is the spell's
+			// readied hum, a LOOP, so playing it once left it running. Now: the charge whoosh on the way up, the concentration
+			// loop riding the left hand (50 -> 100 % over 0.4 s), the release on the way down.
+			RE::NiAVObject* Hand() {
 				auto* pc = PC();
-				if (!pc || !a_d) return;
+				auto* root = pc ? pc->Get3D(true) : nullptr;
+				auto* n = root ? root->GetObjectByName("NPC L Hand [LHnd]") : nullptr;
+				return n ? n : (pc ? pc->Get3D() : nullptr);
+			}
+			bool Once(RE::BGSSoundDescriptorForm* a_d) {
+				if (!a_d) return false;
 				RE::BSSoundHandle h;
-				RE::BSAudioManager::GetSingleton()->BuildSoundDataFromDescriptor(h, a_d);
-				h.SetPosition(pc->GetPosition());
-				h.Play();
+				if (!RE::BSAudioManager::GetSingleton()->BuildSoundDataFromDescriptor(h, a_d)) return false;
+				if (auto* n = Hand()) h.SetObjectToFollow(n);
+				return h.Play();
 			}
 			void Start() {
 				auto* pc = PC();
 				if (!pc || !g_loop || g_h.IsValid()) return;
-				Once(g_draw);
-				RE::BSAudioManager::GetSingleton()->BuildSoundDataFromDescriptor(g_h, g_loop);
-				g_h.SetPosition(pc->GetPosition());
-				g_h.SetVolume(0.1f);
-				g_h.Play();
+				const bool charge = Once(g_draw);
+				const bool built = RE::BSAudioManager::GetSingleton()->BuildSoundDataFromDescriptor(g_h, g_loop);
+				if (auto* n = Hand()) g_h.SetObjectToFollow(n);
+				g_h.SetVolume(0.5f);
+				const bool played = g_h.Play();
+				static int logged = 0;
+				if (logged++ < 3) logger::info("FlipStatsHud: healing sound - charge {}, loop built {} playing {}", charge, built, played);
 				g_t0 = Now();
 			}
 			void Stop() {
@@ -1275,8 +1287,7 @@ namespace FlipStatsHud {
 					Stop();
 					return;
 				}
-				if (auto* pc = PC()) g_h.SetPosition(pc->GetPosition());
-				g_h.SetVolume(0.1f + 0.7f * static_cast<float>(std::clamp((a_now - g_t0) / 0.6, 0.0, 1.0)));
+				g_h.SetVolume(0.5f + 0.5f * static_cast<float>(std::clamp((a_now - g_t0) / 0.4, 0.0, 1.0)));
 			}
 		}
 		RE::ExtraDataList* WornList(RE::TESForm* a_form, RE::ExtraDataType a_type) {
@@ -1294,12 +1305,13 @@ namespace FlipStatsHud {
 		// Dec 12u v4: the hand HUD opens once the healing draw (0.73 s) is done; on release the card goes in (kCardIn), the rings
 		// close (kRingsIn), and only then the hand goes down
 		namespace Tab {
-			constexpr double kDrawDone = 0.85, kCardIn = 0.2, kRingsIn = 0.2;
+			constexpr double kDrawDone = 0.55, kCardIn = 0.2, kRingsIn = 0.2;  // Dec 13: 0.85 from the key -> 0.55 from the equip (user: ~2 s after the hand is up, cut it)
 			bool Shown();
 		}
 		bool g_closing = false;
 		double g_closeAt = 0.0;
 		int g_seq = 0;  // a new Raise cancels a restore still waiting
+		double g_eqAt = -1.0;  // Dec 13: when the sigil was seen in the hand (its healing draw starts then; the queued equip can lag)
 		// Dec 13 v4 (user: Tab hand stuck, both arms sheathing): the old left item coming back after Tab went through the swap
 		// interceptor (sigil in hand = no one-hand plan -> full sheathe + draw, or held back) - Tab's own equips now pass straight
 		std::atomic<RE::TESForm*> g_restoring{ nullptr };
@@ -1314,6 +1326,7 @@ namespace FlipStatsHud {
 				g_closing = false;
 				++g_seq;
 				g_upAt = Now() - Tab::kDrawDone;
+				g_eqAt = Now() - Tab::kDrawDone;
 				return;
 			}
 			++g_seq;
@@ -1323,6 +1336,7 @@ namespace FlipStatsHud {
 				if (g_prev && !g_mine) {  // raised again before the old piece came back: keep it up
 					g_mine = true;
 					g_upAt = Now();
+					g_eqAt = Now();
 					HandArt(true);
 					CastSnd::Start();
 				}
@@ -1339,6 +1353,7 @@ namespace FlipStatsHud {
 			RE::ActorEquipManager::GetSingleton()->EquipObject(pc, bo, nullptr, 1, nullptr, true, false, false, false);  // queued
 			g_mine = true;
 			g_upAt = Now();
+			g_eqAt = -1.0;
 			HandArt(true);
 			CastSnd::Start();
 		}
@@ -1418,6 +1433,11 @@ namespace FlipStatsHud {
 				else
 					Lower();
 			}
+			if (g_mine && g_eqAt < 0.0 && pc->GetEquippedObject(true) == RingItem()) {
+				g_eqAt = Now();
+				static int logged = 0;
+				if (logged++ < 5) logger::info("FlipStatsHud: Tab - sigil in hand {:.2f} s after the key", g_eqAt - g_upAt);
+			}
 			if (paused || !g_mine || Now() - g_upAt < 0.8) return;
 			if (pc->GetEquippedObject(true) != RingItem()) {  // user: another hotkey while held - that item stays, the glow goes
 				g_mine = false;
@@ -1430,12 +1450,16 @@ namespace FlipStatsHud {
 		}
 		namespace Tab {
 			bool Active() { return g_mine; }
-			double Open() { return g_mine && !g_closing ? Now() - g_upAt - kDrawDone : -1.0; }  // seconds since the HUD began opening
+			double Open() { return g_mine && !g_closing && g_eqAt >= 0.0 ? Now() - g_eqAt - kDrawDone : -1.0; }  // seconds since the HUD began opening
 			double Closing() { return g_closing ? Now() - g_closeAt : -1.0; }
-			bool Shown() { return (g_mine && Now() - g_upAt >= kDrawDone && PC()->GetEquippedObject(true) == RingItem()) || g_closing; }
+			bool Shown() { return (g_mine && g_eqAt >= 0.0 && Now() - g_eqAt >= kDrawDone && PC()->GetEquippedObject(true) == RingItem()) || g_closing; }
 		}
 
 		// ---- low health ----------------------------------------------------------------------------------------------
+		namespace Edge {
+			float g_low = 0.0f;     // Dec 13 (user: no red around the screen at low health): 0..1 how badly hurt
+			double g_beat = -10.0;  // the last heartbeat (Low::Tick)
+		}
 		namespace Low {
 			RE::BGSSoundDescriptorForm *g_beatA = nullptr, *g_beatB = nullptr;
 			RE::TESImageSpaceModifier* g_imod = nullptr;
@@ -1473,10 +1497,13 @@ namespace FlipStatsHud {
 					}
 				}
 				if (g_snd.IsValid()) g_snd.SetVolume(0.35f + 0.65f * h);
-				if (h > 0.0f && g_imod && now >= g_pulse) {
-					RE::ImageSpaceModifierInstanceForm::Trigger(g_imod, 0.3f + 0.7f * h, nullptr);
+				if (h > 0.0f && now >= g_pulse) {
+					if (g_imod) RE::ImageSpaceModifierInstanceForm::Trigger(g_imod, 0.3f + 0.7f * h, nullptr);
+					Edge::g_beat = now;
 					g_pulse = now + 1.0 - 0.35 * h;
 				}
+				Edge::g_low = h;
+				FlipAudioRing(std::max(0.3f * h, g_shock));  // Dec 13 (user): faint ear ringing when badly hurt, louder after a heavy blow
 				float target = h > 0.0f ? LogLerp(5000.0f, 900.0f, h) : 22000.0f;
 				target = std::min(target, LogLerp(22000.0f, 350.0f, std::sqrt(g_shock)));
 				g_cut = target < g_cut ? target : g_cut + (target - g_cut) * std::min(1.0f, dt * 1.5f);  // drops at once, comes back slowly
@@ -1548,6 +1575,11 @@ namespace FlipStatsHud {
 				double red = 0.0, gold = 0.0;
 				if (g_kind == 1) red = t < 0.06 ? t / 0.06 : t < 0.11 ? 1.0 : std::max(0.0, 1.0 - (t - 0.11) / 0.45);
 				else if (g_kind == 2) gold = t < 0.15 ? t / 0.15 : std::max(0.0, 1.0 - (t - 0.15) / 0.9);
+				if (g_low > 0.0f) {  // Dec 13: a steady red rim that thumps with each heartbeat (the image-space pulse doesn't show under ENB)
+					const double b = a_now - g_beat;
+					const double thump = b < 0.08 ? b / 0.08 : std::exp(-(b - 0.08) / 0.3);
+					red = std::max(red, static_cast<double>(g_low) * (0.35 + 0.35 * thump));
+				}
 				Set(mv, "_root.FLIP_Edge.red._visible", GV(red > 0.0));
 				Set(mv, "_root.FLIP_Edge.red._alpha", GV(red * 100.0));
 				Set(mv, "_root.FLIP_Edge.gold._visible", GV(gold > 0.0));
@@ -2304,8 +2336,8 @@ namespace FlipStatsHud {
 					cp = 1.0f - std::min(1.0f, static_cast<float>(cl / Tab::kCardIn));
 					rs = 1.0f - Ease(static_cast<float>((cl - Tab::kCardIn) / Tab::kRingsIn));
 				} else {
-					rs = Ease(static_cast<float>(op / 0.25));
-					cp = std::clamp(static_cast<float>((op - 0.15) / 0.3), 0.0f, 1.0f);
+					rs = Ease(static_cast<float>(op / 0.15));  // Dec 13: snappier (0.25 / 0.15-0.45 -> 0.15 / 0.05-0.25)
+					cp = std::clamp(static_cast<float>((op - 0.05) / 0.2), 0.0f, 1.0f);
 				}
 				if (auto* r = N(a_g, "RINGS")) {
 					Vis(r, rs > 0.01f);
@@ -2775,7 +2807,7 @@ namespace FlipStatsHud {
 		// Dec 13 (user): no healing orb over the hand on Tab, only the animation -> the casting art (ARTO 0x1C859) stays off
 		g_handArt = nullptr;
 		CastSnd::g_loop = RE::TESForm::LookupByID<RE::BGSSoundDescriptorForm>(0x3E958);  // its concentration cast loop
-		CastSnd::g_draw = RE::TESForm::LookupByID<RE::BGSSoundDescriptorForm>(0x3E957);  // its draw (Dec 12r)
+		CastSnd::g_draw = RE::TESForm::LookupByID<RE::BGSSoundDescriptorForm>(0x56622);  // MAGRestorationChargeSD, one shot (Dec 13: 0x3E957 is the readied hum, a loop)
 		CastSnd::g_release = RE::TESForm::LookupByID<RE::BGSSoundDescriptorForm>(0x57C61);  // its release
 		Watch::g_bad = RE::TESForm::LookupByID<RE::BGSSoundDescriptorForm>(0x3D0D3);    // MAGFailSD: a spell fizzling out
 		Watch::g_good = RE::TESForm::LookupByID<RE::BGSSoundDescriptorForm>(0x1702C);   // MAGAltarsBlessingFireA2D

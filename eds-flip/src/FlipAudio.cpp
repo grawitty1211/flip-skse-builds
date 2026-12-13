@@ -241,7 +241,45 @@ namespace FlipAudio {
 	}
 }
 
-extern "C" void FlipAudioEarly() { FlipAudio::Early(); }  // C linkage: main.cpp declares it inside extern "C" SKSEPlugin_Load
+// FLIP Dec 13 (user: no screenshot on saves except your own, they hitch and blank the screen): a one-time look at how the
+// game asks for the save screenshot, so the skip can be built on facts. Logs the game code around the request (already
+// decrypted in memory, and before Engine Fixes patches it at data load) and every change of the "save screenshot requested"
+// flag with its time. Ids are the ones Engine Fixes' save screenshot fix uses on this runtime (1.6.1170).
+namespace FlipShot {
+	void Dump(const char* a_what, std::uint64_t a_id, std::size_t a_from, std::size_t a_len) {
+		const auto at = REL::ID(a_id).address();
+		logger::info("FlipShot: {} = id {} rva 0x{:X}", a_what, a_id, at - REL::Module::get().base());
+		for (std::size_t o = 0; o < a_len; o += 32) {
+			std::string s;
+			for (std::size_t i = o; i < std::min(a_len, o + 32); ++i) s += std::format("{:02X}", *reinterpret_cast<const std::uint8_t*>(at + a_from + i));
+			logger::info("FlipShot: {} +{:03X} {}", a_what, a_from + o, s);
+		}
+	}
+	void Diag() {
+		Dump("events", 35772, 0x0, 0x300);
+		Dump("menusave", 36555, 0x500, 0x180);
+		Dump("render", 105674, 0x0, 0x480);
+		const auto flag = REL::ID(403755).address();
+		logger::info("FlipShot: flag = id 403755 rva 0x{:X} value {}", flag - REL::Module::get().base(), *reinterpret_cast<std::uint32_t*>(flag));
+		std::thread([flag] {
+			const auto* f = reinterpret_cast<volatile std::uint32_t*>(flag);
+			std::uint32_t last = *f;
+			for (int n = 0; n < 400;) {
+				if (const std::uint32_t v = *f; v != last) {
+					logger::info("FlipShot: flag {} -> {}", last, v);
+					last = v;
+					++n;
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+		}).detach();
+	}
+}
+
+extern "C" void FlipAudioEarly() {  // C linkage: main.cpp declares it inside extern "C" SKSEPlugin_Load
+	FlipShot::Diag();
+	FlipAudio::Early();
+}
 void FlipAudioRing(float a_level) { FlipAudio::g_ring.store(a_level, std::memory_order_relaxed); }  // 0..1
 void FlipAudioMuffle(float a_cutoffHz, float a_gain) {
 	FlipAudio::g_cutoff.store(a_cutoffHz, std::memory_order_relaxed);

@@ -371,11 +371,14 @@ namespace FlipStatsHud {
 			Set(mv, "_root.shoutWidget._alpha", GV(a));
 			auto* ui = RE::UI::GetSingleton();
 			if (auto m = ui->GetMenu("DurabilityMenu"); m && m->uiMovie && m->uiMovie->GetVisible()) m->uiMovie->SetVisible(false);
+			// Dec 13 (user: with Tab held, the bottom row - resistances, game time, level, weight, gold - is back; remove it):
+			// the hand HUD's card shows all of that, so STB's widgets stay hidden, Tab or not; only its shout meter fades in
 			for (const char* w : { "shoutWidget", "playtimeWidget", "goldWidget", "weightWidget", "equipWidget_STB", "lvlWidget", "resistWidget", "gametimeWidget" }) {
 				auto m = ui->GetMenu(w);
 				if (!m || !m->uiMovie) continue;
-				if (m->uiMovie->GetVisible() != vis) m->uiMovie->SetVisible(vis);
-				if (vis) m->uiMovie->SetVariable("_root._alpha", GV(a));
+				const bool show = vis && std::string_view(w) == "shoutWidget";
+				if (m->uiMovie->GetVisible() != show) m->uiMovie->SetVisible(show);
+				if (show) m->uiMovie->SetVariable("_root._alpha", GV(a));
 			}
 			for (const auto& p : g_widgets) {
 				Set(mv, p + "._visible", GV(vis));

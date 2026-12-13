@@ -1707,6 +1707,10 @@ namespace FlipStatsHud {
 			bool g_snd = true;
 			std::mutex g_lock;  // the hook can run off the main thread (scripts)
 
+			bool BothHands(RE::TESForm* a_f) {  // a weapon that takes both hands
+				auto* w = a_f ? a_f->As<RE::TESObjectWEAP>() : nullptr;
+				return w && (w->IsTwoHandedSword() || w->IsTwoHandedAxe() || w->IsBow() || w->IsCrossbow());
+			}
 			bool HandItem(RE::TESBoundObject* a_o) {
 				if (auto* w = a_o->As<RE::TESObjectWEAP>()) return !w->IsBound();
 				if (auto* a = a_o->As<RE::TESObjectARMO>()) return a->IsShield();
@@ -2051,7 +2055,10 @@ namespace FlipStatsHud {
 					return true;
 				}
 				const bool hand = g_s == S::kIdle && Hand::Pick(pc, a_obj, a_p);  // Dec 12s: only the changing arm moves
-				if (!hand && (!g_on || fromMenu)) return false;  // [Swap] Animated=false: other swaps stay the game's own
+				// Dec 14 (user): "for two-handed ones (bow, crossbow, anything that takes both hands) the whole R sheathe and then
+				// the R draw plays" - both arms change anyway: the full sheathe -> swap -> draw director below
+				const bool both = !hand && (BothHands(a_obj) || BothHands(pc->GetEquippedObject(false)));
+				if (!hand && !both && (!g_on || fromMenu)) return false;  // [Swap] Animated=false: other swaps stay the game's own
 				g_obj = a_obj;  // a second press during a swap just changes what comes out
 				g_xl = a_p.extraDataList;
 				g_slot = a_p.equipSlot;
@@ -2066,6 +2073,9 @@ namespace FlipStatsHud {
 							if (ui->IsMenuOpen(m)) RE::UIMessageQueue::GetSingleton()->AddMessage(m, RE::UI_MESSAGE_TYPE::kHide, nullptr);
 					return true;
 				}
+				if (both && fromMenu)  // like the one-arm swaps: the menu closes, the sheathe starts once play resumes
+					for (const char* m : { "InventoryMenu", "FavoritesMenu", "TweenMenu" })
+						if (ui->IsMenuOpen(m)) RE::UIMessageQueue::GetSingleton()->AddMessage(m, RE::UI_MESSAGE_TYPE::kHide, nullptr);
 				if (g_s == S::kIdle) g_s = S::kStart;
 				return true;
 			}

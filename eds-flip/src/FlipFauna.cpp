@@ -20,6 +20,9 @@
 // type slowed so they end at HareSpeed (default 0.4) of their old speed (an actor's scale also scales its speed).
 #include "SimpleIni.h"
 #include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <string>
 #include <chrono>
 #include <string_view>
 #include <thread>
@@ -376,4 +379,184 @@ extern "C" DLLEXPORT bool FLIP_WildAnimal(RE::Actor* a_actor)
 	return a_actor->GetCrimeFaction() == nullptr;
 }
 
-void FlipFaunaInit() { FlipHunt::Init(); FlipFauna::Init(); }
+// Dec 13 (user): "if there's nothing left to show in a body's inventory (after Hidden Loot hides what it hides, after auto
+// loot), we should not even get the option to loot it - ignored like during combat. Same for animals, and also when only
+// the hide that needs skinning is left (special / unique hides stay lootable). Shift + F on such an animal skins it
+// directly: the loot kneel, the screen fades, time passes, we stand up - no inventory."
+// How: every 0.5 s the dead bodies within 1500 units are checked. Shown = playable, named items Hidden Loot does not hide
+// on bodies (HiddenLoot.ini: armour, clothing, backpacks, weapons, ammo; jewelry only while worn; REQ_ThrowingKnife; an
+// item worth 10000+ always shows); unnamed items and SHO's meat token never count. Nothing shown, or (an animal / creature, not a unique
+// one) only pelts from Simple Hunting Overhaul's pelt lists shown: the body's display name becomes "FLIP Nothing Left" and
+// Better Third Person Selection's filter "Nothing Left to Loot" (IsDead AND IsDisplayName, No Looting in Combat's
+// FLIP_NothingLeft.toml) makes it unselectable. While Shift is held the pelt-only ones get their names back (selectable);
+// activating one then (Immersive Interactions kneels and calls the default activation) moves its pelts to you instead of
+// opening the inventory: SHO's own pelt handler fades the screen, passes the skinning time and swaps the carcass.
+// Names come back as soon as something shows again (or the body gets up: reanimated). Native.ini [Bodies] NothingLeft.
+namespace FlipBodies {
+	namespace {
+		constexpr const char* kName = "FLIP Nothing Left";
+		struct Mark { bool had = false; std::string name; };
+		std::unordered_map<RE::FormID, Mark> g_marked;  // bodies we renamed -> their old display name
+		std::unordered_set<RE::FormID> g_pelts;         // bodies whose only shown loot is pelts
+		std::atomic<bool> g_shift{ false };
+		RE::BGSListForm* g_lists[3]{};
+		RE::TESForm* g_meat = nullptr;
+		RE::BGSKeyword *g_npc = nullptr, *g_jewelry = nullptr, *g_vendorJewelry = nullptr, *g_knife = nullptr;
+		int g_logged = 0;
+
+		bool Pelt(const RE::TESForm* a_f) {
+			for (auto* l : g_lists)
+				if (l && l->HasForm(a_f)) return true;
+			return false;
+		}
+		bool Hidden(RE::TESBoundObject* a_o, RE::InventoryEntryData* a_e) {
+			if (!a_o || a_o == g_meat) return true;  // (GetPlayable is not used: only weapons / ammo override it, all hidden here)
+			if (const char* n = a_o->GetName(); !n || !*n) return true;
+			if (a_o->GetGoldValue() >= 10000) return false;
+			if (a_o->IsWeapon() || a_o->IsAmmo()) return true;
+			if (auto* a = a_o->As<RE::TESObjectARMO>()) {
+				const bool jewel = (g_jewelry && a->HasKeyword(g_jewelry)) || (g_vendorJewelry && a->HasKeyword(g_vendorJewelry));
+				return !jewel || (a_e && a_e->IsWorn());
+			}
+			if (auto* kf = a_o->As<RE::BGSKeywordForm>(); kf && g_knife && kf->HasKeyword(g_knife)) return true;
+			return false;
+		}
+		enum class State { kNormal, kEmpty, kPelts };
+		State Check(RE::Actor* a_body) {
+			int shown = 0, pelts = 0;
+			for (auto& [obj, data] : a_body->GetInventory()) {
+				if (data.first <= 0 || Hidden(obj, data.second.get())) continue;
+				++shown;
+				if (Pelt(obj)) ++pelts;
+			}
+			if (!shown) return State::kEmpty;
+			if (pelts < shown) return State::kNormal;
+			auto* race = a_body->GetRace();
+			auto* base = a_body->GetActorBase();
+			if ((race && g_npc && race->HasKeyword(g_npc)) || (base && base->IsUnique())) return State::kNormal;
+			return State::kPelts;
+		}
+		bool Renamed(RE::Actor* a) {
+			const char* n = a->GetDisplayFullName();
+			return n && std::strcmp(n, kName) == 0;
+		}
+		void Rename(RE::Actor* a) {
+			if (Renamed(a)) return;
+			Mark m;
+			if (a->extraList.HasType(RE::ExtraDataType::kTextDisplayData)) {
+				m.had = true;
+				if (const char* n = a->GetDisplayFullName()) m.name = n;
+			}
+			g_marked[a->GetFormID()] = m;
+			a->SetDisplayName(RE::BSFixedString(kName), true);
+		}
+		void Restore(RE::Actor* a) {
+			if (!Renamed(a)) { g_marked.erase(a->GetFormID()); return; }
+			auto it = g_marked.find(a->GetFormID());
+			if (it != g_marked.end() && it->second.had) a->SetDisplayName(RE::BSFixedString(it->second.name.c_str()), true);
+			else a->extraList.RemoveByType(RE::ExtraDataType::kTextDisplayData);  // saved renamed (we don't know more): its own name
+			if (it != g_marked.end()) g_marked.erase(it);
+		}
+		void Apply(RE::Actor* a, State a_s) {
+			if (a_s == State::kPelts) g_pelts.insert(a->GetFormID());
+			else g_pelts.erase(a->GetFormID());
+			if (a_s == State::kEmpty || (a_s == State::kPelts && !g_shift)) Rename(a);
+			else Restore(a);
+		}
+		void Tick() {
+			auto* pc = RE::PlayerCharacter::GetSingleton();
+			auto* ui = RE::UI::GetSingleton();
+			auto* tes = RE::TES::GetSingleton();
+			if (!pc || !ui || !tes || !pc->Is3DLoaded() || ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME) || ui->GameIsPaused()) return;
+			std::vector<RE::Actor*> seen;
+			tes->ForEachReferenceInRange(pc, 1500.f, [&](RE::TESObjectREFR* r) {
+				if (auto* a = r ? r->As<RE::Actor>() : nullptr; a && a != pc) seen.push_back(a);
+				return RE::BSContainer::ForEachResult::kContinue;
+			});
+			for (auto* a : seen) {
+				if (!a->IsDead()) {
+					if (g_marked.contains(a->GetFormID()) || Renamed(a)) Restore(a);  // got up again
+					g_pelts.erase(a->GetFormID());
+					continue;
+				}
+				const auto s = Check(a);
+				if (s != State::kNormal && g_logged < 8) {
+					++g_logged;
+					logger::info("FlipBodies: {} {:08X} - {}", a->GetName(), a->GetFormID(), s == State::kEmpty ? "nothing left, not selectable" : "only pelts left, Shift + F skins it");
+				}
+				Apply(a, s);
+			}
+		}
+		void ShiftChanged() {
+			for (auto id : std::vector<RE::FormID>(g_pelts.begin(), g_pelts.end()))
+				if (auto* a = RE::TESForm::LookupByID<RE::Actor>(id); a && a->IsDead()) {
+					if (g_shift) Restore(a);
+					else Rename(a);
+				}
+		}
+		// the default activation of a body (after Immersive Interactions' kneel): pelts-only + yours -> skin instead of the menu
+		bool Skin(RE::TESObjectREFR* a_target, RE::TESObjectREFR* a_by) {
+			auto* pc = RE::PlayerCharacter::GetSingleton();
+			auto* a = a_target ? a_target->As<RE::Actor>() : nullptr;
+			if (!pc || a_by != pc || !a || !a->IsDead() || Check(a) != State::kPelts) return false;
+			std::vector<std::pair<RE::TESBoundObject*, std::int32_t>> take;
+			for (auto& [obj, data] : a->GetInventory())
+				if (data.first > 0 && !Hidden(obj, data.second.get()) && Pelt(obj)) take.emplace_back(obj, data.first);
+			for (auto& [obj, n] : take) a->RemoveItem(obj, n, RE::ITEM_REMOVE_REASON::kStoreInContainer, nullptr, pc);  // SHO hears it: fade, time, carcass
+			SKSE::GetTaskInterface()->AddTask([id = a->GetFormID()] { g_pelts.erase(id); });
+			logger::info("FlipBodies: skinned {} ({} kind(s) of pelt) without the inventory", a->GetName(), take.size());
+			return true;
+		}
+		struct ActHook {
+			static bool thunk(RE::TESNPC* a_this, RE::TESObjectREFR* a_target, RE::TESObjectREFR* a_by, std::uint8_t a_3, RE::TESBoundObject* a_obj, std::int32_t a_n) {
+				if (Skin(a_target, a_by)) return true;
+				return func(a_this, a_target, a_by, a_3, a_obj, a_n);
+			}
+			static inline REL::Relocation<decltype(thunk)> func;
+		};
+		class Keys : public RE::BSTEventSink<RE::InputEvent*> {
+		public:
+			static Keys* Get() { static Keys k; return &k; }
+			RE::BSEventNotifyControl ProcessEvent(RE::InputEvent* const* a_ev, RE::BSTEventSource<RE::InputEvent*>*) override {
+				if (!a_ev) return RE::BSEventNotifyControl::kContinue;
+				for (auto* ev = *a_ev; ev; ev = ev->next) {
+					auto* b = ev->AsButtonEvent();
+					if (!b || b->GetDevice() != RE::INPUT_DEVICE::kKeyboard || (b->GetIDCode() != 42 && b->GetIDCode() != 54)) continue;
+					const bool on = b->IsPressed();
+					if (on != g_shift.exchange(on)) SKSE::GetTaskInterface()->AddTask([] { ShiftChanged(); });
+				}
+				return RE::BSEventNotifyControl::kContinue;
+			}
+		};
+	}
+
+	void Init() {
+		CSimpleIniA ini;
+		ini.SetUnicode();
+		ini.LoadFile("Data/SKSE/Plugins/EquipmentDurability/Native.ini");
+		if (!ini.GetBoolValue("Bodies", "NothingLeft", true)) {
+			logger::info("FlipBodies: off");
+			return;
+		}
+		auto* dh = RE::TESDataHandler::GetSingleton();
+		const char* sho = "Simple Hunting Overhaul.esp";
+		int i = 0;
+		for (RE::FormID id : { 0x81F, 0x820, 0xBF2 }) g_lists[i++] = dh->LookupForm<RE::BGSListForm>(id, sho);  // _VanillaPelts _BrumaPelts _CustomPelts
+		g_meat = dh->LookupForm(0x83F, sho);                                                                       // _MeatTracker
+		g_npc = RE::TESForm::LookupByID<RE::BGSKeyword>(0x13794);                                                   // ActorTypeNPC
+		g_jewelry = RE::TESForm::LookupByID<RE::BGSKeyword>(0x6BBE9);                                               // ArmorJewelry
+		g_vendorJewelry = RE::TESForm::LookupByID<RE::BGSKeyword>(0x8F95A);                                         // VendorItemJewelry
+		g_knife = dh->LookupForm<RE::BGSKeyword>(0x8CD, "Requiem - Weapons and Armor Redone.esp");                 // REQ_ThrowingKnife
+		ActHook::func = REL::Relocation<std::uintptr_t>{ RE::VTABLE_TESNPC[0] }.write_vfunc(0x37, ActHook::thunk);
+		RE::BSInputDeviceManager::GetSingleton()->AddEventSink(static_cast<RE::BSTEventSink<RE::InputEvent*>*>(Keys::Get()));
+		std::thread([] {
+			for (;;) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(500));
+				SKSE::GetTaskInterface()->AddTask([] { Tick(); });
+			}
+		}).detach();
+		logger::info("FlipBodies: bodies with nothing left are skipped (pelt lists {}/{}/{}, meat token {}, knife keyword {})", g_lists[0] != nullptr, g_lists[1] != nullptr, g_lists[2] != nullptr, g_meat != nullptr, g_knife != nullptr);
+	}
+}
+
+void FlipFaunaInit() { FlipHunt::Init(); FlipFauna::Init(); FlipBodies::Init(); }

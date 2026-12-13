@@ -14,6 +14,10 @@
 // doubled. Tamed ones (Fury - Animal Taming: teammates) are left alone.
 // Dec 13 crash fix (zzn2): nothing during loading screens, new companions left alone 10 s, removal in two steps.
 // Native.ini [Fauna] Enabled (default 1).
+// Dec 13 (user): 5x instead of 3x, hares 8x: [Fauna] Copies (companions per spawn point, default 4) and HareCopies (hare
+// spawn points, default 7). Regional prey get half more of their list and half hares, predators half wolves.
+// Also (user: rabbits can't be caught): hare / rabbit races [Fauna] HareScale (default 2) times bigger and their movement
+// type slowed so they end at HareSpeed (default 0.4) of their old speed (an actor's scale also scales its speed).
 #include "SimpleIni.h"
 #include <algorithm>
 #include <chrono>
@@ -157,6 +161,29 @@ namespace FlipFauna {
 		};
 	}
 
+	// hare / rabbit races bigger, their shared movement type (Hare_Default_MT, used by all three) slower: final speed =
+	// scale x the new MOVT speed = a_speed x the old one
+	void SlowHares(float a_scale, float a_speed) {
+		a_scale = std::clamp(a_scale, 0.5f, 4.0f);
+		a_speed = std::clamp(a_speed, 0.05f, 2.0f);
+		auto* dh = RE::TESDataHandler::GetSingleton();
+		int races = 0;
+		for (auto* f : { RE::TESForm::LookupByID(0x6DC99), dh->LookupForm(0x80F, "ccVSVSSE002-Pets.esl"), dh->LookupForm(0x8F, "Fury - Animal Taming of Skyrim.esl") })
+			if (auto* r = f ? f->As<RE::TESRace>() : nullptr) {
+				r->data.height[0] *= a_scale;
+				r->data.height[1] *= a_scale;
+				races++;
+			}
+		auto* mt = RE::TESForm::LookupByID<RE::BGSMovementType>(0x6E27A);  // Hare_Default_MT
+		if (mt) {
+			auto& sp = mt->movementTypeData.defaultData.speeds;
+			for (int d = RE::Movement::SPEED_DIRECTIONS::kLeft; d <= RE::Movement::SPEED_DIRECTIONS::kBack; ++d)
+				for (int k = 0; k < RE::Movement::MaxSpeeds::kTotal; ++k) sp[d][k] *= a_speed / a_scale;
+		}
+		logger::info("FlipFauna: {} hare races x{:.2f} size, movement x{:.2f} (forward run now {:.0f})", races, a_scale, a_speed / a_scale,
+			mt ? mt->movementTypeData.defaultData.speeds[RE::Movement::SPEED_DIRECTIONS::kForward][RE::Movement::MaxSpeeds::kRun] : -1.0f);
+	}
+
 	void Init() {
 		CSimpleIniA ini;
 		ini.SetUnicode();
@@ -165,27 +192,34 @@ namespace FlipFauna {
 			logger::info("FlipFauna: off");
 			return;
 		}
+		const int copies = std::clamp(static_cast<int>(ini.GetLongValue("Fauna", "Copies", 4)), 0, 9);
+		const int hareCopies = std::clamp(static_cast<int>(ini.GetLongValue("Fauna", "HareCopies", 7)), 0, 12);
+		const int half = copies / 2;
+		SlowHares(static_cast<float>(ini.GetDoubleValue("Fauna", "HareScale", 2.0)), static_cast<float>(ini.GetDoubleValue("Fauna", "HareSpeed", 0.4)));
 		auto* hare = Sky(0x6DC9D);     // EncHare
 		auto* wolf = Sky(0x23ABE);     // EncWolf
 		auto* wolfIce = Sky(0x23ABF);  // EncWolfIce
 		g_cow = Sky(0x23A90);          // EncCow
 		g_pheasant = Mod(0x9A1, "BIRDS.esl");  // Edmond's Nature Series EN_EncPheasant
-		auto same = [](RE::FormID a_id, int a_n) {
+		auto mix = [](RE::TESBoundObject* a_same, int a_n, RE::TESBoundObject* a_other, int a_m, bool a_prey) {
 			Rule r;
-			for (int i = 0; i < a_n; ++i) r.extras.push_back(Sky(a_id));
+			r.prey = a_prey;
+			for (int i = 0; i < a_n; ++i) r.extras.push_back(a_same);
+			for (int i = 0; i < a_m; ++i) r.extras.push_back(a_other);
 			return r;
 		};
 		// regional prey lists: Plains, Forest, Canyon, Marsh / MountainSnow, SnowFields
-		for (RE::FormID id : { 0x422B1, 0x422AF, 0x422B4, 0x42478 }) g_rules[id] = { { Sky(id), hare }, true };
-		for (RE::FormID id : { 0x422B2, 0x65A3B }) g_rules[id] = { { Sky(id), hare }, false };
+		for (RE::FormID id : { 0x422B1, 0x422AF, 0x422B4, 0x42478 }) g_rules[id] = mix(Sky(id), half, hare, copies - half, true);
+		for (RE::FormID id : { 0x422B2, 0x65A3B }) g_rules[id] = mix(Sky(id), half, hare, copies - half, false);
 		// regional predator lists: Forest, Plains, Canyon, Hills, Marsh / MountainSnow, CoastSnow, ForestSnow
-		for (RE::FormID id : { 0x1E7A0, 0x1E7A1, 0x422B3, 0xDC5A3, 0x422B7 }) g_rules[id] = { { Sky(id), wolf }, false };
-		for (RE::FormID id : { 0x1E7A3, 0x422B5, 0x422B0 }) g_rules[id] = { { Sky(id), wolfIce }, false };
-		// fixed ones: hare, wolf, ice wolf, skeever, deer (2), elk (2), fox, arctic fox, wild goat
-		for (RE::FormID id : { 0x6DC9D, 0x23ABE, 0x23ABF, 0x23AB7, 0xCF89D, 0xABEE0, 0x23A91, 0xABEDF, 0x829B3, 0x829B6, 0x2EBE2 }) g_rules[id] = same(id, 2);
+		for (RE::FormID id : { 0x1E7A0, 0x1E7A1, 0x422B3, 0xDC5A3, 0x422B7 }) g_rules[id] = mix(Sky(id), half, wolf, copies - half, false);
+		for (RE::FormID id : { 0x1E7A3, 0x422B5, 0x422B0 }) g_rules[id] = mix(Sky(id), half, wolfIce, copies - half, false);
+		// fixed ones: hare (its own count), wolf, ice wolf, skeever, deer (2), elk (2), fox, arctic fox, wild goat
+		g_rules[0x6DC9D] = mix(hare, hareCopies, nullptr, 0, false);
+		for (RE::FormID id : { 0x23ABE, 0x23ABF, 0x23AB7, 0xCF89D, 0xABEE0, 0x23A91, 0xABEDF, 0x829B3, 0x829B6, 0x2EBE2 }) g_rules[id] = mix(Sky(id), copies, nullptr, 0, false);
 		// Solstheim (Dragonborn.esm): snow / forest predators and prey, wild boars
 		for (RE::FormID local : { 0x03A9C1, 0x03A9C2, 0x03A9C3, 0x03A9C4, 0x03284D })
-			if (auto* b = Mod(local, "Dragonborn.esm")) g_rules[b->GetFormID()] = { { b, b }, false };
+			if (auto* b = Mod(local, "Dragonborn.esm")) g_rules[b->GetFormID()] = mix(b, copies, nullptr, 0, false);
 		std::erase_if(g_rules, [](const auto& kv) { return !Sky(kv.first) && !RE::TESForm::LookupByID(kv.first); });
 		for (auto& [id, r] : g_rules) {
 			std::erase(r.extras, nullptr);
@@ -200,7 +234,7 @@ namespace FlipFauna {
 				SKSE::GetTaskInterface()->AddTask([] { Tick(); });
 			}
 		}).detach();
-		logger::info("FlipFauna: {} kinds of spawn point get companions (cow {}, pheasant {})", g_rules.size(), g_cow != nullptr, g_pheasant != nullptr);
+		logger::info("FlipFauna: {} kinds of spawn point get companions ({} each, hares {}; cow {}, pheasant {})", g_rules.size(), copies, hareCopies, g_cow != nullptr, g_pheasant != nullptr);
 	}
 }
 

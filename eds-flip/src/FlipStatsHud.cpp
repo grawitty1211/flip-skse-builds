@@ -1307,7 +1307,7 @@ namespace FlipStatsHud {
 		// Dec 12u v4: the hand HUD opens once the healing draw (0.73 s) is done; on release the card goes in (kCardIn), the rings
 		// close (kRingsIn), and only then the hand goes down
 		namespace Tab {
-			constexpr double kDrawDone = 0.55, kCardIn = 0.2, kRingsIn = 0.2;  // Dec 13: 0.85 from the key -> 0.55 from the equip (user: ~2 s after the hand is up, cut it)
+			constexpr double kDrawDone = 0.05, kCardIn = 0.2, kRingsIn = 0.2;  // Dec 13: 0.85 from the key -> 0.55 from the equip (user: ~2 s after the hand is up, cut it); Dec 13 later: 0.05 (user: half a second sooner)
 			bool Shown();
 		}
 		bool g_closing = false;

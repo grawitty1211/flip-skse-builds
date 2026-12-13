@@ -12,6 +12,7 @@
 // deleted again (nothing piles up in the save); killed ones don't come back for 10 game days (until the next launch at
 // most - ponytail: kept in memory only). After a load, companions already standing near a spawn point are counted, not
 // doubled. Tamed ones (Fury - Animal Taming: teammates) are left alone.
+// Dec 13 crash fix (zzn2): nothing during loading screens, new companions left alone 10 s, removal in two steps.
 // Native.ini [Fauna] Enabled (default 1).
 #include "SimpleIni.h"
 #include <algorithm>
@@ -30,10 +31,22 @@ namespace FlipFauna {
 		std::unordered_map<RE::FormID, Rule> g_rules;  // spawn point base -> who joins it
 		std::unordered_set<RE::FormID> g_extraBases;   // to recognise companions (also after a load)
 		std::unordered_map<RE::FormID, float> g_cleared;  // spawn point ref -> game day its companions were killed
-		struct Extra { RE::ObjectRefHandle h; RE::FormID origin = 0; };
+		struct Extra { RE::ObjectRefHandle h; RE::FormID origin = 0; double born = 0; bool off = false; };
 		std::vector<Extra> g_extras;
+		std::vector<RE::ObjectRefHandle> g_pending;  // spawn points seen attaching, served on the next quiet tick
 		RE::TESBoundObject *g_cow = nullptr, *g_pheasant = nullptr;
 		int g_placed = 0;
+		double g_lastLoad = -100.0;
+
+		double Now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+		// Dec 13 crash: goats were placed while a save was loading, the load wiped them half-way and the sweep then called
+		// Disable on one (no cell, no movement data). Nothing happens during a loading screen or for 5 s after it.
+		bool Quiet() {
+			auto* ui = RE::UI::GetSingleton();
+			if (ui && ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME)) g_lastLoad = Now();
+			auto* pc = RE::PlayerCharacter::GetSingleton();
+			return pc && pc->Is3DLoaded() && pc->GetParentCell() && Now() - g_lastLoad > 5.f;
+		}
 
 		RE::TESBoundObject* Sky(RE::FormID a_id) { return RE::TESForm::LookupByID<RE::TESBoundObject>(a_id); }
 		RE::TESBoundObject* Mod(RE::FormID a_local, const char* a_file) {
@@ -60,7 +73,7 @@ namespace FlipFauna {
 			auto ref = a_h.get();
 			auto* orig = ref ? ref->As<RE::Actor>() : nullptr;
 			auto* cell = orig ? orig->GetParentCell() : nullptr;
-			if (!orig || !cell || !cell->IsExteriorCell() || orig->IsDead() || orig->IsDisabled() || orig->IsDeleted()) return;
+			if (!orig || !cell || !cell->IsAttached() || !cell->IsExteriorCell() || orig->IsDead() || orig->IsDisabled() || orig->IsDeleted()) return;
 			const auto it = g_rules.find(BaseId(orig));
 			if (it == g_rules.end()) return;
 			if (const auto c = g_cleared.find(orig->GetFormID()); c != g_cleared.end()) {
@@ -82,26 +95,40 @@ namespace FlipFauna {
 				if (!want[i]) continue;
 				auto made = orig->PlaceObjectAtMe(want[i], false);
 				if (!made) continue;
-				g_extras.push_back({ made->GetHandle(), orig->GetFormID() });
+				g_extras.push_back({ made->GetHandle(), orig->GetFormID(), Now() });
 				if (++g_placed <= 5 || g_placed % 100 == 0) logger::info("FlipFauna: {} companions placed (latest {} at {})", g_placed, want[i]->GetName(), orig->GetName());
 			}
 		}
 
 		// companions out of reach go away; killed ones keep their spawn point quiet for 10 days
-		void Sweep() {
-			auto* pc = RE::PlayerCharacter::GetSingleton();
-			if (!pc || !pc->Is3DLoaded()) return;
-			const auto me = pc->GetPosition();
+		// (one tick every 2 s, main thread)
+		void Tick() {
+			if (!Quiet()) return;
+			auto pending = std::move(g_pending);
+			g_pending.clear();
+			for (auto& h : pending) Spawn(h);
+			const auto me = RE::PlayerCharacter::GetSingleton()->GetPosition();
+			const double now = Now();
 			std::erase_if(g_extras, [&](Extra& e) {
 				auto ref = e.h.get();
 				auto* a = ref ? ref->As<RE::Actor>() : nullptr;
-				if (!a || a->IsDeleted()) return true;
+				if (!a || a->IsDeleted() || a->GetFormID() == 0) return true;
 				if (a->IsPlayerTeammate()) return true;  // tamed: yours now
 				if (a->IsDead() && e.origin && !g_cleared.contains(e.origin)) g_cleared[e.origin] = Today();
+				if (now - e.born < 10.f) return false;  // let a new one finish being made first
 				auto* cell = a->GetParentCell();
-				if ((cell && cell->IsAttached()) && a->GetPosition().GetDistance(me) < 9000.f) return false;
-				a->Disable();
-				a->SetDelete(true);
+				if (!cell) return true;  // in limbo: leave it to the game
+				if (e.off) {             // disabled on the last tick: now delete
+					if (a->IsDisabled()) a->SetDelete(true);
+					return true;
+				}
+				if (cell->IsAttached() && a->GetPosition().GetDistance(me) < 9000.f) return false;
+				if (a->Is3DLoaded() && !a->IsDisabled()) {  // still standing somewhere: disable now, delete next tick
+					a->Disable();
+					e.off = true;
+					return false;
+				}
+				a->SetDelete(true);  // unloaded already: just delete (Disable needs a loaded actor)
 				return true;
 			});
 		}
@@ -116,11 +143,13 @@ namespace FlipFauna {
 				if (Companion(a)) {  // one saved with the game: back under the sweep
 					const auto h = a->GetHandle();
 					SKSE::GetTaskInterface()->AddTask([h] {
-						if (std::none_of(g_extras.begin(), g_extras.end(), [&](const Extra& x) { return x.h == h; })) g_extras.push_back({ h, 0 });
+						if (std::none_of(g_extras.begin(), g_extras.end(), [&](const Extra& x) { return x.h == h; })) g_extras.push_back({ h, 0, Now() });
 					});
 				} else if (g_rules.contains(BaseId(a))) {
 					const auto h = a->GetHandle();
-					SKSE::GetTaskInterface()->AddTask([h] { Spawn(h); });
+					SKSE::GetTaskInterface()->AddTask([h] {
+						if (std::find(g_pending.begin(), g_pending.end(), h) == g_pending.end()) g_pending.push_back(h);
+					});
 				}
 				return RE::BSEventNotifyControl::kContinue;
 			}
@@ -166,8 +195,8 @@ namespace FlipFauna {
 		RE::ScriptEventSourceHolder::GetSingleton()->AddEventSink<RE::TESCellAttachDetachEvent>(Sink::Get());
 		std::thread([] {
 			for (;;) {
-				std::this_thread::sleep_for(std::chrono::seconds(3));
-				SKSE::GetTaskInterface()->AddTask([] { Sweep(); });
+				std::this_thread::sleep_for(std::chrono::seconds(2));
+				SKSE::GetTaskInterface()->AddTask([] { Tick(); });
 			}
 		}).detach();
 		logger::info("FlipFauna: {} kinds of spawn point get companions (cow {}, pheasant {})", g_rules.size(), g_cow != nullptr, g_pheasant != nullptr);

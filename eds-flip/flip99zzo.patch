@@ -1,0 +1,22 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -4461,6 +4461,18 @@
+ 	void Revert() { g_build.clear(); g_hours = -1.0; g_had.clear(); }
+ }
+ 
++// Dec 13 (Tab page 2, FlipStatsHud.cpp): the build-ups for the HUD's disease card - name, points now (faded to this hour),
++// threshold, fade a game hour
++std::vector<std::tuple<std::string, float, float, float>> FlipDiseaseBuild() {
++	namespace D = FlipDisease;
++	std::vector<std::tuple<std::string, float, float, float>> out;
++	if (!D::g_on) return out;
++	const float gone = D::g_hours >= 0.0 ? static_cast<float>(std::max(0.0, D::Hours() - D::g_hours)) * D::g_decay : 0.f;
++	for (const auto& [id, pts] : D::g_build)
++		if (auto* s = RE::TESForm::LookupByID<RE::SpellItem>(id); s && pts - gone > 0.f) out.emplace_back(D::Name(s), pts - gone, D::Cap(s), D::g_decay);
++	return out;
++}
++
+ // =====================================================================================================================
+ // FlipPerkTree (Dec 9, user: newly reachable perks should turn blue at once after a level-up, without reopening the perk
+ // menu; a hub star's ring of small stars should unlock one by one inside the menu, bottom first, each like a click, with

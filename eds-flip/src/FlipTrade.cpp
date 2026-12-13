@@ -13,6 +13,7 @@
 #include "SimpleIni.h"
 #include <algorithm>
 #include <cstdlib>
+#include <chrono>
 #include <array>
 #include <format>
 #include <random>
@@ -31,7 +32,7 @@ namespace FlipTrade {
 			std::string what;
 			std::vector<Item> pool;
 			std::vector<RE::FormID> factions, named;
-			bool food = false, merchant = false, permit = false;
+			bool food = false, merchant = false, permit = false, store = false;
 			float bonus = 2.f;
 			int kinds = 5;
 			RE::TESGlobal *vendor = nullptr, *ok = nullptr, *seed = nullptr, *day = nullptr, *sold = nullptr;
@@ -44,6 +45,11 @@ namespace FlipTrade {
 		RE::TESBoundObject* g_gold = nullptr;
 		std::vector<RE::TESFaction*> g_notGeneral;   // a "general goods" merchant is none of these
 		RE::ActorHandle g_last;
+		// Dec 13 (user: "every npc should get only one option"): an NPC takes the FIRST kind in this order that fits them
+		// (Native.ini [Trade] Priority); default trophies (named general stores), ingredients, smithing, arrows, cloth, feed,
+		// fish (innkeepers), drink (food stalls)
+		std::vector<int> g_order;
+		RE::BGSKeyword* g_storeKw = nullptr;  // LocTypeStore: a shop with its own name (Belethor's General Goods, Riverwood Trader...)
 
 		// Dec 9c (FlipTrophy): a vendor in this hold takes trophies only with this hold's permit (Simple Hunting Overhaul)
 		constexpr RE::FormID kHolds[] = { 0x16772, 0x16770, 0x1676A, 0x1676C, 0x16769, 0x1676F, 0x1676E, 0x1676D, 0x1676B };
@@ -90,6 +96,10 @@ namespace FlipTrade {
 		}
 		bool IsVendor(const Cat& c, RE::Actor* a) {
 			if (!a || a->IsPlayerRef() || a->IsDead() || a->IsChild()) return false;
+			if (c.store) {  // only inside a named shop (stall sellers and townsfolk merchants stand in the town itself)
+				auto* loc = a->GetCurrentLocation();
+				if (!loc || !g_storeKw || !loc->HasKeyword(g_storeKw)) return false;
+			}
 			if (c.food && FoodVendor(a)) return true;
 			if (auto* b = a->GetActorBase(); b && std::find(c.named.begin(), c.named.end(), b->GetFormID()) != c.named.end()) return true;
 			for (auto id : c.factions)
@@ -129,8 +139,15 @@ namespace FlipTrade {
 		}
 		bool Sold(const Cat& c, int i) { return (static_cast<int>(c.sold->value) >> i) & 1; }
 
-		void Refresh(Cat& c, RE::Actor* a) {
-			const bool v = IsVendor(c, a);
+		int KindOf(RE::Actor* a) {
+			for (int k : g_order)
+				for (const auto& c : g_cats)
+					if (c.idx == k && IsVendor(c, a)) return k;
+			return -1;
+		}
+
+		void Refresh(Cat& c, RE::Actor* a, int a_kind) {
+			const bool v = a_kind == c.idx;
 			if (c.vendor) c.vendor->value = v ? 1.f : 0.f;
 			if (!v) return;
 			if (c.ok) c.ok->value = !c.permit || PermitOK(a) ? 1.f : 0.f;
@@ -146,7 +163,8 @@ namespace FlipTrade {
 		}
 		void RefreshAll(RE::Actor* a) {
 			if (a) g_last = a->GetHandle();
-			for (auto& c : g_cats) Refresh(c, a);
+			const int kind = KindOf(a);
+			for (auto& c : g_cats) Refresh(c, a, kind);
 		}
 		RE::Actor* Speaker() {
 			auto* mtm = RE::MenuTopicManager::GetSingleton();
@@ -154,12 +172,62 @@ namespace FlipTrade {
 			return ref ? ref->As<RE::Actor>() : nullptr;
 		}
 
+		// Dec 13 (user: no money sound when turning anything in): the coin jingle (Gold001's own pick-up sound) whenever gold
+		// arrives from nowhere - our trades, odd jobs, quest rewards - not in barter / containers, not twice within 0.3 s
+		void GoldSound() {
+			static auto last = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+			const auto now = std::chrono::steady_clock::now();
+			if (now - last < std::chrono::milliseconds(300)) return;
+			last = now;
+			auto* misc = g_gold ? g_gold->As<RE::TESObjectMISC>() : nullptr;
+			auto* pc = PC();
+			if (!misc || !misc->pickupSound || !pc) return;
+			RE::BSSoundHandle h;
+			if (!RE::BSAudioManager::GetSingleton()->BuildSoundDataFromDescriptor(h, misc->pickupSound)) return;
+			if (auto* n = pc->Get3D()) h.SetObjectToFollow(n);
+			h.Play();
+		}
+
+		// Dec 13 (user: Danica's healing list is empty): FLIP - Odd Jobs' player alias is empty after a load (the same
+		// thing happens to every FLIP alias here), so its hourly tick never ran. The dll now runs it: Tick once a game hour
+		// (and right after a load) when you look at someone / open a dialogue, and the potion check before you talk.
+		void OddJobs(const char* a_fn) {
+			auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
+			if (!vm) return;
+			RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> cb;
+			vm->DispatchStaticCall("FLIP_OddJobs", a_fn, RE::MakeFunctionArguments(), cb);  // the vm owns the arguments
+		}
+		void OddJobsTick() {
+			static float s_last = -1.0f;
+			const float now = RE::Calendar::GetSingleton()->GetHoursPassed();
+			if (s_last >= 0.0f && now - s_last < 1.0f && now >= s_last) return;
+			s_last = now;
+			// a hold's list that says N people but names nobody (its people were lost) gets a fresh list now (Papyrus
+			// FLIP_OddJobs.Refresh); otherwise the normal weekly check
+			auto* qs = Mine<RE::BGSListForm>(0x810);
+			bool fixed = false;
+			for (std::uint32_t h = 0; qs && h < qs->forms.size(); ++h) {
+				auto* q = qs->forms[h] ? qs->forms[h]->As<RE::TESQuest>() : nullptr;
+				auto* cnt = Mine<RE::TESGlobal>(0x840 + h);
+				if (!q || !cnt || cnt->value < 1.0f || !q->IsRunning()) continue;
+				const auto it = q->refAliasMap.find(2);  // R0
+				if (it == q->refAliasMap.end() || !it->second.get()) {
+					auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
+					RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> cb;
+					if (vm) vm->DispatchStaticCall("FLIP_OddJobs", "Refresh", RE::MakeFunctionArguments(std::move(q), static_cast<std::int32_t>(h)), cb);
+					fixed = true;
+					logger::info("FlipTrade: odd jobs - {} said {} hurt but named nobody, new list", q->GetName(), cnt->value);
+				}
+			}
+			if (!fixed) OddJobs("Tick");
+		}
+
 		void Sell(int a_cat, int a_slot) {
 			auto* npc = Speaker();
 			auto* pc = PC();
 			if (!npc || !pc || a_cat < 0 || a_cat >= static_cast<int>(g_cats.size()) || a_slot < 0 || a_slot >= kSlots) return;
 			auto& c = g_cats[a_cat];
-			if (!IsVendor(c, npc) || (c.permit && !PermitOK(npc))) return;
+			if (KindOf(npc) != c.idx || (c.permit && !PermitOK(npc))) return;
 			const auto w = Week(c);
 			if (a_slot >= static_cast<int>(w.size()) || Sold(c, a_slot)) return;
 			const auto& it = c.pool[w[a_slot]];
@@ -172,11 +240,14 @@ namespace FlipTrade {
 			}
 			pc->RemoveItem(obj, n, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
 			const auto gold = static_cast<std::int32_t>(std::lround(it.price * n * (a_slot == 0 ? c.bonus : 1.f)));
-			if (gold > 0 && g_gold) pc->AddObjectToContainer(g_gold, nullptr, gold, nullptr);
+			if (gold > 0 && g_gold) {
+				pc->AddObjectToContainer(g_gold, nullptr, gold, nullptr);
+				GoldSound();
+			}
 			c.sold->value = static_cast<float>(static_cast<int>(c.sold->value) | (1 << a_slot));
 			RE::DebugNotification(std::format("Sold {} {} for {} gold.", n, Name(it.id), gold).c_str());
 			logger::info("FlipTrade: kind {} sold {} x{} to {} for {}", c.idx, Name(it.id), n, npc->GetName(), gold);
-			Refresh(c, npc);
+			Refresh(c, npc, c.idx);
 		}
 
 		class Sink :
@@ -189,16 +260,27 @@ namespace FlipTrade {
 			static Sink* Get() { static Sink s; return &s; }
 			RE::BSEventNotifyControl ProcessEvent(const SKSE::CrosshairRefEvent* e, RE::BSTEventSource<SKSE::CrosshairRefEvent>*) override {
 				if (e && e->crosshairRef)
-					if (auto* a = e->crosshairRef->As<RE::Actor>()) RefreshAll(a);
+					if (auto* a = e->crosshairRef->As<RE::Actor>()) {
+						RefreshAll(a);
+						OddJobsTick();
+						if (auto* hurt = Mine<RE::TESFaction>(0x801); hurt && a->IsInFaction(hurt)) OddJobs("Check");  // potion on you?
+					}
 				return RE::BSEventNotifyControl::kContinue;
 			}
 			RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent* e, RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override {
-				if (e && e->opening && e->menuName == RE::DialogueMenu::MENU_NAME)
+				if (e && e->opening && e->menuName == RE::DialogueMenu::MENU_NAME) {
 					SKSE::GetTaskInterface()->AddTask([] { RefreshAll(Speaker()); });
+					OddJobs("Check");
+				}
 				return RE::BSEventNotifyControl::kContinue;
 			}
 			RE::BSEventNotifyControl ProcessEvent(const RE::TESContainerChangedEvent* e, RE::BSTEventSource<RE::TESContainerChangedEvent>*) override {
 				if (!e || (e->newContainer != 0x14 && e->oldContainer != 0x14)) return RE::BSEventNotifyControl::kContinue;
+				if (e->baseObj == 0xF && e->newContainer == 0x14 && e->oldContainer == 0 && !e->reference && e->itemCount > 0) {
+					auto* ui = RE::UI::GetSingleton();
+					if (!ui->IsMenuOpen(RE::BarterMenu::MENU_NAME) && !ui->IsMenuOpen(RE::ContainerMenu::MENU_NAME) && !ui->IsMenuOpen(RE::GiftMenu::MENU_NAME))
+						SKSE::GetTaskInterface()->AddTask([] { GoldSound(); });
+				}
 				if (RE::UI::GetSingleton()->IsMenuOpen(RE::BarterMenu::MENU_NAME))
 					for (auto& c : g_cats)
 						if (std::any_of(c.pool.begin(), c.pool.end(), [&](const Item& x) { return x.id == e->baseObj; })) {
@@ -225,6 +307,16 @@ namespace FlipTrade {
 		if (ini.LoadFile("Data/SKSE/Plugins/EquipmentDurability/Native.ini") < 0) return;
 		g_foodKw = RE::TESForm::LookupByID<RE::BGSKeyword>(0x8CDEA);
 		g_gold = RE::TESForm::LookupByID<RE::TESBoundObject>(0xF);
+		g_storeKw = RE::TESForm::LookupByID<RE::BGSKeyword>(0x1CB86);
+		{
+			std::string pr = ini.GetValue("Trade", "Priority", "1,7,2,4,6,5,0,3");
+			for (std::size_t a = 0; a < pr.size();) {
+				auto b = pr.find(',', a);
+				if (b == std::string::npos) b = pr.size();
+				g_order.push_back(std::atoi(pr.substr(a, b - a).c_str()));
+				a = b + 1;
+			}
+		}
 		for (RE::FormID id : { 0x5091D, 0x5091C, 0x5091B, 0x51592, 0x806A8, 0x50921, 0x51593, 0x806A9, 0x806AA, 0x7F6BE })
 			g_notGeneral.push_back(RE::TESForm::LookupByID<RE::TESFaction>(id));
 		for (int k = 0; k < 8; ++k) {
@@ -236,6 +328,7 @@ namespace FlipTrade {
 			c.food = ini.GetBoolValue(sec.c_str(), "Food", false);
 			c.merchant = ini.GetBoolValue(sec.c_str(), "Merchant", false);
 			c.permit = ini.GetBoolValue(sec.c_str(), "Permit", false);
+			c.store = ini.GetBoolValue(sec.c_str(), "Store", false);
 			c.bonus = static_cast<float>(ini.GetDoubleValue(sec.c_str(), "BonusMult", 2.0));
 			c.kinds = static_cast<int>(ini.GetLongValue(sec.c_str(), "SellKinds", 5));
 			const int defMax = static_cast<int>(ini.GetLongValue(sec.c_str(), "Max", 10));
@@ -281,8 +374,8 @@ namespace FlipTrade {
 				logger::info("FlipTrade: kind {} skipped (esp records {}, {} items)", k, c.vendor != nullptr, c.pool.size());
 				continue;
 			}
-			logger::info("FlipTrade: kind {} ({}) - {} items, {} factions, {} named, food {}, permit {}", k, c.what, c.pool.size(), c.factions.size(),
-				c.named.size(), c.food, c.permit);
+			logger::info("FlipTrade: kind {} ({}) - {} items, {} factions, {} named, food {}, permit {}, store {}", k, c.what, c.pool.size(), c.factions.size(),
+				c.named.size(), c.food, c.permit, c.store);
 			g_cats.push_back(std::move(c));
 		}
 		if (g_cats.empty()) return;

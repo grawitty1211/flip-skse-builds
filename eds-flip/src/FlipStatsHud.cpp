@@ -2615,6 +2615,17 @@ namespace FlipStatsHud {
 				piece("P2_C1", cc[1]);
 				piece("P2_C2", cc[2]);
 				Vis(N(a_g, "PAGE2"), any);
+				// Dec 13 p2c (user screenshot: the rings drawn over page 2): a check line every 3 s while page 2 is fully up
+				static double s_diag = 0.0;
+				static int s_n = 0;
+				if (g_page == 1 && sw > 0.6 && op > 0.6 && Now() > s_diag && s_n < 12) {
+					s_diag = Now() + 3.0;
+					++s_n;
+					auto* r = N(a_g, "RINGS");
+					auto* c = N(a_g, "CARD");
+					logger::info("FlipStatsHud: page 2 check - rings {} hidden {} scale {:.2f} world {:.2f}, gear card hidden {}, rs {:.2f}", r ? "found" : "MISSING",
+						r && r->GetAppCulled(), r ? r->local.scale : -1.0f, r ? r->world.scale : -1.0f, c && c->GetAppCulled(), rs);
+				}
 			}
 			void Lock(RE::NiAVObject* a_o, int a_k, float a_sc) {
 				a_o->local.translate = RE::NiPoint3(kLockT[a_k][0], kLockT[a_k][1], kLockT[a_k][2]);

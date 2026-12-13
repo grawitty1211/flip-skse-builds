@@ -1,0 +1,65 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -2640,6 +2640,24 @@
+ 
+ 	void Revert() { g_paid.clear(); }
+ 
++	// Dec 13: Speech / Wayfarer guides teach LoreRim's own perks again. Like Craft Guides does for Alchemy / Enchanting in
++	// its esp, a perk a guide teaches can't be bought with a perk point: a GetLevel < 0 condition (never true) goes in front.
++	bool LockPerk(RE::BGSPerk* a_perk) {
++		using FID = RE::FUNCTION_DATA::FunctionID;
++		using Op = RE::CONDITION_ITEM_DATA::OpCode;
++		for (auto* c = a_perk->perkConditions.head; c; c = c->next)
++			if (c->data.functionData.function.get() == FID::kGetLevel && c->data.flags.opCode == Op::kLessThan) return false;
++		auto* c = new RE::TESConditionItem();
++		c->data.functionData.function = decltype(c->data.functionData.function)(FID::kGetLevel);
++		c->data.flags.opCode = Op::kLessThan;
++		c->data.flags.isOR = false;
++		c->data.comparisonValue.f = 0.0f;
++		c->data.object = decltype(c->data.object)(RE::CONDITIONITEMOBJECT::kSelf);
++		c->next = a_perk->perkConditions.head;
++		a_perk->perkConditions.head = c;
++		return true;
++	}
++
+ 	void Init() {
+ 		g_on = IniOn("Guides");
+ 		if (!g_on) return;
+@@ -2677,8 +2695,13 @@
+ 		src->AddEventSink<RE::TESQuestStageEvent>(QuestSink::Get());
+ 		src->AddEventSink<RE::TESContainerChangedEvent>(BoxSink::Get());
+ 		SKSE::GetModCallbackEventSource()->AddEventSink(JobSink::Get());
+-		int per[5] = {};
+-		for (auto& g : g_guides) per[g.tree]++;
++		int per[5] = {}, locked = 0;
++		for (auto& g : g_guides) {
++			per[g.tree]++;
++			if (g.tree == 2 || g.tree == 3)
++				for (auto* p : g.perks) locked += LockPerk(p);
++		}
++		logger::info("FlipGuides: {} Speech / Wayfarer perks locked to their guides", locked);
+ 		logger::info("FlipGuides: on - {} guides (alchemy {}, enchanting {}, speech {}, wayfarer {}, smithing {}; {} not loaded), quests {}%, jobs {}%, satchel box {:08X}",
+ 			g_guides.size(), per[0], per[1], per[2], per[3], per[4], missing, g_questPct, g_jobPct, g_box);
+ 	}
+@@ -4620,7 +4643,10 @@
+ 
+ 	void Init() {
+ 		g_on = IniOn("PerkTree");
+-		if (!g_on) return;
++		// Dec 13: the HUD, trades and fauna no longer hang on the perk tree being on (user went back to LoreRim's own perks)
++		{ void FlipStatsHudInit(); FlipStatsHudInit(); }   // Dec 11: meters only with the compass in hand (FlipStatsHud.cpp)
++		{ void FlipTradeInit(); FlipTradeInit(); }   // Dec 11: shared weekly turn-in lists per vendor kind (FlipTrade.cpp)
++		if (!g_on) { logger::info("FlipPerkTree: off (game's own perk menu, no perk book / level-up card)"); return; }
+ 		CSimpleIniA ini;
+ 		ini.SetUnicode();
+ 		ini.SetMultiKey(false);
+@@ -4648,8 +4674,6 @@
+ 		REL::Relocation<std::uintptr_t> vt{ RE::VTABLE_StatsMenu[1] };
+ 		InputHook::func = vt.write_vfunc(0x1, InputHook::thunk);
+ 		{ void FlipPerkBookInit(); FlipPerkBookInit(); }   // Dec 10: the One-Handed perk book (FlipPerkBook.cpp)
+-		{ void FlipStatsHudInit(); FlipStatsHudInit(); }   // Dec 11: meters only with the compass in hand (FlipStatsHud.cpp)
+-		{ void FlipTradeInit(); FlipTradeInit(); }   // Dec 11: shared weekly turn-in lists per vendor kind (FlipTrade.cpp)
+ 		logger::info("FlipPerkTree: on, {} clusters, open global {}", g_clusters.size(), g_open ? "set" : "none");
+ 	}
+ }

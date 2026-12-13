@@ -163,25 +163,41 @@ namespace FlipFauna {
 
 	// hare / rabbit races bigger, their shared movement type (Hare_Default_MT, used by all three) slower: final speed =
 	// scale x the new MOVT speed = a_speed x the old one
+	// Dec 13 (user: the hares still sprint off at full speed): their movement comes from the animations' own motion, so the
+	// movement-type speeds alone changed nothing. Now their animations play at HareSpeed too (the time step handed to
+	// Character::UpdateAnimation, the way Precision's hit-stop slows actors), and running is off: run = walk speed.
+	std::vector<RE::TESRace*> g_hareRaces;
+	float g_hareAnim = 1.0f;
+	struct AnimHook {
+		static void thunk(RE::Character* a_this, float a_delta) {
+			if (g_hareAnim < 0.999f && a_this)
+				if (auto* r = a_this->GetRace(); r && std::find(g_hareRaces.begin(), g_hareRaces.end(), r) != g_hareRaces.end()) a_delta *= g_hareAnim;
+			func(a_this, a_delta);
+		}
+		static inline REL::Relocation<decltype(thunk)> func;
+	};
 	void SlowHares(float a_scale, float a_speed) {
 		a_scale = std::clamp(a_scale, 0.5f, 4.0f);
 		a_speed = std::clamp(a_speed, 0.05f, 2.0f);
 		auto* dh = RE::TESDataHandler::GetSingleton();
-		int races = 0;
 		for (auto* f : { RE::TESForm::LookupByID(0x6DC99), dh->LookupForm(0x80F, "ccVSVSSE002-Pets.esl"), dh->LookupForm(0x8F, "Fury - Animal Taming of Skyrim.esl") })
 			if (auto* r = f ? f->As<RE::TESRace>() : nullptr) {
 				r->data.height[0] *= a_scale;
 				r->data.height[1] *= a_scale;
-				races++;
+				g_hareRaces.push_back(r);
 			}
 		auto* mt = RE::TESForm::LookupByID<RE::BGSMovementType>(0x6E27A);  // Hare_Default_MT
 		if (mt) {
 			auto& sp = mt->movementTypeData.defaultData.speeds;
-			for (int d = RE::Movement::SPEED_DIRECTIONS::kLeft; d <= RE::Movement::SPEED_DIRECTIONS::kBack; ++d)
+			for (int d = RE::Movement::SPEED_DIRECTIONS::kLeft; d <= RE::Movement::SPEED_DIRECTIONS::kBack; ++d) {
+				sp[d][RE::Movement::MaxSpeeds::kRun] = sp[d][RE::Movement::MaxSpeeds::kWalk];  // Dec 13 (user): no running at all
 				for (int k = 0; k < RE::Movement::MaxSpeeds::kTotal; ++k) sp[d][k] *= a_speed / a_scale;
+			}
 		}
-		logger::info("FlipFauna: {} hare races x{:.2f} size, movement x{:.2f} (forward run now {:.0f})", races, a_scale, a_speed / a_scale,
-			mt ? mt->movementTypeData.defaultData.speeds[RE::Movement::SPEED_DIRECTIONS::kForward][RE::Movement::MaxSpeeds::kRun] : -1.0f);
+		g_hareAnim = a_speed;
+		if (!g_hareRaces.empty() && a_speed < 0.999f) AnimHook::func = REL::Relocation<std::uintptr_t>{ RE::VTABLE_Character[0] }.write_vfunc(0x7D, AnimHook::thunk);
+		logger::info("FlipFauna: {} hare races x{:.2f} size, animations x{:.2f}, no running, movement x{:.2f} (forward run now {:.0f})", g_hareRaces.size(), a_scale, a_speed,
+			a_speed / a_scale, mt ? mt->movementTypeData.defaultData.speeds[RE::Movement::SPEED_DIRECTIONS::kForward][RE::Movement::MaxSpeeds::kRun] : -1.0f);
 	}
 
 	void Init() {

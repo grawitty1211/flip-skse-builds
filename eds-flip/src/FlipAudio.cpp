@@ -17,6 +17,9 @@
 #include <cstring>
 #include <numbers>
 #include <thread>
+#include <share.h>
+#include <fstream>
+#include <filesystem>
 #include <vector>
 
 namespace FlipAudio {
@@ -241,43 +244,153 @@ namespace FlipAudio {
 	}
 }
 
-// FLIP Dec 13 (user: no screenshot on saves except your own, they hitch and blank the screen): a one-time look at how the
-// game asks for the save screenshot, so the skip can be built on facts. Logs the game code around the request (already
-// decrypted in memory, and before Engine Fixes patches it at data load) and every change of the "save screenshot requested"
-// flag with its time. Ids are the ones Engine Fixes' save screenshot fix uses on this runtime (1.6.1170).
+// FLIP Dec 13 (user: "remove the screenshotting during every save except the custom saves ... and any other instance where
+// the game automatically takes screenshots ... give the saves a default thumbnail"). How the game does it (code read from
+// memory by the zzm5 dump, runtime 1.6.1170; the same spots Engine Fixes' SaveScreenshots fix patches nearby):
+// - BGSSaveLoadManager's event loop (id 35772): a queued save (F5, our autosaves, Papyrus RequestSave) asks "screenshot
+//   ready?" (call at +0x1B8); if not, it requests one and waits a frame or more while the scene is rendered for it - the
+//   hitch and the blank frames. Now: no journal open -> "ready", the save goes ahead at once with no picture taken.
+// - The main loop (id 36555): while a menu that pauses the game is open it requests a screenshot for a possible save from
+//   that menu (condition call at +0x5C3). Now only while the Journal is open (your own saves keep their real picture).
+// - A save made without a picture gets SaveThumb.bmp (next to Native.ini; any 24/32-bit bmp, scaled) written into its
+//   picture block once the game has finished the file (.ess: header, then width x height x RGBA, then the packed rest).
+// Native.ini [SaveShots] Skip = false turns all of it off.
 namespace FlipShot {
-	void Dump(const char* a_what, std::uint64_t a_id, std::size_t a_from, std::size_t a_len) {
-		const auto at = REL::ID(a_id).address();
-		logger::info("FlipShot: {} = id {} rva 0x{:X}", a_what, a_id, at - REL::Module::get().base());
-		for (std::size_t o = 0; o < a_len; o += 32) {
-			std::string s;
-			for (std::size_t i = o; i < std::min(a_len, o + 32); ++i) s += std::format("{:02X}", *reinterpret_cast<const std::uint8_t*>(at + a_from + i));
-			logger::info("FlipShot: {} +{:03X} {}", a_what, a_from + o, s);
-		}
+	using ReadyFn = bool (*)();
+	using WantFn = bool (*)(void*);
+	REL::Relocation<ReadyFn> g_ready;
+	REL::Relocation<WantFn> g_want;
+	std::atomic<bool> g_watching{ false };
+	std::filesystem::path g_dir, g_bmp;
+
+	bool Journal() {
+		auto* ui = RE::UI::GetSingleton();
+		return ui && ui->IsMenuOpen(RE::JournalMenu::MENU_NAME);
 	}
-	void Diag() {
-		Dump("events", 35772, 0x0, 0x300);
-		Dump("menusave", 36555, 0x500, 0x180);
-		Dump("render", 105674, 0x0, 0x480);
-		const auto flag = REL::ID(403755).address();
-		logger::info("FlipShot: flag = id 403755 rva 0x{:X} value {}", flag - REL::Module::get().base(), *reinterpret_cast<std::uint32_t*>(flag));
-		std::thread([flag] {
-			const auto* f = reinterpret_cast<volatile std::uint32_t*>(flag);
-			std::uint32_t last = *f;
-			for (int n = 0; n < 400;) {
-				if (const std::uint32_t v = *f; v != last) {
-					logger::info("FlipShot: flag {} -> {}", last, v);
-					last = v;
-					++n;
-				}
-				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
+	// the default picture, w x h RGBA (nearest-neighbour from the bmp); empty if there is none
+	std::vector<std::uint8_t> Thumb(std::uint32_t a_w, std::uint32_t a_h) {
+		std::ifstream f(g_bmp, std::ios::binary);
+		std::vector<std::uint8_t> b((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+		if (b.size() < 54 || b[0] != 'B' || b[1] != 'M') return {};
+		auto u32 = [&](std::size_t o) { std::uint32_t v; std::memcpy(&v, &b[o], 4); return v; };
+		const std::uint32_t off = u32(10), bw = u32(18), bpp = b[28] | (b[29] << 8);
+		const std::int32_t bhRaw = static_cast<std::int32_t>(u32(22));
+		const std::uint32_t bh = static_cast<std::uint32_t>(std::abs(bhRaw));
+		if ((bpp != 24 && bpp != 32) || !bw || !bh || bw > 8192 || bh > 8192) return {};
+		const std::size_t stride = ((bw * bpp / 8) + 3) & ~std::size_t(3);
+		if (off + stride * bh > b.size()) return {};
+		std::vector<std::uint8_t> out(static_cast<std::size_t>(a_w) * a_h * 4);
+		for (std::uint32_t y = 0; y < a_h; ++y)
+			for (std::uint32_t x = 0; x < a_w; ++x) {
+				const std::uint32_t sx = x * bw / a_w, sy = y * bh / a_h;
+				const std::uint32_t row = bhRaw > 0 ? bh - 1 - sy : sy;  // positive height = bottom-up rows
+				const std::uint8_t* px = &b[off + row * stride + sx * (bpp / 8)];
+				std::uint8_t* o = &out[(static_cast<std::size_t>(y) * a_w + x) * 4];
+				o[0] = px[2], o[1] = px[1], o[2] = px[0], o[3] = 255;
 			}
+		return out;
+	}
+
+	// the picture block of a finished .ess: checks the header field by field before writing anything
+	bool Patch(const std::filesystem::path& a_ess) {
+		FILE* f = _wfsopen(a_ess.c_str(), L"r+b", _SH_DENYRW);  // fails while the game still has the file open
+		if (!f) return false;
+		bool ok = false;
+		char magic[13];
+		std::uint32_t hs = 0;
+		std::vector<std::uint8_t> h;
+		if (std::fread(magic, 1, 13, f) == 13 && !std::memcmp(magic, "TESV_SAVEGAME", 13) && std::fread(&hs, 4, 1, f) == 1 && hs >= 40 && hs < 4096) {
+			h.resize(hs);
+			if (std::fread(h.data(), 1, hs, f) == hs) {
+				std::size_t o = 8;  // version, save number
+				auto ws = [&] { if (o + 2 > hs) { o = hs + 1; return; } o += 2 + (h[o] | (h[o + 1] << 8)); };
+				std::uint32_t ver, w = 0, ht = 0;
+				std::memcpy(&ver, h.data(), 4);
+				ws();          // player name
+				o += 4;        // level
+				ws(), ws(), ws();  // location, game date, race
+				o += 2 + 4 + 4 + 8;  // sex, xp, xp to next, file time
+				if (o + 10 == hs && ver >= 12) {
+					std::memcpy(&w, &h[o], 4), std::memcpy(&ht, &h[o + 4], 4);
+					if (w && ht && w <= 4096 && ht <= 4096) {
+						const auto px = Thumb(w, ht);
+						ok = !px.empty() && std::fseek(f, 17 + static_cast<long>(hs), SEEK_SET) == 0 && std::fwrite(px.data(), 1, px.size(), f) == px.size();
+					}
+				}
+			}
+		}
+		std::fclose(f);
+		logger::info("FlipShot: {} - default picture {}", a_ess.filename().string(), ok ? "written" : "not written (format)");
+		return true;  // done with this file either way
+	}
+
+	// after a save went ahead without a picture: wait for its .ess to be finished (up to 60 s), then patch it
+	void Watch() {
+		if (g_watching.exchange(true)) return;
+		if (g_dir.empty()) {  // the game's ini is read by now: My Games\Skyrim Special Edition\<sLocalSavePath> (MO2: __MO_Saves)
+			const auto* st = RE::INISettingCollection::GetSingleton() ? RE::INISettingCollection::GetSingleton()->GetSetting("sLocalSavePath:General") : nullptr;
+			const char* sub = st && st->GetType() == RE::Setting::Type::kString && st->GetString() ? st->GetString() : "Saves\\";
+			if (auto dir = SKSE::log::log_directory()) g_dir = dir->parent_path() / sub;
+			logger::info("FlipShot: saves folder {}", g_dir.string());
+		}
+		const auto since = std::filesystem::file_time_type::clock::now() - std::chrono::seconds(2);
+		std::thread([since] {
+			std::filesystem::path last;
+			std::uintmax_t size = 0;
+			for (int i = 0; i < 300; ++i) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(200));
+				std::error_code ec;
+				std::filesystem::path best;
+				auto bestT = since;
+				for (const auto& e : std::filesystem::directory_iterator(g_dir, ec))
+					if (e.path().extension() == ".ess" && e.last_write_time(ec) > bestT) bestT = e.last_write_time(ec), best = e.path();
+				if (best.empty()) continue;
+				const auto sz = std::filesystem::file_size(best, ec);
+				if (best != last || sz != size || sz == 0) {  // still being written
+					last = best, size = sz;
+					continue;
+				}
+				if (Patch(best)) break;
+			}
+			g_watching = false;
 		}).detach();
+	}
+
+	bool Ready() {
+		if (Journal()) return g_ready();
+		Watch();
+		return true;
+	}
+	bool Want(void* a_ui) { return g_want(a_ui) && Journal(); }
+
+	void Install() {
+		CSimpleIniA ini;
+		ini.SetUnicode();
+		ini.LoadFile("Data/SKSE/Plugins/EquipmentDurability/Native.ini");
+		if (!ini.GetBoolValue("SaveShots", "Skip", true)) {
+			logger::info("FlipShot: off (Native.ini [SaveShots] Skip = false)");
+			return;
+		}
+		const auto a = REL::ID(35772).address() + 0x1B8, m = REL::ID(36555).address() + 0x5C3, m2 = REL::ID(36555).address() + 0x5CC;
+		auto target = [](std::uintptr_t at) { return at + 5 + *reinterpret_cast<const std::int32_t*>(at + 1); };
+		const auto* pa = reinterpret_cast<const std::uint8_t*>(a);
+		const auto* pm = reinterpret_cast<const std::uint8_t*>(m);
+		const auto* pm2 = reinterpret_cast<const std::uint8_t*>(m2);
+		if (*pa != 0xE8 || *pm != 0xE8 || *pm2 != 0xE8 || target(a) != target(m2)) {  // both must call the same "ready?" check
+			logger::warn("FlipShot: game code not as expected - save screenshots left alone");
+			return;
+		}
+		g_bmp = std::filesystem::path("Data/SKSE/Plugins/EquipmentDurability/SaveThumb.bmp");
+		auto& t = SKSE::GetTrampoline();
+		g_ready = t.write_call<5>(a, Ready);
+		g_want = t.write_call<5>(m, Want);
+		logger::info("FlipShot: queued saves skip the screenshot, menus take one only in the Journal");
 	}
 }
 
 extern "C" void FlipAudioEarly() {  // C linkage: main.cpp declares it inside extern "C" SKSEPlugin_Load
-	FlipShot::Diag();
+	FlipShot::Install();
 	FlipAudio::Early();
 }
 void FlipAudioRing(float a_level) { FlipAudio::g_ring.store(a_level, std::memory_order_relaxed); }  // 0..1

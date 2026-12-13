@@ -1,0 +1,177 @@
+// FLIP Dec 13 (user): "triple the fauna in the overworld - not caves - especially rabbits, skeevers, wolves; stray cows and
+// pheasants; Solstheim too; what's added must match the area (snow hares / snow animals up north)".
+// Skyrim places its wild animals as single spawn points: an actor whose base is a regional leveled list (LvlAnimal<Region>
+// Prey / Predator: plains, forest, canyon, marsh, hills, mountain snow, coast snow, forest snow) or a fixed one (EncHare,
+// EncWolf...). Every time such a spawn point's cell is attached (you come near) and its animal is alive, this places its
+// companions right on it (they spread out with their own wander AI):
+//   regional prey      -> another of the same list + a hare (stray cow 25% / pheasant 50% on non-snow prey spots)
+//   regional predators -> another of the same list + a wolf (ice wolf where the list is a snow one)
+//   hare / wolf / skeever / deer / elk / fox / wild goat / Solstheim's lists and boars -> two more of the same
+// The same lists = the same region (the game and Dynamic Animal Variants pick the snow / tundra variants by place).
+// Only exterior cells. Companions are dynamic actors: when they are out of the loaded area (or 9000+ units from you) they are
+// deleted again (nothing piles up in the save); killed ones don't come back for 10 game days (until the next launch at
+// most - ponytail: kept in memory only). After a load, companions already standing near a spawn point are counted, not
+// doubled. Tamed ones (Fury - Animal Taming: teammates) are left alone.
+// Native.ini [Fauna] Enabled (default 1).
+#include "SimpleIni.h"
+#include <algorithm>
+#include <chrono>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace FlipFauna {
+	namespace {
+		struct Rule {
+			std::vector<RE::TESBoundObject*> extras;
+			bool prey = false;  // cows / pheasants may join (non-snow)
+		};
+		std::unordered_map<RE::FormID, Rule> g_rules;  // spawn point base -> who joins it
+		std::unordered_set<RE::FormID> g_extraBases;   // to recognise companions (also after a load)
+		std::unordered_map<RE::FormID, float> g_cleared;  // spawn point ref -> game day its companions were killed
+		struct Extra { RE::ObjectRefHandle h; RE::FormID origin = 0; };
+		std::vector<Extra> g_extras;
+		RE::TESBoundObject *g_cow = nullptr, *g_pheasant = nullptr;
+		int g_placed = 0;
+
+		RE::TESBoundObject* Sky(RE::FormID a_id) { return RE::TESForm::LookupByID<RE::TESBoundObject>(a_id); }
+		RE::TESBoundObject* Mod(RE::FormID a_local, const char* a_file) {
+			auto* f = RE::TESDataHandler::GetSingleton()->LookupForm(a_local, a_file);
+			return f ? f->As<RE::TESBoundObject>() : nullptr;
+		}
+		float Today() { return RE::Calendar::GetSingleton()->GetDaysPassed(); }
+
+		// the base the spawn point was placed with (a leveled actor's own base is made at run time)
+		RE::FormID BaseId(RE::TESObjectREFR* a_ref) {
+			if (auto* x = a_ref->extraList.GetByType<RE::ExtraLeveledCreature>(); x && x->originalBase) return x->originalBase->GetFormID();
+			auto* b = a_ref->GetBaseObject();
+			return b ? b->GetFormID() : 0;
+		}
+		bool Companion(RE::Actor* a) {
+			return a && (a->GetFormID() >> 24) == 0xFF && !a->IsPlayerTeammate() && !a->IsCommandedActor() && !a->extraList.HasQuestObjectAlias() &&
+			       g_extraBases.contains(BaseId(a));
+		}
+		float Roll(RE::FormID a_id, std::uint32_t a_salt) {  // the same answer for a spawn point every time
+			return static_cast<float>(((a_id ^ a_salt) * 2654435761u) >> 16 & 0xFFFF) / 65535.0f;
+		}
+
+		void Spawn(RE::ObjectRefHandle a_h) {
+			auto ref = a_h.get();
+			auto* orig = ref ? ref->As<RE::Actor>() : nullptr;
+			auto* cell = orig ? orig->GetParentCell() : nullptr;
+			if (!orig || !cell || !cell->IsExteriorCell() || orig->IsDead() || orig->IsDisabled() || orig->IsDeleted()) return;
+			const auto it = g_rules.find(BaseId(orig));
+			if (it == g_rules.end()) return;
+			if (const auto c = g_cleared.find(orig->GetFormID()); c != g_cleared.end()) {
+				if (Today() - c->second < 10.0f) return;
+				g_cleared.erase(c);
+			}
+			std::vector<RE::TESBoundObject*> want = it->second.extras;
+			if (it->second.prey) {
+				if (g_cow && Roll(orig->GetFormID(), 0xC0) < 0.25f) want.push_back(g_cow);
+				if (g_pheasant && Roll(orig->GetFormID(), 0xB1) < 0.5f) want.push_back(g_pheasant);
+			}
+			int have = 0;  // companions already here (a quick re-attach, or saved with the game)
+			if (auto* tes = RE::TES::GetSingleton())
+				tes->ForEachReferenceInRange(orig, 2500.f, [&](RE::TESObjectREFR* r) {
+					if (auto* a = r ? r->As<RE::Actor>() : nullptr; a && Companion(a)) ++have;
+					return RE::BSContainer::ForEachResult::kContinue;
+				});
+			for (std::size_t i = static_cast<std::size_t>(have); i < want.size(); ++i) {
+				if (!want[i]) continue;
+				auto made = orig->PlaceObjectAtMe(want[i], false);
+				if (!made) continue;
+				g_extras.push_back({ made->GetHandle(), orig->GetFormID() });
+				if (++g_placed <= 5 || g_placed % 100 == 0) logger::info("FlipFauna: {} companions placed (latest {} at {})", g_placed, want[i]->GetName(), orig->GetName());
+			}
+		}
+
+		// companions out of reach go away; killed ones keep their spawn point quiet for 10 days
+		void Sweep() {
+			auto* pc = RE::PlayerCharacter::GetSingleton();
+			if (!pc || !pc->Is3DLoaded()) return;
+			const auto me = pc->GetPosition();
+			std::erase_if(g_extras, [&](Extra& e) {
+				auto ref = e.h.get();
+				auto* a = ref ? ref->As<RE::Actor>() : nullptr;
+				if (!a || a->IsDeleted()) return true;
+				if (a->IsPlayerTeammate()) return true;  // tamed: yours now
+				if (a->IsDead() && e.origin && !g_cleared.contains(e.origin)) g_cleared[e.origin] = Today();
+				auto* cell = a->GetParentCell();
+				if ((cell && cell->IsAttached()) && a->GetPosition().GetDistance(me) < 9000.f) return false;
+				a->Disable();
+				a->SetDelete(true);
+				return true;
+			});
+		}
+
+		class Sink : public RE::BSTEventSink<RE::TESCellAttachDetachEvent> {
+		public:
+			static Sink* Get() { static Sink s; return &s; }
+			RE::BSEventNotifyControl ProcessEvent(const RE::TESCellAttachDetachEvent* e, RE::BSTEventSource<RE::TESCellAttachDetachEvent>*) override {
+				auto* r = e && e->reference ? e->reference.get() : nullptr;
+				auto* a = r ? r->As<RE::Actor>() : nullptr;
+				if (!a || !e->attached) return RE::BSEventNotifyControl::kContinue;
+				if (Companion(a)) {  // one saved with the game: back under the sweep
+					const auto h = a->GetHandle();
+					SKSE::GetTaskInterface()->AddTask([h] {
+						if (std::none_of(g_extras.begin(), g_extras.end(), [&](const Extra& x) { return x.h == h; })) g_extras.push_back({ h, 0 });
+					});
+				} else if (g_rules.contains(BaseId(a))) {
+					const auto h = a->GetHandle();
+					SKSE::GetTaskInterface()->AddTask([h] { Spawn(h); });
+				}
+				return RE::BSEventNotifyControl::kContinue;
+			}
+		};
+	}
+
+	void Init() {
+		CSimpleIniA ini;
+		ini.SetUnicode();
+		ini.LoadFile("Data/SKSE/Plugins/EquipmentDurability/Native.ini");
+		if (!ini.GetBoolValue("Fauna", "Enabled", true)) {
+			logger::info("FlipFauna: off");
+			return;
+		}
+		auto* hare = Sky(0x6DC9D);     // EncHare
+		auto* wolf = Sky(0x23ABE);     // EncWolf
+		auto* wolfIce = Sky(0x23ABF);  // EncWolfIce
+		g_cow = Sky(0x23A90);          // EncCow
+		g_pheasant = Mod(0x9A1, "BIRDS.esl");  // Edmond's Nature Series EN_EncPheasant
+		auto same = [](RE::FormID a_id, int a_n) {
+			Rule r;
+			for (int i = 0; i < a_n; ++i) r.extras.push_back(Sky(a_id));
+			return r;
+		};
+		// regional prey lists: Plains, Forest, Canyon, Marsh / MountainSnow, SnowFields
+		for (RE::FormID id : { 0x422B1, 0x422AF, 0x422B4, 0x42478 }) g_rules[id] = { { Sky(id), hare }, true };
+		for (RE::FormID id : { 0x422B2, 0x65A3B }) g_rules[id] = { { Sky(id), hare }, false };
+		// regional predator lists: Forest, Plains, Canyon, Hills, Marsh / MountainSnow, CoastSnow, ForestSnow
+		for (RE::FormID id : { 0x1E7A0, 0x1E7A1, 0x422B3, 0xDC5A3, 0x422B7 }) g_rules[id] = { { Sky(id), wolf }, false };
+		for (RE::FormID id : { 0x1E7A3, 0x422B5, 0x422B0 }) g_rules[id] = { { Sky(id), wolfIce }, false };
+		// fixed ones: hare, wolf, ice wolf, skeever, deer (2), elk (2), fox, arctic fox, wild goat
+		for (RE::FormID id : { 0x6DC9D, 0x23ABE, 0x23ABF, 0x23AB7, 0xCF89D, 0xABEE0, 0x23A91, 0xABEDF, 0x829B3, 0x829B6, 0x2EBE2 }) g_rules[id] = same(id, 2);
+		// Solstheim (Dragonborn.esm): snow / forest predators and prey, wild boars
+		for (RE::FormID local : { 0x03A9C1, 0x03A9C2, 0x03A9C3, 0x03A9C4, 0x03284D })
+			if (auto* b = Mod(local, "Dragonborn.esm")) g_rules[b->GetFormID()] = { { b, b }, false };
+		std::erase_if(g_rules, [](const auto& kv) { return !Sky(kv.first) && !RE::TESForm::LookupByID(kv.first); });
+		for (auto& [id, r] : g_rules) {
+			std::erase(r.extras, nullptr);
+			for (auto* b : r.extras) g_extraBases.insert(b->GetFormID());
+		}
+		for (auto* b : { g_cow, g_pheasant })
+			if (b) g_extraBases.insert(b->GetFormID());
+		RE::ScriptEventSourceHolder::GetSingleton()->AddEventSink<RE::TESCellAttachDetachEvent>(Sink::Get());
+		std::thread([] {
+			for (;;) {
+				std::this_thread::sleep_for(std::chrono::seconds(3));
+				SKSE::GetTaskInterface()->AddTask([] { Sweep(); });
+			}
+		}).detach();
+		logger::info("FlipFauna: {} kinds of spawn point get companions (cow {}, pheasant {})", g_rules.size(), g_cow != nullptr, g_pheasant != nullptr);
+	}
+}
+
+void FlipFaunaInit() { FlipFauna::Init(); }

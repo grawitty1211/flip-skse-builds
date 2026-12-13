@@ -2118,7 +2118,7 @@ namespace FlipStatsHud {
 			// are drawn like the level now - each character slot <prefix>_k holds ready-made tiles <prefix>_k_<c> (0-9, p = %,
 			// m = -) and one is shown; nothing changes a material at run time (Text() slid each glyph's UVs, and the engine can share
 			// one material between look-alike quads). Right-aligned: the text ends at a_xEnd.
-			void Tiles(Group& a_g, const std::string& a_prefix, int a_n, std::string a_s, float a_h, float a_xEnd) {
+			void Tiles(Group& a_g, const std::string& a_prefix, int a_n, std::string a_s, float a_h, float a_xEnd, int a_align = 2) {
 				std::erase_if(a_s, [](char c) { return !((c >= '0' && c <= '9') || c == '%' || c == '-'); });
 				if (static_cast<int>(a_s.size()) > a_n) a_s = a_s.substr(a_s.size() - a_n);
 				auto& last = a_g.txt[a_prefix];
@@ -2126,7 +2126,7 @@ namespace FlipStatsHud {
 				last = a_s.empty() ? std::string("\x01") : a_s;
 				float w = 0.0f;
 				for (const char c : a_s) w += kAdv[c - 32] * a_h;
-				float x = a_xEnd - w;
+				float x = a_align == 1 ? a_xEnd - w / 2.0f : a_xEnd - w;
 				for (int k = 0; k < a_n; ++k) {
 					auto* o = N(a_g, std::format("{}_{}", a_prefix, k));
 					if (!o) continue;
@@ -2176,33 +2176,29 @@ namespace FlipStatsHud {
 					const Piece* p = bySlot[s];
 					Vis(slot, p != nullptr);
 					if (!p) continue;
-					slot->local.translate = RE::NiPoint3(2.45f, 4.0f - 1.6f * idx++, 0.0f);  // Dec 12u v4: the right column of the card
-					const int tier = p->brk ? 7 : std::clamp(static_cast<int>(std::floor((p->val - 100.0) / (2000.0 / 7.0))), 0, 6);
-					// user: the icon itself loses its fill as the piece wears - a dim base + 10 slices from the bottom up, in the temper
-					// colour (100 = sound / tempered = full, 0 = about to break)
-					const int seg = p->brk ? 0 : std::clamp(static_cast<int>(std::lround(std::min(p->val, 100.0) / 10.0)), 1, 10);
-					const std::string key = std::format("{}_{}_{}", p->icon, seg, tier);
+					// Dec 13 v9 (user): the card sits above the rings, landscape - gear in one row on top, centred
+					slot->local.translate = RE::NiPoint3((static_cast<float>(idx++) - (n - 1) / 2.0f) * 1.6f, 1.25f, 0.0f);
+					const int tier = std::clamp(static_cast<int>(std::floor((p->val - 100.0) / (2000.0 / 7.0))), 0, 6);
+					// user: black outline layer + the fill in the tier colour (ready-made, 5 strips) that empties from the top as the piece
+					// wears (100 = sound / tempered = full); broken = a red outline, no fill. No run-time tint (it never showed in the lit look)
+					const int seg = p->brk ? 0 : std::clamp(static_cast<int>(std::lround(std::min(p->val, 100.0) / 20.0)), 1, 5);
+					const std::string key = std::format("{}_{}_{}_{}", p->icon, seg, tier, p->brk);
 					auto& last = a_g.txt[std::format("DU_{}", s)];
 					if (last == key) continue;
 					last = key;
-					const std::string base = std::format("DU_{}_{}", s, p->icon), fill = base + "_F";
+					const std::string base = std::format("DU_{}_{}_", s, p->icon), fill = std::format("DU_{}_{}_{}_", s, p->icon, tier);
 					if (auto* nd = slot->AsNode())
 						for (auto& c : nd->GetChildren()) {
 							if (!c) continue;
 							const std::string_view nm = c->name.c_str();
-							if (nm == base) {
-								Vis(c.get(), true);
-								Tint(c.get(), p->brk ? kTier[7] : 0x4A4440);
-							} else if (nm.starts_with(fill) && nm.size() == fill.size() + 1) {
-								const int k = nm.back() - '0';
-								Vis(c.get(), k < seg);
-								if (k < seg) Tint(c.get(), kTier[tier]);
-							} else {
-								Vis(c.get(), false);
-							}
+							bool on = false;
+							if (nm == base + "O") on = !p->brk;
+							else if (nm == base + "R") on = p->brk;
+							else if (nm.starts_with(fill) && nm.size() == fill.size() + 1) on = nm.back() - '0' < seg;
+							Vis(c.get(), on);
 						}
 				}
-				for (int i = 0; i < kRes; ++i) Tiles(a_g, std::format("RS_{}_c", i), 5, std::format("{:.0f}{}", sn.res[i], kResist[i].pct ? "%" : ""), 1.5f, -0.244f);  // Dec 13 v4c: tiles like the level (Tiles), thin glyphs, 1.5 tall; centred between icon and gear, all inside the inner gold line (flick/card_prev.py)
+				for (int i = 0; i < kRes; ++i) Tiles(a_g, std::format("RS_{}_c", i), 4, std::format("{:.0f}", sn.res[i]), 1.05f, 0.0f, 1);  // Dec 13 v9: small numbers centred above their icons, no % (tiles like the level)
 			}
 
 			// ---- Dec 12m: our own models, hung on the skeleton --------------------------------------------------------
@@ -2292,10 +2288,10 @@ namespace FlipStatsHud {
 			// any more. First person: a fixed spot + turn in NPC L Hand's frame, so it moves AND turns with the hand like a spell cast
 			// from the palm (at the rest pose it sits where the old code put it, facing the camera: preview/lock.py on the Tab hold v3 and
 			// the compass v8 hold). Third person: turned to face the camera here.
-			constexpr float kLockT[2][3] = { { -1.884f, -7.314f, 2.771f }, { -0.75f, -7.329f, 6.215f } };  // vitals v5: on the palm (preview/lock.py palm_lock), Dec 13 v4: 2.5 further off it (user: the thumb / wrist covered the rings; preview/thumbchk2.py: the thumb tip comes 1.7 through); clock Dec 13: ON the dial (dial_lock)
+			constexpr float kLockT[2][3] = { { -1.776f, -6.574f, 0.916f },  /* Dec 13 v9: 2 units lower in the HUD plane (the card now sits above the rings) */ { -0.75f, -7.329f, 6.215f } };  // vitals v5: on the palm (preview/lock.py palm_lock), Dec 13 v4: 2.5 further off it (user: the thumb / wrist covered the rings; preview/thumbchk2.py: the thumb tip comes 1.7 through); clock Dec 13: ON the dial (dial_lock)
 			constexpr float kLockR[2][3][3] = { { { 0.9483f, -0.054f, -0.3128f }, { -0.3099f, -0.37f, -0.8758f }, { -0.0684f, 0.9274f, -0.3677f } },  // palm's turn, 55 % toward the camera
 				{ { 0.7248f, -0.6808f, -0.1052f }, { -0.543f, -0.4706f, -0.6955f }, { 0.424f, 0.5612f, -0.7108f } } };  // Dec 13: facing the camera, averaged over the hold loop
-			constexpr float kLockS[2] = { 1.4f, 1.0f };
+			constexpr float kLockS[2] = { 1.2f, 1.0f };  // Dec 13 v9: vitals 1.4 -> 1.2 (user screenshot: rings ~245 px, the card above them must stay on screen)
 			// Dec 12u v4 (user): the rings and the card show only once the healing draw is done; the card pops out from behind the
 			// rings like the perk book's cards (slight overshoot); let go of Tab -> the card slides back in, then the rings close,
 			// then the hand goes down (Lower() waits for this)
@@ -2320,7 +2316,7 @@ namespace FlipStatsHud {
 					// v5 (user): on the LEFT of the wheel (the screen's middle stays free); it grows out of the rings' edge with its
 					// inner edge held just outside them (rings 6.2 out, 0.5 gap, card 8.6 wide), so it never covers them
 					const float k = 0.35f + 0.65f * Back(cp);
-					c->local.translate = RE::NiPoint3(-(6.7f + 4.3f * k), 0.0f, 0.0f);
+					c->local.translate = RE::NiPoint3(0.0f, 6.6f + 3.44f * k, 0.0f);  // Dec 13 v9: above the rings (card 13.76 x 6.88, bottom edge held at 6.6)
 					c->local.scale = k;
 				}
 			}
@@ -2435,7 +2431,21 @@ namespace FlipStatsHud {
 								Extras(g);
 							}
 							const std::string lv = D(std::clamp<int>(pc->GetLevel(), 1, 999));
-							Line(g, 0, { { "LV_a", lv.substr(0, 1), 0.02f }, { "LV_b", lv.size() > 1 ? lv.substr(1, 1) : "", 0.02f }, { "LV_c", lv.size() > 2 ? lv.substr(2, 1) : "", 0.0f } }, 2.6f);
+							Line(g, 0, { { "LV_a", lv.substr(0, 1), 0.02f }, { "LV_b", lv.size() > 1 ? lv.substr(1, 1) : "", 0.02f }, { "LV_c", lv.size() > 2 ? lv.substr(2, 1) : "", 0.0f } }, 1.9f);  // Dec 13 v9: smaller, on the round plate
+							// Dec 13 v9 (user): the shout cooldown line between the gear and the resistances - full right after a shout, both
+							// halves collapse into the centre as the cooldown runs out (black outline always there)
+							static float shoutMax = 0.0f;
+							const float vr = std::max(0.0f, pc->GetVoiceRecoveryTime());
+							if (vr <= 0.0f) shoutMax = 0.0f;
+							else if (vr > shoutMax) shoutMax = vr;
+							const int sk = shoutMax > 0.0f ? std::clamp(static_cast<int>(std::ceil(vr / shoutMax * 20.0f)), 0, 20) : 0;
+							if (sk != g.k[4]) {
+								g.k[4] = sk;
+								for (int i = 0; i < 20; ++i) {
+									Vis(N(g, std::format("SB_L_{:02}", i)), i < sk);
+									Vis(N(g, std::format("SB_R_{:02}", i)), i < sk);
+								}
+							}
 						} else if (k >= 2) {
 							Ring(g, 4, "R_T", k == 3 ? chR : torch ? fuel : chL);
 						} else {

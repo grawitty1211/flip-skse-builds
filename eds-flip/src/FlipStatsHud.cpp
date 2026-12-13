@@ -55,6 +55,7 @@
 #include <numbers>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -62,6 +63,7 @@ float FlipTorchFuel();                                                    // Fli
 std::vector<std::pair<std::string, double>> FlipDurabilityIcons();       // DurabilityMenu.cpp: icon label + health (0-100+) per worn piece
 void FlipAudioMuffle(float a_cutoffHz, float a_gain);
 void FlipAudioRing(float a_level);  // FlipAudio.cpp (Dec 13: ear ringing)
+std::vector<std::tuple<std::string, float, float, float>> FlipDiseaseBuild();  // FlipNative.cpp (Dec 13): disease build-ups - name, points, threshold, fade a game hour
 
 namespace FlipStatsHud {
 	namespace {
@@ -2188,49 +2190,12 @@ namespace FlipStatsHud {
 				const float mx = o->GetPermanentActorValue(a_av) + pc->GetActorValueModifier(RE::ACTOR_VALUE_MODIFIER::kTemporary, a_av) + std::max(0.0f, o->GetActorValue(pen));
 				return mx > 0.0f ? std::clamp(o->GetActorValue(a_av) / mx, 0.0f, 1.0f) : 0.0f;
 			}
-			// Dec 13 v10 (user's changes.psd): side cards - an icon's black outline + 10 fill strips from the bottom, tan (_0_j) or
-			// red (_1_j); hunger / thirst fill as you are fed / watered (red at a quarter or less), the pack fills as you carry
-			// more (red over the limit)
-			void FillIcon(Group& a_g, const char* a_id, float a_frac, bool a_red) {
-				const int seg = a_frac <= 0.0f ? 0 : std::clamp(static_cast<int>(std::lround(a_frac * 10.0f)), 1, 10);
-				const std::string key = std::format("{}{}", seg, a_red ? 'r' : 't');
-				auto& last = a_g.txt[a_id];
-				if (last == key) return;
-				last = key;
-				for (int j = 0; j < 10; ++j) {
-					Vis(N(a_g, std::format("{}_0_{}", a_id, j)), !a_red && j < seg);
-					Vis(N(a_g, std::format("{}_1_{}", a_id, j)), a_red && j < seg);
-				}
-			}
-			std::string GoldStr(std::int32_t a_g) {  // never more than 5 characters: 845, 12.4k, 456k, 1.2M
-				if (a_g < 1000) return std::to_string(std::max(a_g, 0));
-				if (a_g < 100000) {
-					auto s = std::format("{:.1f}k", a_g / 1000.0);
-					if (s.ends_with(".0k")) s.erase(s.size() - 3, 2);
-					return s;
-				}
-				if (a_g < 1000000) return std::format("{}k", a_g / 1000);
-				auto s = std::format("{:.1f}M", std::min(a_g / 1000000.0, 99.9));
-				if (s.ends_with(".0M")) s.erase(s.size() - 3, 2);
-				return s;
-			}
 			float NeedFill(RE::FormID a_val, RE::FormID a_max, const char* a_file, float a_defMax) {  // 1 = full / watered, -1 = no mod
 				auto* dh = RE::TESDataHandler::GetSingleton();
 				auto* v = dh ? dh->LookupForm<RE::TESGlobal>(a_val, a_file) : nullptr;
 				auto* m = dh ? dh->LookupForm<RE::TESGlobal>(a_max, a_file) : nullptr;
 				const float mx = m && m->value > 0.0f ? m->value : a_defMax;
 				return v ? std::clamp(1.0f - v->value / mx, 0.0f, 1.0f) : -1.0f;
-			}
-			void Sides(Group& a_g, const Snap& a_sn) {
-				const float hu = NeedFill(0x81A, 0x80C, "ccQDRSSE001-SurvivalMode.esl", 468.0f);   // Survival Mode hunger (0 = full)
-				const float th = NeedFill(0x800, 0x802, "DVSsurvivaltweaks.esp", 600.0f);          // DVS thirst (0 = full)
-				FillIcon(a_g, "NH", hu, hu >= 0.0f && hu <= 0.25f);
-				FillIcon(a_g, "NT", th, th >= 0.0f && th <= 0.25f);
-				const float ex = NeedFill(0x816, 0x84A, "ccQDRSSE001-SurvivalMode.esl", 578.0f);  // Dec 13 v10c (user): tiredness - Survival Mode exhaustion (0 = rested)
-				FillIcon(a_g, "NE", ex, ex >= 0.0f && ex <= 0.25f);
-				const float wf = a_sn.carry > 0.0f ? a_sn.weight / a_sn.carry : 0.0f;
-				FillIcon(a_g, "WT", std::min(wf, 1.0f), wf > 1.0f);
-				Tiles(a_g, "GD_c", 5, GoldStr(a_sn.gold), 0.85f, 0.0f, 1);
 			}
 			// the level's XP progress (0..1)
 			float XpFrac() {
@@ -2329,7 +2294,6 @@ namespace FlipStatsHud {
 						}
 				}
 				for (int i = 0; i < kRes; ++i) Tiles(a_g, std::format("RS_{}_c", i), 4, std::format("{:.0f}", sn.res[i]), 1.05f, 0.0f, 1);  // Dec 13 v9: small numbers centred above their icons, no % (tiles like the level)
-				Sides(a_g, sn);  // Dec 13 v10
 			}
 
 			// ---- Dec 12m: our own models, hung on the skeleton --------------------------------------------------------
@@ -2428,15 +2392,181 @@ namespace FlipStatsHud {
 			// then the hand goes down (Lower() waits for this)
 			float Ease(float x) { x = std::clamp(x, 0.0f, 1.0f); return x * x * (3.0f - 2.0f * x); }
 			float Back(float x) { x = std::clamp(x, 0.0f, 1.0f) - 1.0f; return 1.0f + 2.6f * x * x * x + 1.6f * x * x; }
+			// ---- Dec 13: Tab page 2 (user: while holding Tab, scroll up -> buffs / debuffs / disease + the needs strip, scroll
+			// down -> back; it opens on the page it was left on; every piece animates in and out). The same nif and hand lock as
+			// page 1 ("use whatever method you use for the current tab menu"): PAGE2 = P2_S (strip) + P2_C0..2 (cards), free text
+			// (each glyph quad slides its UVs), bars slide their UVs (left half of the bar texture filled), colours baked in
+			int g_page = 0;               // 0 = rings + gear card, 1 = page 2
+			double g_swAt = -10.0;        // when the page last changed
+			double g_p2Next[2] = { 0.0, 0.0 };
+			constexpr const char* kPageFile = "Data/SKSE/Plugins/EquipmentDurability/FLIP_TabPage.txt";
+			void LoadPage() {
+				std::ifstream f(kPageFile);
+				int p = 0;
+				if (f >> p) g_page = p == 1 ? 1 : 0;
+			}
+			void SetPage(int a_p) {  // main thread; one change at a time (the last one must have finished)
+				if (a_p == g_page || Now() - g_swAt < 0.45 || !Tab::Shown() || g_closing) return;
+				g_page = a_p;
+				g_swAt = Now();
+				g_p2Next[0] = g_p2Next[1] = 0.0;
+				std::ofstream(kPageFile) << g_page;
+				static int s_log = 0;
+				if (s_log++ < 10) logger::info("FlipStatsHud: Tab page {}", g_page + 1);
+			}
+			constexpr float kNameH = 0.775f / 0.72f, kValH = 0.652f / 0.72f, kSubH = 0.571f / 0.72f, kGoldH = 0.61f / 0.72f;  // glyph cells (font = 0.72 cell)
+			constexpr float kRight = 9.62f / 2.0f - 0.57f, kGoldR = 15.0f - 0.65f, kCoin = 0.9f;  // = make_hud3p.py
+			float Width(const std::string& a_s, float a_h) {
+				float w = 0.0f;
+				for (const char c : a_s) w += kAdv[(c >= 32 && c <= 126 ? c : '?') - 32] * a_h;
+				return w;
+			}
+			std::string Fit(std::string a_s, float a_h, float a_w) {  // cut to a width, ".." at the end
+				for (auto& c : a_s)
+					if (c < 32 || c > 126) c = '?';
+				if (Width(a_s, a_h) <= a_w) return a_s;
+				while (!a_s.empty() && Width(a_s + "..", a_h) > a_w) a_s.pop_back();
+				return a_s + "..";
+			}
+			void Bar(RE::NiAVObject* a_o, float a_f) {  // a_f < 0: hidden
+				Vis(a_o, a_f >= 0.0f);
+				auto* p = a_f >= 0.0f ? Prop(a_o) : nullptr;
+				if (p && p->material) p->material->texCoordOffset[0] = RE::NiPoint2(0.5f - 0.5f * std::clamp(a_f, 0.0f, 1.0f), 0.0f);
+			}
+			struct Row {
+				std::string name, val, sub;
+				float frac = 1.0f, left = 0.0f;
+				int kind = 0;  // 0 timed / building up, 1 no end (constant), 2 caught
+			};
+			std::string Clock(float a_s) {
+				const int t = static_cast<int>(a_s);
+				return t >= 3600 ? std::format("{}h", t / 3600) : std::format("{}:{:02}", t / 60, t % 60);
+			}
+			std::vector<Row> FxRows(bool a_bad) {  // user: buffs = only ones with a timer (no gear / always-on); debuffs = everything
+				std::vector<Row> out;
+				auto* list = PC()->AsMagicTarget()->GetActiveEffectList();
+				if (!list) return out;
+				for (auto* ae : *list) {
+					auto* base = ae ? ae->GetBaseObject() : nullptr;
+					if (!base || base->data.flags.any(RE::EffectSetting::EffectSettingData::Flag::kHideInUI)) continue;
+					if (ae->flags.any(RE::ActiveEffect::Flag::kInactive, RE::ActiveEffect::Flag::kDispelled) || base->IsDetrimental() != a_bad) continue;
+					auto* sp = ae->spell;
+					if (sp && sp->GetSpellType() == RE::MagicSystem::SpellType::kDisease) continue;  // the disease card has those
+					const bool timed = ae->duration > 0.0f;
+					if (!a_bad && (!timed || (sp && sp->GetCastingType() == RE::MagicSystem::CastingType::kConstantEffect))) continue;
+					const char* nm = sp && sp->GetName() && *sp->GetName() ? sp->GetName() : base->GetName();
+					if (!nm || !*nm || std::any_of(out.begin(), out.end(), [&](const Row& r) { return r.name == nm; })) continue;  // one line per spell
+					Row r;
+					r.name = nm;
+					const char* en = base->GetName();
+					const std::string mg = std::abs(ae->magnitude) >= 1.0f ? std::format("{:.0f}", std::abs(ae->magnitude)) : "";
+					r.sub = en && *en && r.name != en ? (mg.empty() ? std::string(en) : std::format("{} {}", en, mg)) : mg;
+					if (timed) {
+						r.left = std::max(0.0f, ae->duration - ae->elapsedSeconds);
+						r.val = Clock(r.left);
+						r.frac = r.left / ae->duration;
+					} else {
+						r.kind = 1;
+						r.left = 1e9f;
+					}
+					out.push_back(std::move(r));
+				}
+				std::stable_sort(out.begin(), out.end(), [](const Row& a, const Row& b) { return a.left < b.left; });  // soonest to end on top
+				if (out.size() > 6) out.resize(6);
+				return out;
+			}
+			std::vector<Row> DiseaseRows() {  // caught ones, then FlipDisease's build-ups (most first)
+				std::vector<Row> out;
+				for (auto* s : PC()->GetActorRuntimeData().addedSpells)
+					if (s && s->GetSpellType() == RE::MagicSystem::SpellType::kDisease && s->GetName() && *s->GetName()) {
+						Row r;
+						r.name = s->GetName();
+						r.kind = 2;
+						r.sub = "cure: priest or potion";
+						out.push_back(std::move(r));
+					}
+				auto build = FlipDiseaseBuild();
+				std::sort(build.begin(), build.end(), [](const auto& a, const auto& b) { return std::get<1>(a) > std::get<1>(b); });
+				for (const auto& [nm, pts, cap, fade] : build) {
+					Row r;
+					r.name = nm;
+					r.val = std::format("{:.0f}/{:.0f}", pts, cap);
+					r.frac = cap > 0.0f ? pts / cap : 0.0f;
+					r.sub = std::format("fades {:.0f} a game hour", fade);
+					out.push_back(std::move(r));
+				}
+				if (out.size() > 6) out.resize(6);
+				return out;
+			}
+			void Rows(Group& a_g, int a_c, const std::vector<Row>& a_rows) {
+				for (int r = 0; r < 6; ++r) {
+					const std::string p = std::format("P2_{}_{}", a_c, r);
+					const bool on = r < static_cast<int>(a_rows.size());
+					Vis(N(a_g, p), on);
+					if (!on) continue;
+					const Row& x = a_rows[r];
+					Vis(N(a_g, p + "_inf"), x.kind == 1);
+					Vis(N(a_g, p + "_cg"), x.kind == 2);
+					const std::string val = x.kind == 0 ? Fit(x.val, kValH, 3.2f) : "";
+					Text(a_g, p + "_v", 7, val, kValH, 2, kRight);
+					const float vw = x.kind == 1 ? 0.65f : x.kind == 2 ? 2.9f : Width(val, kValH);
+					const std::string nm = Fit(x.name, kNameH, 2.0f * kRight - vw - 0.3f);
+					Text(a_g, p + "_n", 20, x.kind == 2 ? "" : nm, kNameH, 0, -kRight);
+					if (a_c == 2) Text(a_g, p + "_m", 20, x.kind == 2 ? nm : "", kNameH, 0, -kRight);
+					Text(a_g, p + "_s", 26, Fit(x.sub, kSubH, 2.0f * kRight), kSubH, 0, -kRight);
+					Bar(N(a_g, p + "_b"), x.kind == 0 ? x.frac : -1.0f);
+					if (a_c == 2) Bar(N(a_g, p + "_c"), x.kind == 2 ? 1.0f : -1.0f);
+				}
+			}
+			void Strip(Group& a_g) {  // hunger / thirst / tiredness fill as you are fed / watered / rested (as page 1's icons did)
+				Snap sn;
+				{
+					std::scoped_lock l(g_snapLock);
+					sn = g_snap;
+				}
+				const float f[4] = { NeedFill(0x81A, 0x80C, "ccQDRSSE001-SurvivalMode.esl", 468.0f), NeedFill(0x800, 0x802, "DVSsurvivaltweaks.esp", 600.0f),
+					NeedFill(0x816, 0x84A, "ccQDRSSE001-SurvivalMode.esl", 578.0f), sn.carry > 0.0f ? sn.weight / sn.carry : 0.0f };
+				for (int i = 0; i < 4; ++i) {
+					Text(a_g, std::format("P2_S_p{}", i), 5, f[i] < 0.0f ? "--" : std::format("{}%", std::lround(f[i] * 100.0f)), kValH, 2, 0.0f);
+					Bar(N(a_g, std::format("P2_S_b{}", i)), std::max(f[i], 0.0f));
+				}
+				std::string gs = std::to_string(std::max(sn.gold, 0));  // user: the full amount, "12,438"
+				for (int i = static_cast<int>(gs.size()) - 3; i > 0; i -= 3) gs.insert(static_cast<std::size_t>(i), ",");
+				Text(a_g, "P2_S_g", 13, gs, kGoldH, 2, kGoldR);
+				if (auto* c = N(a_g, "P2_S_coin")) c->local.translate.x = kGoldR - Width(gs, kGoldH) - 0.2f - kCoin / 2.0f;
+			}
+			void Page2(Group& a_g) {
+				Strip(a_g);
+				Rows(a_g, 0, FxRows(false));
+				Rows(a_g, 1, FxRows(true));
+				Rows(a_g, 2, DiseaseRows());
+			}
+			float Seg(double a_t, double a_from, double a_len) { return std::clamp(static_cast<float>((a_t - a_from) / a_len), 0.0f, 1.0f); }
 			void Pop(Group& a_g) {
-				const double op = Tab::Open(), cl = Tab::Closing();
-				float rs, cp;
-				if (cl >= 0.0) {
-					cp = 1.0f - std::min(1.0f, static_cast<float>(cl / Tab::kCardIn));
-					rs = 1.0f - Ease(static_cast<float>((cl - Tab::kCardIn) / Tab::kRingsIn));
+				const double op = Tab::Open(), cl = Tab::Closing(), sw = Now() - g_swAt;
+				float rs, cp, st, cc[3];
+				if (cl >= 0.0) {  // all done within kCardIn + kRingsIn (Lower() waits that long)
+					cp = 1.0f - Seg(cl, 0.0, Tab::kCardIn);
+					rs = 1.0f - Ease(Seg(cl, Tab::kCardIn, Tab::kRingsIn));
+					st = 1.0f - Seg(cl, 0.2, 0.2);
+					for (int i = 0; i < 3; ++i) cc[i] = 1.0f - Seg(cl, 0.05 * i, 0.15);
 				} else {
-					rs = Ease(static_cast<float>(op / 0.15));  // Dec 13: snappier (0.25 / 0.15-0.45 -> 0.15 / 0.05-0.25)
-					cp = std::clamp(static_cast<float>((op - 0.05) / 0.2), 0.0f, 1.0f);
+					rs = Ease(Seg(op, 0.0, 0.15));  // Dec 13: snappier (0.25 / 0.15-0.45 -> 0.15 / 0.05-0.25)
+					cp = Seg(op, 0.05, 0.2);
+					st = Seg(op, 0.0, 0.2);
+					for (int i = 0; i < 3; ++i) cc[i] = Seg(op, 0.05 + 0.05 * i, 0.2);
+				}
+				// a page change: the leaving page's pieces go back in while the new page's pop out, overlapping (user: seamless)
+				if (g_page == 1) {
+					cp = std::min(cp, 1.0f - Seg(sw, 0.0, 0.15));
+					rs = std::min(rs, 1.0f - Ease(Seg(sw, 0.1, 0.15)));
+					st = std::min(st, Seg(sw, 0.12, 0.2));
+					for (int i = 0; i < 3; ++i) cc[i] = std::min(cc[i], Seg(sw, 0.17 + 0.05 * i, 0.2));
+				} else {
+					for (int i = 0; i < 3; ++i) cc[i] = std::min(cc[i], 1.0f - Seg(sw, 0.04 * (2 - i), 0.15));
+					st = std::min(st, 1.0f - Seg(sw, 0.1, 0.15));
+					rs = std::min(rs, Ease(Seg(sw, 0.15, 0.15)));
+					cp = std::min(cp, Seg(sw, 0.2, 0.2));
 				}
 				if (auto* r = N(a_g, "RINGS")) {
 					Vis(r, rs > 0.01f);
@@ -2450,6 +2580,19 @@ namespace FlipStatsHud {
 					c->local.translate = RE::NiPoint3(0.0f, 6.6f + 3.44f * k, 0.0f);  // Dec 13 v9: above the rings (card 13.76 x 6.88, bottom edge held at 6.6)
 					c->local.scale = k;
 				}
+				bool any = false;  // page 2: each piece grows out of its own middle like the gear card
+				const auto piece = [&](const char* a_n, float a_v) {
+					auto* o = N(a_g, a_n);
+					if (!o) return;
+					Vis(o, a_v > 0.01f);
+					o->local.scale = 0.35f + 0.65f * Back(a_v);
+					any = any || a_v > 0.01f;
+				};
+				piece("P2_S", st);
+				piece("P2_C0", cc[0]);
+				piece("P2_C1", cc[1]);
+				piece("P2_C2", cc[2]);
+				Vis(N(a_g, "PAGE2"), any);
 			}
 			void Lock(RE::NiAVObject* a_o, int a_k, float a_sc) {
 				a_o->local.translate = RE::NiPoint3(kLockT[a_k][0], kLockT[a_k][1], kLockT[a_k][2]);
@@ -2588,7 +2731,10 @@ namespace FlipStatsHud {
 					for (int w = 0; w < 2; ++w) {
 						auto* o = Hang(k, w, on[k] && k < 2 && w == v ? Node(w == 1, w == 1 ? "NPC L Hand [LHnd]" : kAt[k]) : nullptr);  // fist rings off; 1st person: on the hand
 						if (!o) {
-							if (k == 0) g_g[0][w].k[0] = -1;  // closed: the next open reads the vitals at once (Dec 13)
+							if (k == 0) {
+								g_g[0][w].k[0] = -1;  // closed: the next open reads the vitals at once (Dec 13)
+								g_p2Next[w] = 0.0;    // ... and page 2
+							}
 							continue;
 						}
 						Group& g = g_g[k][w];
@@ -2599,6 +2745,12 @@ namespace FlipStatsHud {
 						else Face(o);
 						if (w == 1 && k == 1) DialFace(o, sc);  // Dec 13: the clock sits on the compass's own dial
 						if (k == 0) {
+							if (g_page == 1 || Now() - g_swAt < 0.6) {  // page 2 up (or just going): its lines every 0.5 s
+								if (const double tn = Now(); tn >= g_p2Next[w]) {
+									g_p2Next[w] = tn + 0.5;
+									Page2(g);
+								}
+							}
 							// Dec 13 (user): "only refresh on a change ... health and these things can only update every 2 seconds" - the
 							// rings, gear and resistances are read when the HUD opens, then every 2 s
 							static double nextVit[2] = { 0.0, 0.0 };
@@ -2870,6 +3022,20 @@ namespace FlipStatsHud {
 			static inline REL::Relocation<decltype(thunk)> func;
 		};
 
+		// Dec 13 (Tab page 2): the mouse wheel turns the page while Tab is held - the cameras must not zoom (scrolling down in
+		// first person would leave it): their input handlers are told they can't take a wheel event then
+		struct ZoomHook {
+			static bool Wheel(RE::InputEvent* a_ev) {
+				auto* b = a_ev ? a_ev->AsButtonEvent() : nullptr;
+				return b && b->GetDevice() == RE::INPUT_DEVICE::kMouse &&
+				       (b->GetIDCode() == RE::BSWin32MouseDevice::Key::kWheelUp || b->GetIDCode() == RE::BSWin32MouseDevice::Key::kWheelDown);
+			}
+			static bool First(RE::PlayerInputHandler* a_this, RE::InputEvent* a_ev) { return !(g_up && Wheel(a_ev)) && first(a_this, a_ev); }
+			static bool Third(RE::PlayerInputHandler* a_this, RE::InputEvent* a_ev) { return !(g_up && Wheel(a_ev)) && third(a_this, a_ev); }
+			static inline REL::Relocation<decltype(First)> first;
+			static inline REL::Relocation<decltype(Third)> third;
+		};
+
 		// a short tap: the press the game never saw, then its release
 		void Replay() {
 			static RE::ButtonEvent* e = nullptr;
@@ -2890,6 +3056,13 @@ namespace FlipStatsHud {
 			RE::BSEventNotifyControl ProcessEvent(RE::InputEvent* const* a_ev, RE::BSTEventSource<RE::InputEvent*>*) override {
 				for (auto* ev = a_ev ? *a_ev : nullptr; ev; ev = ev->next) {
 					auto* b = ev->AsButtonEvent();
+					if (ZoomHook::Wheel(ev)) {  // Dec 13: Tab held -> wheel up = page 2, down = page 1
+						if (g_up && b->IsPressed()) {
+							const int pg = b->GetIDCode() == RE::BSWin32MouseDevice::Key::kWheelUp ? 1 : 0;
+							SKSE::GetTaskInterface()->AddTask([pg] { H3::SetPage(pg); });
+						}
+						continue;
+					}
 					if (!b || b->GetDevice() != RE::INPUT_DEVICE::kKeyboard || b->GetIDCode() != g_key) continue;
 					g_keyHeld = !b->IsUp();
 					if (b->IsDown() && !g_up && CloseItemMenu()) {  // Dec 13: Tab closes the menu it is pressed in
@@ -2969,6 +3142,10 @@ namespace FlipStatsHud {
 		if (Swap::Hand::g_on) Swap::InstallUnequip();  // Dec 13 v4: put-aways animated too
 		if (g_key && RingItem()) {
 			TabHook::func = REL::Relocation<std::uintptr_t>{ RE::VTABLE_MenuOpenHandler[0] }.write_vfunc(0x5, TabHook::thunk);
+			ZoomHook::first = REL::Relocation<std::uintptr_t>{ RE::VTABLE_FirstPersonState[1] }.write_vfunc(0x1, ZoomHook::First);  // Dec 13: page 2
+			ZoomHook::third = REL::Relocation<std::uintptr_t>{ RE::VTABLE_ThirdPersonState[1] }.write_vfunc(0x1, ZoomHook::Third);
+			H3::LoadPage();
+			logger::info("FlipStatsHud: Tab page 2 ready - mouse wheel while Tab is held, opens on page {}", H3::g_page + 1);
 			static Sink sink;
 			RE::BSInputDeviceManager::GetSingleton()->AddEventSink(static_cast<RE::BSTEventSink<RE::InputEvent*>*>(&sink));
 		}

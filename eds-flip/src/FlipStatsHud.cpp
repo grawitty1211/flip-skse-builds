@@ -2548,10 +2548,33 @@ namespace FlipStatsHud {
 				return mx > 0.0f ? std::clamp(o->GetActorValue(av) / mx, 0.0f, 1.0f) : -1.0f;
 			}
 
+			// Dec 13 (user: half the hunger points to be full, the same time to get hungry): Needs Tweaks.esp halves the hunger
+			// scale (max 234, stages halved); the hunger rate and DVSMP's health -> hunger ratio must halve with it. Both are
+			// non-constant globals that saves carry (and Needs Tweaks' sleep script puts back what it saw), so every 5 s they
+			// are held at the half values (0 while that script freezes them for a sleep is left alone).
+			void HungerScale() {
+				static double next = 0.0;
+				const double t = Now();
+				if (t < next) return;
+				next = t + 5.0;
+				auto* dh = RE::TESDataHandler::GetSingleton();
+				static auto* rate = dh ? dh->LookupForm<RE::TESGlobal>(0x829, "ccQDRSSE001-SurvivalMode.esl") : nullptr;    // Survival_HungerNeedRate
+				static auto* ratio = dh ? dh->LookupForm<RE::TESGlobal>(0x804, "DVSsurvivaltweaks.esp") : nullptr;          // DVSMP_HealthHungerRatio
+				static int s_log = 0;
+				if (rate && rate->value > 29.3f) {
+					if (s_log++ < 4) logger::info("FlipStatsHud: hunger rate {:.2f} -> 29.25 / h (half scale)", rate->value);
+					rate->value = 29.25f;
+				}
+				if (ratio && ratio->value > 0.0051f) {
+					if (s_log++ < 4) logger::info("FlipStatsHud: health -> hunger ratio {:.4f} -> 0.005 (half scale)", ratio->value);
+					ratio->value = 0.005f;
+				}
+			}
 			void Tick() {
 				auto* pc = PC();
 				auto* pcam = RE::PlayerCamera::GetSingleton();
 				if (!pc || !pcam) return;
+				HungerScale();
 				const int v = pcam->IsInFirstPerson() ? 1 : 0;
 				auto* left = pc->GetEquippedObject(true);
 				const bool drawn = pc->AsActorState()->IsWeaponDrawn();

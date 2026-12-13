@@ -2226,6 +2226,8 @@ namespace FlipStatsHud {
 				const float th = NeedFill(0x800, 0x802, "DVSsurvivaltweaks.esp", 600.0f);          // DVS thirst (0 = full)
 				FillIcon(a_g, "NH", hu, hu >= 0.0f && hu <= 0.25f);
 				FillIcon(a_g, "NT", th, th >= 0.0f && th <= 0.25f);
+				const float ex = NeedFill(0x816, 0x84A, "ccQDRSSE001-SurvivalMode.esl", 578.0f);  // Dec 13 v10c (user): tiredness - Survival Mode exhaustion (0 = rested)
+				FillIcon(a_g, "NE", ex, ex >= 0.0f && ex <= 0.25f);
 				const float wf = a_sn.carry > 0.0f ? a_sn.weight / a_sn.carry : 0.0f;
 				FillIcon(a_g, "WT", std::min(wf, 1.0f), wf > 1.0f);
 				Tiles(a_g, "GD_c", 5, GoldStr(a_sn.gold), 0.85f, 0.0f, 1);

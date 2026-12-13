@@ -6,6 +6,10 @@
 // to find the class's shared vtable, whose CreateMasteringVoice is pointed at ours; when the game makes its mastering
 // voice, our effect is appended to its effect chain. XAudio2_7.dll is pinned so the patched vtable never unloads.
 // Native.ini [LowHealth] Muffle = 0 skips all of it (nothing is touched).
+// Dec 13 (user: "the shrill high-pitch sound we get when deafened - a subtle bit of it"): the same effect adds a faint
+// ringing AFTER the filter (it is in your head, so the muffle doesn't touch it): a ~7 kHz tone with a slow wobble,
+// FlipStatsHud sets its level (FlipAudioRing: faint while badly hurt, louder after a heavy blow, fading with it).
+// [LowHealth] Ringing = 0 turns it off, RingVolume scales it (1.0 default).
 #include "SimpleIni.h"
 #include <algorithm>
 #include <atomic>
@@ -22,7 +26,8 @@ namespace FlipAudio {
 		constexpr HR kOK = 0;
 		constexpr HR kNoInterface = static_cast<HR>(0x80004002);
 
-		std::atomic<float> g_cutoff{ 22000.0f }, g_gain{ 1.0f };
+		std::atomic<float> g_cutoff{ 22000.0f }, g_gain{ 1.0f }, g_ring{ 0.0f };
+		float g_ringScale = 1.0f;
 
 #pragma pack(push, 1)
 		struct WaveFormat { std::uint16_t tag, channels; std::uint32_t rate, avgBytes; std::uint16_t blockAlign, bits, cbSize; };
@@ -103,32 +108,53 @@ namespace FlipAudio {
 				}
 				auto* buf = static_cast<float*>(a_in[0].buffer);
 				const std::uint32_t frames = a_in[0].validFrames;
-				if (!a_enabled || !buf || a_in[0].flags == 0 || bits != 32 || rate < 8000.0f) return;
+				if (!a_enabled || !buf || bits != 32 || rate < 8000.0f) return;
+				const float ringTarget = std::clamp(g_ring.load(std::memory_order_relaxed), 0.0f, 1.0f) * 0.022f * g_ringScale;  // 1.0 = about -33 dBFS
+				const bool ringing = ringTarget > 1e-5f || ringAmp > 1e-5f;
+				if (a_in[0].flags == 0) {  // silent input: only the ringing has something to add
+					if (!ringing) return;
+					std::memset(buf, 0, sizeof(float) * frames * channels);
+					if (a_nOut && a_out) a_out[0].flags = 1;  // XAPO_BUFFER_VALID
+				}
 				const float target = std::clamp(g_cutoff.load(std::memory_order_relaxed), 80.0f, 22000.0f);
 				fc = std::exp(std::log(fc) + (std::log(target) - std::log(fc)) * 0.35f);  // glide per buffer (~10 ms)
 				const float gain = g_gain.load(std::memory_order_relaxed);
-				if (fc >= 18000.0f && gain > 0.999f) {
-					if (active) {
-						active = false;
-						Reset();
-					}
-					return;
+				const bool filter = !(fc >= 18000.0f && gain > 0.999f);
+				if (!filter && active) {
+					active = false;
+					Reset();
 				}
-				active = true;
+				if (!filter && !ringing) return;
+				active = filter;
 				const float w0 = 2.0f * std::numbers::pi_v<float> * std::min(fc, rate * 0.45f) / rate;
 				const float cs = std::cos(w0), alpha = std::sin(w0) / (2.0f * 0.7071f), a0 = 1.0f + alpha;
 				const float b0 = (1.0f - cs) * 0.5f / a0, b1 = (1.0f - cs) / a0, b2 = b0, a1 = -2.0f * cs / a0, a2 = (1.0f - alpha) / a0;
+				constexpr float kTwoPi = 2.0f * std::numbers::pi_v<float>;
+				const float glide = 1.0f - std::exp(-1.0f / (0.25f * rate));  // the ring's level moves over ~0.25 s
 				for (std::uint32_t f = 0; f < frames; ++f) {
 					float* s = buf + static_cast<std::size_t>(f) * channels;
+					float tone = 0.0f;
+					if (ringing) {
+						ringAmp += (ringTarget - ringAmp) * glide;
+						lfo += kTwoPi * 0.37f / rate;  // slow shimmer
+						if (lfo > kTwoPi) lfo -= kTwoPi;
+						phase += kTwoPi * (6950.0f + 18.0f * std::sin(lfo * 3.0f)) / rate;
+						if (phase > kTwoPi) phase -= kTwoPi;
+						tone = ringAmp * (0.8f + 0.2f * std::sin(lfo)) * std::sin(phase);
+					}
 					for (std::uint32_t c = 0; c < channels; ++c) {
-						float* st = z[c];  // x1 x2 y1 y2
-						const float x = s[c];
-						const float y = b0 * x + b1 * st[0] + b2 * st[1] - a1 * st[2] - a2 * st[3];
-						st[1] = st[0];
-						st[0] = x;
-						st[3] = st[2];
-						st[2] = (std::abs(y) < 1e-20f) ? 0.0f : y;
-						s[c] = y * gain;
+						float y = s[c];
+						if (filter) {
+							float* st = z[c];  // x1 x2 y1 y2
+							const float x = s[c];
+							y = b0 * x + b1 * st[0] + b2 * st[1] - a1 * st[2] - a2 * st[3];
+							st[1] = st[0];
+							st[0] = x;
+							st[3] = st[2];
+							st[2] = (std::abs(y) < 1e-20f) ? 0.0f : y;
+							y *= gain;
+						}
+						s[c] = y + (c < 2 ? tone : tone * 0.5f);  // front pair full, the rest softer
 					}
 				}
 			}
@@ -140,6 +166,7 @@ namespace FlipAudio {
 			float rate = 48000.0f, fc = 22000.0f;
 			bool active = false;
 			float z[8][4]{};
+			float ringAmp = 0.0f, phase = 0.0f, lfo = 0.0f;
 		};
 
 		LowPass g_lp;
@@ -170,8 +197,10 @@ namespace FlipAudio {
 		CSimpleIniA ini;
 		ini.SetUnicode();
 		bool on = true;
-		if (ini.LoadFile("Data/SKSE/Plugins/EquipmentDurability/Native.ini") >= 0)
+		if (ini.LoadFile("Data/SKSE/Plugins/EquipmentDurability/Native.ini") >= 0) {
 			on = ini.GetBoolValue("LowHealth", "Enabled", true) && ini.GetBoolValue("LowHealth", "Muffle", true);
+			g_ringScale = ini.GetBoolValue("LowHealth", "Ringing", true) ? static_cast<float>(ini.GetDoubleValue("LowHealth", "RingVolume", 1.0)) : 0.0f;
+		}
 		if (!on) {
 			logger::info("FlipAudio: muffle off");
 			return;
@@ -213,6 +242,7 @@ namespace FlipAudio {
 }
 
 extern "C" void FlipAudioEarly() { FlipAudio::Early(); }  // C linkage: main.cpp declares it inside extern "C" SKSEPlugin_Load
+void FlipAudioRing(float a_level) { FlipAudio::g_ring.store(a_level, std::memory_order_relaxed); }  // 0..1
 void FlipAudioMuffle(float a_cutoffHz, float a_gain) {
 	FlipAudio::g_cutoff.store(a_cutoffHz, std::memory_order_relaxed);
 	FlipAudio::g_gain.store(a_gain, std::memory_order_relaxed);

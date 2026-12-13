@@ -258,7 +258,48 @@ namespace FlipHunt {
 			}
 		};
 	}
+	// Dec 13 (user: cows and goats took no damage from me or my allies, minutes of hitting): Simple Offence Suppression MCM's
+	// perk (SPID'd to everyone) zeroes the player's and teammates' attack damage and damaging spells on anyone not hostile
+	// to the player. Animals are taken out of that unless they are a teammate, a summon or a player horse: an OR group is
+	// appended to the perk's target conditions (Mod Attack Damage and Mod Spell Magnitude, tab 2).
+	RE::TESConditionItem* Cond(RE::FUNCTION_DATA::FunctionID a_f, void* a_param, float a_value, bool a_orNext) {
+		auto* c = new RE::TESConditionItem();
+		c->data.functionData.function = decltype(c->data.functionData.function)(a_f);
+		c->data.functionData.params[0] = a_param;
+		c->data.flags.opCode = RE::CONDITION_ITEM_DATA::OpCode::kEqualTo;
+		c->data.flags.isOR = a_orNext;
+		c->data.comparisonValue.f = a_value;
+		c->data.object = decltype(c->data.object)(RE::CONDITIONITEMOBJECT::kSelf);
+		c->next = nullptr;
+		return c;
+	}
+	void FreeAnimals() {
+		using F = RE::FUNCTION_DATA::FunctionID;
+		auto* dh = RE::TESDataHandler::GetSingleton();
+		auto* perk = dh ? dh->LookupForm<RE::BGSPerk>(0xD63, "Simple Offence Suppression MCM.esp") : nullptr;
+		auto* animal = RE::TESForm::LookupByID<RE::BGSKeyword>(0x13798);  // ActorTypeAnimal
+		auto* horses = RE::TESForm::LookupByID<RE::TESFaction>(0x68D78);  // PlayerHorseFaction
+		if (!perk || !animal || !horses) {
+			logger::info("FlipHunt: Simple Offence Suppression perk not here ({}), animals left as they are", perk != nullptr);
+			return;
+		}
+		int done = 0;
+		for (auto* e : perk->perkEntries) {
+			if (!e || e->GetType() != RE::PERK_ENTRY_TYPE::kEntryPoint) continue;
+			auto* ep = static_cast<RE::BGSEntryPointPerkEntry*>(e);
+			if (ep->entryData.numArgs < 3 || ep->conditions.size() < 3) continue;
+			RE::TESConditionItem** tail = &ep->conditions[2].head;
+			while (*tail) tail = &(*tail)->next;
+			*tail = Cond(F::kHasKeyword, animal, 0.0f, true);
+			(*tail)->next = Cond(F::kGetPlayerTeammate, nullptr, 1.0f, true);
+			(*tail)->next->next = Cond(F::kIsCommandedActor, nullptr, 1.0f, true);
+			(*tail)->next->next->next = Cond(F::kGetInFaction, horses, 1.0f, false);
+			done++;
+		}
+		logger::info("FlipHunt: Simple Offence Suppression no longer shields animals ({} of its entries)", done);
+	}
 	void Init() {
+		FreeAnimals();
 		auto* dh = RE::TESDataHandler::GetSingleton();
 		g_animal = RE::TESForm::LookupByID<RE::BGSKeyword>(0x13798);  // ActorTypeAnimal
 		g_broth = dh->LookupForm<RE::EffectSetting>(0x810, "FLIP - Camp Broths.esp");  // FLIP_BrothHunterFx

@@ -1721,9 +1721,11 @@ namespace FlipStatsHud {
 					g_locked = a_on;
 					g_swapBusy = a_on;
 					using F = RE::ControlMap::UEFlag;
-					// Dec 13 v4b (user: "my character comes to a full stop ... he should be able to move freely"): walking stays on,
-					// only attacking, menus and activating wait for the hand
-					constexpr auto kLock = static_cast<F>(static_cast<std::uint32_t>(F::kFighting) | static_cast<std::uint32_t>(F::kMenu) | static_cast<std::uint32_t>(F::kActivate));
+					// Dec 13 v4b (user: "my character comes to a full stop ... he should be able to move freely"): walking stays on.
+					// Dec 13 v4d (user: shield put-away also sheathes the right weapon, swaps leave both hands sheathed): turning the
+					// FIGHTING controls off makes the game sheathe the weapons at once (Game.DisablePlayerControls abFighting) - that
+					// sheathe aborted every swap since zzl5. Only menus and activating wait for the hand now.
+					constexpr auto kLock = static_cast<F>(static_cast<std::uint32_t>(F::kMenu) | static_cast<std::uint32_t>(F::kActivate));
 					if (auto* cm = RE::ControlMap::GetSingleton()) cm->ToggleControls(kLock, !a_on);
 				}
 				void Hide(RE::PlayerCharacter* a_pc, bool a_on) {  // the old item's 1st-person 3D (left items hang on SHIELD, right on WEAPON)

@@ -1,0 +1,52 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index f8cfa8a..d4e67a9 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -1061,26 +1061,16 @@ namespace FlipLids {
+ 			if (last <= 0.f) g_track.clear();
+ 			return last;
+ 		}
+-		void Wake(double a_now, float a_hold) {  // shut now, then the random flicker open
+-			std::vector<std::pair<float, float>> k{ { 0.f, 1.f } };
+-			float t = a_hold;
+-			const float sc = std::clamp(g_wakeTime, 0.2f, 2.f);
+-			const auto U = [sc](float a, float b) { return FlipLids::U(a, b) * sc; };  // Dec 8: all wake steps x WakeTime
+-			k.push_back({ t, 1.f });
+-			const float c1 = U(0.62f, 0.82f);
+-			k.push_back({ t += U(0.08f, 0.18f), c1 });   // first crack
+-			k.push_back({ t += U(0.10f, 0.28f), c1 });
+-			const float c2 = U(0.86f, 0.95f);
+-			k.push_back({ t += U(0.07f, 0.12f), c2 });   // sinks back (not fully: one wake blur)
+-			k.push_back({ t += U(0.12f, 0.45f), c2 });
+-			if (U(0.f, 1.f) < 0.65f) {                    // a second, wider try that droops again
+-				const float c3 = U(0.35f, 0.55f), c4 = std::min(0.9f, c3 + U(0.15f, 0.3f));
+-				k.push_back({ t += U(0.12f, 0.2f), c3 });
+-				k.push_back({ t += U(0.10f, 0.3f), c3 });
+-				k.push_back({ t += U(0.08f, 0.12f), c4 });
+-				k.push_back({ t += U(0.05f, 0.2f), c4 });
+-			}
+-			k.push_back({ t += U(0.6f, 1.2f), 0.f });     // and open
++		// Dec 13 (user: the wake flutter - half open, sink back, open - is slow and feels laggy; just open, quickly, then one
++		// quick blink): held shut a_hold, open in 0.25 s, 0.2 s later one blink (shut in 0.07 s, 0.04 s shut, open in 0.12 s)
++		void Wake(double a_now, float a_hold) {
++			float t = std::max(0.0f, a_hold);
++			std::vector<std::pair<float, float>> k{ { 0.f, 1.f }, { t, 1.f } };
++			k.push_back({ t += 0.25f, 0.f });
++			k.push_back({ t += 0.20f, 0.f });
++			k.push_back({ t += 0.07f, 1.f });
++			k.push_back({ t += 0.04f, 1.f });
++			k.push_back({ t += 0.12f, 0.f });
+ 			g_track = std::move(k);
+ 			g_trackAt = a_now;
+ 		}
+@@ -1328,8 +1318,8 @@ namespace FlipLids {
+ 		const double now = Now();
+ 		if (g_wakeOn) {
+ 			std::lock_guard lk(g_lock);
+-			if (g_pend == 1 && now - g_pendAt > 0.3 && (g_faderA.load() < 0.05f || now - g_pendAt > 3.0)) { Wake(now, U(0.2f, 0.6f) * g_wakeTime); g_pend = 0; }
+-			if (g_pend == 2) { Wake(now, U(0.2f, 0.5f) * g_wakeTime); g_pend = 0; }
++			if (g_pend == 1 && now - g_pendAt > 0.3 && (g_faderA.load() < 0.05f || now - g_pendAt > 3.0)) { Wake(now, U(0.1f, 0.2f)); g_pend = 0; }  // Dec 13: shorter hold
++			if (g_pend == 2) { Wake(now, U(0.1f, 0.25f)); g_pend = 0; }
+ 			// Dec 13 (user: the eyes must never get stuck shut on a save or a load): shut and held by the track with no wake
+ 			// on its way and no sleep / wait going on for 6 s -> open (a missed SaveOpen, a load in the middle of a save...)
+ 			{

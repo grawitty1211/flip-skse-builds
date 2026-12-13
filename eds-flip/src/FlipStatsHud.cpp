@@ -1862,11 +1862,22 @@ namespace FlipStatsHud {
 					constexpr auto kLock = static_cast<F>(static_cast<std::uint32_t>(F::kMenu) | static_cast<std::uint32_t>(F::kActivate));
 					if (auto* cm = RE::ControlMap::GetSingleton()) cm->ToggleControls(kLock, !a_on);
 				}
-				void Hide(RE::PlayerCharacter* a_pc, bool a_on) {  // the old item's 1st-person 3D (left items hang on SHIELD, right on WEAPON)
+				// Dec 14 (user: Tab showed the shield "out" with the HUD on the palm in front of it): Improved Camera draws the
+				// 3rd-person body too, and its shield / weapon hang on the 3rd-person SHIELD / WEAPON nodes - both models are culled
+				int Cull(RE::PlayerCharacter* a_pc, const char* a_node, bool a_on) {
+					int n = 0;
+					for (bool fp : { true, false })
+						if (auto* root = a_pc ? a_pc->Get3D(fp) : nullptr)
+							if (auto* o = root->GetObjectByName(a_node)) {
+								o->SetAppCulled(a_on);
+								n += fp ? 1 : 2;
+							}
+					return n;
+				}
+				void Hide(RE::PlayerCharacter* a_pc, bool a_on) {  // the old item's 3D (left items hang on SHIELD, right on WEAPON)
 					if (g_hidden == a_on) return;
 					g_hidden = a_on;
-					if (auto* root = a_pc->Get3D(true))
-						if (auto* n = root->GetObjectByName(g_plan.left ? "SHIELD" : "WEAPON")) n->SetAppCulled(a_on);
+					Cull(a_pc, g_plan.left ? "SHIELD" : "WEAPON", a_on);
 				}
 			}
 			// Dec 13 hand split: Tab on the left arm only (first person = the 1st-person arms; Improved Camera shows those,
@@ -1889,9 +1900,9 @@ namespace FlipStatsHud {
 				void HideLeft(bool a_on) {
 					if (g_hid == a_on) return;
 					g_hid = a_on;
-					auto* pc = PC();
-					if (auto* root = pc ? pc->Get3D(true) : nullptr)
-						if (auto* n = root->GetObjectByName("SHIELD")) n->SetAppCulled(a_on);
+					const int n = Hand::Cull(PC(), "SHIELD", a_on);
+					static int s_n = 0;
+					if (s_n++ < 6) logger::info("FlipStatsHud: Tab - left item {} (SHIELD node: 1st person {}, 3rd person {})", a_on ? "hidden" : "shown", (n & 1) != 0, (n & 2) != 0);
 				}
 				bool Active() { return g_phase == 1 || g_phase == 2; }
 				double RaiseT() { return g_raiseT; }

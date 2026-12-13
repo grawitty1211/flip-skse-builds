@@ -2512,6 +2512,31 @@ namespace FlipStatsHud {
 				}
 				a_o->local.rotate = W.rotate.Transpose() * F;
 				a_o->local.scale = a_sc * kLockS[1] * (D - push) / std::max(D - 1.0f, 1.0f) / ws;  // the v5 sizes were made 1 unit off the dial
+				// Dec 13 v13 (user: with a weapon out the clock card sat on the compass): the hand then holds the compass like a
+				// torch, so the model reaches higher on screen than the dial's rim. Lift the card (its bottom edge is 4.69 clock
+				// units above the dial) clear of the compass model's own bound, seen from the camera; sheathed stays as it is.
+				if (pc->AsActorState()->IsWeaponDrawn()) {
+					RE::NiAVObject* model = dial;
+					for (int i = 0; i < 12 && model->parent && model->parent != root; ++i) {
+						if (std::string_view(model->parent->name.c_str()) == "SHIELD") break;
+						model = model->parent;
+					}
+					static int s_log = 0;
+					if (model->parent && model->parent != root) {
+						const auto& bd = model->worldBound;
+						const float sw = ws * a_o->local.scale;                                  // world units per clock unit
+						const float need = ((bd.center - d0).Dot(y) + bd.radius) * (D - push) / D + 0.3f * sw;
+						const float lift = need - 4.69f * sw;
+						if (lift > 0.0f) a_o->local.translate += (W.rotate.Transpose() * (y * lift)) / ws;
+						if (s_log < 3) {
+							s_log++;
+							logger::info("FlipStatsHud: weapon out - compass bound r {:.1f}, clock card lifted {:.1f}", bd.radius, std::max(lift, 0.0f));
+						}
+					} else if (s_log < 3) {
+						s_log++;
+						logger::info("FlipStatsHud: weapon out - compass model root not found under SHIELD, card not lifted");
+					}
+				}
 			}
 			float ChargeOf(bool a_left) {  // an enchanted weapon's charge 0..1, -1 for none
 				auto* pc = PC();

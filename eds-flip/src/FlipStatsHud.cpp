@@ -2565,18 +2565,21 @@ namespace FlipStatsHud {
 							}
 							const std::string lv = D(std::clamp<int>(pc->GetLevel(), 1, 999));
 							Line(g, 0, { { "LV_a", lv.substr(0, 1), 0.02f }, { "LV_b", lv.size() > 1 ? lv.substr(1, 1) : "", 0.02f }, { "LV_c", lv.size() > 2 ? lv.substr(2, 1) : "", 0.0f } }, 1.7f);  // Dec 13 v9: smaller, on the round plate; v10 1.7 (smaller plate)
-							// Dec 13 v9 (user): the shout cooldown line between the gear and the resistances - full right after a shout, both
-							// halves collapse into the centre as the cooldown runs out (black outline always there)
+							// Dec 13 v12 (user): the shout cooldown is an arc LEFT of the rings, the mirror of the adrenaline arc on the right:
+							// white when ready; during the cooldown a grey arc fills from the bottom up (the card's shout line is gone)
 							static float shoutMax = 0.0f;
 							const float vr = std::max(0.0f, pc->GetVoiceRecoveryTime());
+							int sk = 100;
 							if (vr <= 0.0f) shoutMax = 0.0f;
-							else if (vr > shoutMax) shoutMax = vr;
-							const int sk = shoutMax > 0.0f ? std::clamp(static_cast<int>(std::ceil(vr / shoutMax * 20.0f)), 0, 20) : 0;
+							else {
+								shoutMax = std::max(shoutMax, vr);
+								sk = std::clamp(static_cast<int>(std::lround((1.0f - vr / shoutMax) * 18.0f)), 0, 18);
+							}
 							if (sk != g.k[4]) {
 								g.k[4] = sk;
-								for (int i = 0; i < 20; ++i) {
-									Vis(N(g, std::format("SB_L_{:02}", i)), i < sk);
-									Vis(N(g, std::format("SB_R_{:02}", i)), i < sk);
+								for (int i = 0; i < 18; ++i) {
+									Vis(N(g, std::format("R_Q_w_{:02}", i)), sk == 100);
+									Vis(N(g, std::format("R_Q_c_{:02}", i)), sk < 100 && i < sk);
 								}
 							}
 						} else if (k >= 2) {

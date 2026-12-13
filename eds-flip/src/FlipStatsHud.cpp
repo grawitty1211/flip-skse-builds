@@ -1320,6 +1320,13 @@ namespace FlipStatsHud {
 		// interceptor (sigil in hand = no one-hand plan -> full sheathe + draw, or held back) - Tab's own equips now pass straight
 		std::atomic<RE::TESForm*> g_restoring{ nullptr };
 		void Later(int a_ms, int a_seq, int a_try);
+		namespace Swap::TabArm {  // Dec 13 hand split (below, after Swap::Hand)
+			bool Start();
+			void Lower();
+			void Tick();
+			bool Active();
+			bool Busy();
+		}
 
 		void Raise() {
 			auto* pc = PC();
@@ -1334,6 +1341,20 @@ namespace FlipStatsHud {
 				return;
 			}
 			++g_seq;
+			// Dec 13 hand split (user: Tab blinked the right weapon, stuttered with a left item, emptied both hands on the way
+			// down - each Tab equipped the sigil and re-equipped the old item, and every game equip moves both arms): first
+			// person, nothing is equipped any more - the left arm alone raises / holds / lowers on the one-arm layer and the
+			// left item is only hidden meanwhile
+			if (Swap::TabArm::Busy()) return;  // still lowering: press again in a moment
+			if (Swap::TabArm::Start()) {
+				g_mine = true;
+				g_closing = false;
+				g_upAt = Now();
+				g_eqAt = Now() + 0.5;  // the hand is up: the HUD opens
+				HandArt(true);
+				CastSnd::Start();
+				return;
+			}
 			if (!g_swapBusy) pc->NotifyAnimationGraph("OffsetGPMAStop");  // Dec 13 v4: a one-arm layer left running would hold the arm
 			Away(false);  // raised again while going down: the hold comes back
 			if (pc->GetEquippedObject(true) == item) {  // already in hand
@@ -1416,6 +1437,10 @@ namespace FlipStatsHud {
 			g_mine = false;
 			HandArt(false);
 			CastSnd::Stop();
+			if (Swap::TabArm::Active()) {  // Dec 13 hand split: the left arm lowers on its own, the item comes back after
+				Swap::TabArm::Lower();
+				return;
+			}
 			// Dec 12r (user: the healing spell's own draw and put-away): the hand goes down with the healing put-away first
 			// (OAR HealAway while FLIP_SigilAway = 1; the draw, 0.75 s, finishes first), then the old item comes back
 			const double up = Now() - g_upAt;
@@ -1442,7 +1467,8 @@ namespace FlipStatsHud {
 				static int logged = 0;
 				if (logged++ < 5) logger::info("FlipStatsHud: Tab - sigil in hand {:.2f} s after the key", g_eqAt - g_upAt);
 			}
-			if (paused || !g_mine || Now() - g_upAt < 0.8) return;
+			Swap::TabArm::Tick();
+			if (paused || !g_mine || Now() - g_upAt < 0.8 || Swap::TabArm::Active()) return;
 			if (pc->GetEquippedObject(true) != RingItem()) {  // user: another hotkey while held - that item stays, the glow goes
 				g_mine = false;
 				++g_seq;
@@ -1456,7 +1482,7 @@ namespace FlipStatsHud {
 			bool Active() { return g_mine; }
 			double Open() { return g_mine && !g_closing && g_eqAt >= 0.0 ? Now() - g_eqAt - kDrawDone : -1.0; }  // seconds since the HUD began opening
 			double Closing() { return g_closing ? Now() - g_closeAt : -1.0; }
-			bool Shown() { return (g_mine && g_eqAt >= 0.0 && Now() - g_eqAt >= kDrawDone && PC()->GetEquippedObject(true) == RingItem()) || g_closing; }
+			bool Shown() { return (g_mine && g_eqAt >= 0.0 && Now() - g_eqAt >= kDrawDone && (Swap::TabArm::Active() || PC()->GetEquippedObject(true) == RingItem())) || g_closing; }
 		}
 
 		// ---- low health ----------------------------------------------------------------------------------------------
@@ -1769,6 +1795,73 @@ namespace FlipStatsHud {
 					g_hidden = a_on;
 					if (auto* root = a_pc->Get3D(true))
 						if (auto* n = root->GetObjectByName(g_plan.left ? "SHIELD" : "WEAPON")) n->SetAppCulled(a_on);
+				}
+			}
+			// Dec 13 hand split: Tab on the left arm only (first person = the 1st-person arms; Improved Camera shows those,
+			// bEnableThirdPersonArms=0). The GPMA left layer plays FLIP_HandSwap 290 raise (not interruptible; when it loops OAR
+			// re-picks) -> 292 hold loop (interruptible) -> 291 lower; then the layer stops (0.5 s blend back to the item's idle)
+			// and the item is shown again. OAR: FLIP One Hand Swaps\Tab 290 / 291 / 292.
+			namespace TabArm {
+				bool g_on = true;
+				int g_phase = 0;  // 1 raise, 2 hold, 3 lower
+				double g_t0 = 0.0;
+				bool g_hid = false;
+				constexpr double kRaise = 0.93, kLower = 0.87, kHideAt = 0.18;
+				void HideLeft(bool a_on) {
+					if (g_hid == a_on) return;
+					g_hid = a_on;
+					auto* pc = PC();
+					if (auto* root = pc ? pc->Get3D(true) : nullptr)
+						if (auto* n = root->GetObjectByName("SHIELD")) n->SetAppCulled(a_on);
+				}
+				bool Active() { return g_phase == 1 || g_phase == 2; }
+				bool Busy() { return g_phase != 0; }
+				bool Start() {
+					auto* pc = PC();
+					auto* cam = RE::PlayerCamera::GetSingleton();
+					if (!g_on || !Hand::g_glob || !pc || !cam || !cam->IsInFirstPerson() || g_swapBusy || g_phase != 0) return false;
+					Hand::g_glob->value = 290.0f;
+					pc->SetGraphVariableInt("iGPMAOffsetType", 2);
+					if (!pc->NotifyAnimationGraph("OffsetGPMA")) {
+						Hand::g_glob->value = 0.0f;
+						pc->SetGraphVariableInt("iGPMAOffsetType", 0);
+						logger::info("FlipStatsHud: Tab arm layer refused - the sigil is equipped as before");
+						return false;
+					}
+					g_phase = 1;
+					g_t0 = Now();
+					static int s_n = 0;
+					if (s_n++ < 5) logger::info("FlipStatsHud: Tab - left arm layer up, nothing equipped");
+					return true;
+				}
+				void Lower() {
+					if (g_phase != 1 && g_phase != 2) return;
+					const double wait = g_phase == 1 ? std::max(0.0, kRaise - (Now() - g_t0)) : 0.0;  // the raise can't be cut: lower after it
+					if (Hand::g_glob) Hand::g_glob->value = 291.0f;
+					g_phase = 3;
+					g_t0 = Now() + wait;
+				}
+				void Tick() {
+					if (g_phase == 0) return;
+					auto* pc = PC();
+					if (!pc) return;
+					const double t = Now() - g_t0;
+					if (g_phase == 1) {
+						if (t >= kHideAt) HideLeft(true);
+						if (t >= kRaise - 0.12 && Hand::g_glob) {
+							Hand::g_glob->value = 292.0f;  // taken when the raise loops
+							g_phase = 2;
+						}
+					} else if (g_phase == 3) {
+						if (t >= kHideAt) HideLeft(true);
+						if (t >= kLower) {
+							pc->NotifyAnimationGraph("OffsetGPMAStop");
+							HideLeft(false);
+							if (Hand::g_glob) Hand::g_glob->value = 0.0f;
+							pc->SetGraphVariableInt("iGPMAOffsetType", 0);
+							g_phase = 0;
+						}
+					}
 				}
 			}
 			struct Pend {
@@ -3152,6 +3245,7 @@ namespace FlipStatsHud {
 			H3::g_centre = static_cast<float>(ini.GetDoubleValue("StatsHud", "HudCentre", 0.25));
 			Swap::g_on = ini.GetBoolValue("Swap", "Animated", true);  // Dec 12n
 			Swap::Hand::g_on = ini.GetBoolValue("Swap", "OneHand", true);  // Dec 12s
+			Swap::TabArm::g_on = ini.GetBoolValue("Swap", "TabArm", true);  // Dec 13 hand split
 		}
 		if (!on) return;
 		auto* dh = RE::TESDataHandler::GetSingleton();

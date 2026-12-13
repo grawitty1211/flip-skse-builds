@@ -384,4 +384,8 @@ namespace FlipTrade {
 	}
 }
 
-void FlipTradeInit() { FlipTrade::Init(); }
+void FlipFaunaInit();  // FlipFauna.cpp (Dec 13: more animals in the wild), started with the trades
+void FlipTradeInit() {
+	FlipTrade::Init();
+	FlipFaunaInit();
+}

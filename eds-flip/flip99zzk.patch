@@ -1,0 +1,184 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index 02f7b75..6fd9812 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -1288,6 +1288,24 @@ namespace FlipLids {
+ 		logger::info("FlipLids: fades to black go to the eyelids");
+ 	}
+ 
++	// Dec 13 (user: hide the save freeze behind the eyes): FlipSave shuts the lids (0.12 s) before an autosave / F5, the
++	// save runs while they are shut, and OnSaved opens them (0.25 s). False = no lids drawing now (save right away).
++	bool SaveShut() {
++		if (!g_on || !g_wakeOn || !g_alive.load()) return false;
++		std::lock_guard lk(g_lock);
++		const double now = Now();
++		const float c0 = TrackNow(now);
++		g_track = { { 0.f, c0 }, { 0.12f, 1.f } };
++		g_trackAt = now;
++		return true;
++	}
++	void SaveOpen() {
++		if (!g_on) return;
++		std::lock_guard lk(g_lock);
++		g_track = { { 0.f, 1.f }, { 0.05f, 1.f }, { 0.30f, 0.f } };
++		g_trackAt = Now();
++	}
++
+ 	void Tick() {
+ 		if (!g_on) return;
+ 		float f = 0.f;
+@@ -4634,3 +4652,6 @@ namespace FlipPerkTree {
+ 		logger::info("FlipPerkTree: on, {} clusters, open global {}", g_clusters.size(), g_open ? "set" : "none");
+ 	}
+ }
++
++bool FlipLidsSaveShut() { return FlipLids::SaveShut(); }
++void FlipLidsSaveOpen() { FlipLids::SaveOpen(); }
+diff --git a/src/FlipSave.cpp b/src/FlipSave.cpp
+index 1117b18..b1c8a74 100644
+--- a/src/FlipSave.cpp
++++ b/src/FlipSave.cpp
+@@ -17,6 +17,9 @@
+ // - The token can't be dropped, sold or stored.
+ // Native: calm is checked every 0.3 s from the main loop (no Papyrus waits), times are steady-clock seconds that
+ // restart cleanly every launch (the token's remaining wait is kept in the cosave).
++bool FlipLidsSaveShut();  // FlipNative.cpp
++void FlipLidsSaveOpen();
++
+ namespace FlipSave {
+ 	namespace {
+ 		constexpr double kTokenDelay = 120.0, kMinGap = 20.0, kStep = 0.3;
+@@ -46,6 +49,7 @@ namespace FlipSave {
+ 			// a pending save that waits for calm
+ 			bool pending = false, pendingToken = false; std::string why; double deadline = 0, nextCheck = 0; int quiet = 0;
+ 			bool ourSave = false; double relockAfterSave = 0;
++			double saveAt = 0, openAt = 0;  // Dec 13: the save waits for the eyes to shut; the eyes open after it
+ 			bool journalUnlocked = false, savedInJournal = false;
+ 			int pendingTake = 0;
+ 			float savedRemaining = -1;  // from the cosave
+@@ -115,7 +119,12 @@ namespace FlipSave {
+ 		void DoSave(const std::string& a_why) {
+ 			Lock(false);
+ 			s.ourSave = true;
+-			RequestSave();
++			// Dec 13 (user: hide the save freeze): the eyes close first (0.12 s, then a few frames for the HUD to draw
++			// them shut), the save freezes the picture while they're shut, OnSaved opens them
++			if (FlipLidsSaveShut()) {
++				s.saveAt = Now() + 0.25;
++				s.openAt = Now() + 4.0;  // fallback if the save message never comes
++			} else RequestSave();
+ 			s.relockAfterSave = Now() + 3.0;  // fallback if the save message never comes
+ 			Note(std::format("Saved ({}).", a_why));
+ 		}
+@@ -161,7 +170,7 @@ namespace FlipSave {
+ 			if (auto* ini = RE::INISettingCollection::GetSingleton())
+ 				if (auto* st = ini->GetSetting("fAutosaveEveryXMins:SaveGame")) st->data.f = 99999.0f;  // no timed autosaves
+ 			const double now = Now();
+-			s.lastSave = now; s.holdUntil = now + 3.0; s.relockAt = 0; s.respawnAt = 0;
++			s.lastSave = now; s.holdUntil = now + 3.0; s.relockAt = 0; s.respawnAt = 0; s.saveAt = 0; s.openAt = 0;
+ 			s.watching = false; s.pending = false; s.ourSave = false; s.journalUnlocked = false; s.savedInJournal = false;
+ 			s.lastCell = pc->GetParentCell(); s.lastWorld = pc->GetWorldspace(); s.lastInterior = s.lastCell && s.lastCell->IsInteriorCell();
+ 			s.safe = SafeHere();
+@@ -375,6 +384,10 @@ namespace FlipSave {
+ 			if (RE::UI::GetSingleton()->IsMenuOpen(RE::JournalMenu::MENU_NAME) && !s.ourSave) s.savedInJournal = true;
+ 			s.ourSave = false;
+ 			s.lastSave = now;
++			if (s.openAt > 0) {  // our save, behind shut eyes: this runs on the first frame after it
++				s.openAt = 0;
++				FlipLidsSaveOpen();
++			}
+ 			if (TokenCount() <= 0 && !s.savedInJournal) s.tokenAt = now + kTokenDelay;  // the 2 minutes restart from any save
+ 			s.relockAfterSave = now + 1.0;  // let the save finish, then lock again
+ 		});
+@@ -383,6 +396,8 @@ namespace FlipSave {
+ 	void Tick() {
+ 		if (!g_on) return;
+ 		const double now = Now();
++		if (s.saveAt > 0 && now >= s.saveAt) { s.saveAt = 0; RequestSave(); }
++		if (s.openAt > 0 && now >= s.openAt) { s.openAt = 0; FlipLidsSaveOpen(); }
+ 		if (s.relockAfterSave > 0 && now >= s.relockAfterSave) {
+ 			s.relockAfterSave = 0;
+ 			if (!s.journalUnlocked) ApplyLock();
+diff --git a/src/FlipLoot.cpp b/src/FlipLoot.cpp
+index 9de4464..bb74ee8 100644
+--- a/src/FlipLoot.cpp
++++ b/src/FlipLoot.cpp
+@@ -616,8 +616,14 @@ namespace FlipLoot {
+ 		constexpr std::array<RE::FormID, 6> kSatchelLists{ 0x9B4, 0x9BE, 0x9CB, 0x9D8, 0x9E1, 0x9E9 };       // boss, Solstheim, goblin, draugr, rare, anyone
+ 		constexpr std::array<RE::FormID, 8> kGutLists{ 0x9EB, 0x9EC, 0x9ED, 0x9EE, 0x9EF, 0x9F0, 0x9F1, 0x9F2 };
+ 		std::vector<Drop> g_satchels, g_guts;
+-		RE::TESBoundObject* g_marker = nullptr;  // CGL_RollToken (0xF25): non-playable, "this one has rolled"
++		RE::TESBoundObject* g_marker = nullptr;  // CGL_RollToken (0xF25): non-playable, "this one has rolled" (until Dec 13)
+ 		int g_rolls = 0, g_gave = 0;
++		// Dec 13 (user: shrink the save): the marker item made every NPC we looked at an inventory change kept in the save
++		// (~250 bytes each, 9,300 of them). Now who has rolled lives here (cosave 'ALPK' v2): id -> game day rolled,
++		// negative for unique people (never again); others may roll again after 10 days (their cell has reset by then)
++		std::unordered_map<RE::FormID, float> g_rolled;
++		constexpr float kRerollDays = 10.0f;
++		float Today() { return RE::Calendar::GetSingleton()->GetDaysPassed(); }
+ 
+ 		std::int32_t Give(RE::Actor* a_actor, RE::TESLevItem* a_list) {
+ 			RE::BSScrapArray<RE::CALCED_OBJECT> out;
+@@ -653,8 +659,12 @@ namespace FlipLoot {
+ 				const Drop* d = nullptr;
+ 				for (auto& s : g_satchels)
+ 					if (s.kw && a->HasKeyword(s.kw)) { d = &s; break; }
+-				if (!d || HasMarker(a) || Vendor(a)) continue;
+-				a->AddObjectToContainer(g_marker, nullptr, 1, nullptr);
++				if (!d || Vendor(a)) continue;
++				const auto id = a->GetFormID();
++				if (const auto it = g_rolled.find(id); it != g_rolled.end() && (it->second < 0.0f || Today() - it->second < kRerollDays)) continue;
++				if (HasMarker(a)) continue;  // rolled before Dec 13 (marker item still in their pockets)
++				auto* base = a->GetActorBase();
++				g_rolled[id] = base && base->IsUnique() ? -1.0f : Today();
+ 				const auto n = d->list ? Give(a, d->list) : 0;
+ 				++g_rolls;
+ 				if (n > 0) ++g_gave;
+@@ -926,16 +936,23 @@ namespace FlipLoot {
+ 	}
+ 
+ 	void Save(SKSE::SerializationInterface* a_intfc) {
+-		if (!g_lootOn || !a_intfc->OpenRecord('ALPK', 1)) return;
++		if (!g_lootOn || !a_intfc->OpenRecord('ALPK', 2)) return;
+ 		const std::uint8_t on = g_packOn ? 1 : 0;
+ 		const auto n = static_cast<std::uint32_t>(g_stash.size());
+ 		a_intfc->WriteRecordData(on);
+ 		a_intfc->WriteRecordData(g_packLeft);
+ 		a_intfc->WriteRecordData(n);
+ 		for (auto id : g_stash) a_intfc->WriteRecordData(id);
++		const float today = Today();
++		std::erase_if(g_rolled, [&](const auto& kv) { return kv.second >= 0.0f && today - kv.second >= kRerollDays; });
++		a_intfc->WriteRecordData(static_cast<std::uint32_t>(g_rolled.size()));
++		for (const auto& [id, day] : g_rolled) {
++			a_intfc->WriteRecordData(id);
++			a_intfc->WriteRecordData(day);
++		}
+ 	}
+ 
+-	void Load(SKSE::SerializationInterface* a_intfc, std::uint32_t, std::uint32_t a_length) {
++	void Load(SKSE::SerializationInterface* a_intfc, std::uint32_t a_version, std::uint32_t a_length) {
+ 		std::uint8_t on = 0;
+ 		float left = 0.0f;
+ 		std::uint32_t n = 0;
+@@ -947,12 +964,21 @@ namespace FlipLoot {
+ 		}
+ 		g_packOn = on != 0;
+ 		g_packLeft = left;
++		std::uint32_t m = 0;
++		if (a_version < 2 || !a_intfc->ReadRecordData(m)) return;
++		for (std::uint32_t k = 0; k < m; ++k) {
++			RE::FormID id = 0, now = 0;
++			float day = 0.0f;
++			if (!a_intfc->ReadRecordData(id) || !a_intfc->ReadRecordData(day)) break;
++			if (a_intfc->ResolveFormID(id, now)) g_rolled[now] = day;
++		}
+ 	}
+ 
+ 	void Revert() {
+ 		g_packOn = false;
+ 		g_packLeft = 0.0f;
+ 		g_stash.clear();
++		g_rolled.clear();
+ 		g_seen.clear();
+ 		g_pending.clear();
+ 		g_spoils = {};

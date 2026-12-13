@@ -1249,11 +1249,12 @@ namespace FlipStatsHud {
 			// cast loop barely reached the first-person camera, starting at 10 % volume; and the old "draw" sound is the spell's
 			// readied hum, a LOOP, so playing it once left it running. Now: the charge whoosh on the way up, the concentration
 			// loop riding the left hand (50 -> 100 % over 0.4 s), the release on the way down.
+			// Dec 13 m (user: "constantly breaking"): the loop is an envelope loop (LNAM 0x10) - setting its volume every frame kept
+			// re-triggering the envelope, and the first-person hand node jumps under Improved Camera. Now it rides the body's root
+			// (moves smoothly with you) at full volume, set once.
 			RE::NiAVObject* Hand() {
 				auto* pc = PC();
-				auto* root = pc ? pc->Get3D(true) : nullptr;
-				auto* n = root ? root->GetObjectByName("NPC L Hand [LHnd]") : nullptr;
-				return n ? n : (pc ? pc->Get3D() : nullptr);
+				return pc ? pc->Get3D(false) : nullptr;
 			}
 			bool Once(RE::BGSSoundDescriptorForm* a_d) {
 				if (!a_d) return false;
@@ -1268,7 +1269,6 @@ namespace FlipStatsHud {
 				const bool charge = Once(g_draw);
 				const bool built = RE::BSAudioManager::GetSingleton()->BuildSoundDataFromDescriptor(g_h, g_loop);
 				if (auto* n = Hand()) g_h.SetObjectToFollow(n);
-				g_h.SetVolume(0.5f);
 				const bool played = g_h.Play();
 				static int logged = 0;
 				if (logged++ < 3) logger::info("FlipStatsHud: healing sound - charge {}, loop built {} playing {}", charge, built, played);
@@ -1281,13 +1281,12 @@ namespace FlipStatsHud {
 				}
 				g_h = RE::BSSoundHandle{};
 			}
-			void Tick(bool a_on, double a_now) {  // HUD thread: follow the player, swell in over 0.6 s
+			void Tick(bool a_on, double a_now) {  // HUD thread: stop once the sigil is gone
 				if (!g_h.IsValid()) return;
 				if (!a_on && a_now - g_t0 > 0.5) {
 					Stop();
 					return;
 				}
-				g_h.SetVolume(0.5f + 0.5f * static_cast<float>(std::clamp((a_now - g_t0) / 0.4, 0.0, 1.0)));
 			}
 		}
 		RE::ExtraDataList* WornList(RE::TESForm* a_form, RE::ExtraDataType a_type) {

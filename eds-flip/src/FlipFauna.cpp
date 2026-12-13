@@ -17,6 +17,7 @@
 #include "SimpleIni.h"
 #include <algorithm>
 #include <chrono>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -203,4 +204,85 @@ namespace FlipFauna {
 	}
 }
 
-void FlipFaunaInit() { FlipFauna::Init(); }
+// Dec 13 (user: Wanderer's Pace makes animals hard to chase down; the first camp broth, Hunter's Delight, should slow the
+// animals you hit by 80% - small ones up to bears, not mammoths, not werewolves): while its effect is on, each weapon hit of
+// yours (melee or arrow) on a living animal (race ActorTypeAnimal, not a mammoth; werewolves are not animals) casts
+// FLIP_HunterSlow (FLIP - Camp Broths.esp 0x860: SpeedMult -80, 10 s, again on every hit). The game keeps an actor's speed
+// until its carry weight changes, so that is nudged right after the slow starts and after it ends.
+namespace FlipHunt {
+	namespace {
+		RE::BGSKeyword* g_animal = nullptr;
+		RE::EffectSetting* g_broth = nullptr;
+		RE::SpellItem* g_slow = nullptr;
+
+		bool SmallAnimal(RE::Actor* a) {
+			auto* race = a ? a->GetRace() : nullptr;
+			if (!race || !g_animal || !race->HasKeyword(g_animal)) return false;
+			const char* n = race->GetFullName();
+			return !n || std::string_view(n).find("Mammoth") == std::string_view::npos;
+		}
+		void Nudge(RE::ActorHandle a_h) {
+			SKSE::GetTaskInterface()->AddTask([a_h] {
+				if (auto a = a_h.get()) {
+					auto* av = a->AsActorValueOwner();
+					av->ModActorValue(RE::ActorValue::kCarryWeight, 0.01f);
+					av->ModActorValue(RE::ActorValue::kCarryWeight, -0.01f);
+				}
+			});
+		}
+		class Sink : public RE::BSTEventSink<RE::TESHitEvent> {
+		public:
+			static Sink* Get() { static Sink s; return &s; }
+			RE::BSEventNotifyControl ProcessEvent(const RE::TESHitEvent* e, RE::BSTEventSource<RE::TESHitEvent>*) override {
+				if (!e || !e->cause || !e->cause->IsPlayerRef() || !e->target) return RE::BSEventNotifyControl::kContinue;
+				auto* src = e->source ? RE::TESForm::LookupByID(e->source) : nullptr;
+				if (!src || !src->Is(RE::FormType::Weapon)) return RE::BSEventNotifyControl::kContinue;  // spells (our slow too) don't count
+				auto* a = e->target->As<RE::Actor>();
+				if (!a || a->IsDead() || a->IsPlayerTeammate()) return RE::BSEventNotifyControl::kContinue;
+				const auto h = a->GetHandle();
+				SKSE::GetTaskInterface()->AddTask([h] {
+					auto a = h.get();
+					auto* pc = RE::PlayerCharacter::GetSingleton();
+					if (!a || !pc || a->IsDead() || !SmallAnimal(a.get()) || !pc->AsMagicTarget()->HasMagicEffect(g_broth)) return;
+					pc->GetMagicCaster(RE::MagicSystem::CastingSource::kInstant)->CastSpellImmediate(g_slow, false, a.get(), 1.0f, false, 0.0f, pc);
+					static int s_n = 0;
+					if (s_n++ < 5) logger::info("FlipHunt: {} slowed (Hunter's Delight)", a->GetName());
+					std::thread([h] {
+						std::this_thread::sleep_for(std::chrono::milliseconds(300));
+						Nudge(h);
+						std::this_thread::sleep_for(std::chrono::milliseconds(10300));
+						Nudge(h);
+					}).detach();
+				});
+				return RE::BSEventNotifyControl::kContinue;
+			}
+		};
+	}
+	void Init() {
+		auto* dh = RE::TESDataHandler::GetSingleton();
+		g_animal = RE::TESForm::LookupByID<RE::BGSKeyword>(0x13798);  // ActorTypeAnimal
+		g_broth = dh->LookupForm<RE::EffectSetting>(0x810, "FLIP - Camp Broths.esp");  // FLIP_BrothHunterFx
+		g_slow = dh->LookupForm<RE::SpellItem>(0x860, "FLIP - Camp Broths.esp");       // FLIP_HunterSlow
+		if (!g_animal || !g_broth || !g_slow) {
+			logger::info("FlipHunt: off (keyword {}, broth effect {}, slow spell {})", g_animal != nullptr, g_broth != nullptr, g_slow != nullptr);
+			return;
+		}
+		RE::ScriptEventSourceHolder::GetSingleton()->AddEventSink<RE::TESHitEvent>(Sink::Get());
+		logger::info("FlipHunt: Hunter's Delight slows the animals you hit");
+	}
+}
+
+// Dec 13 (user: wild cows, horses, goats - friendly animals no town owns - can't be hunted: in combat my swings pass through
+// everyone not hostile to me): FLIP_AttackPace.dll v13 asks this before passing a swing through someone not hostile. An
+// animal with no crime faction (no town / farm owns it), not your teammate, summon or horse = the swing lands.
+extern "C" DLLEXPORT bool FLIP_WildAnimal(RE::Actor* a_actor)
+{
+	static auto* animal = RE::TESForm::LookupByID<RE::BGSKeyword>(0x13798);           // ActorTypeAnimal
+	static auto* playerHorse = RE::TESForm::LookupByID<RE::TESFaction>(0x68D78);      // PlayerHorseFaction
+	auto* race = a_actor ? a_actor->GetRace() : nullptr;
+	if (!race || !animal || !race->HasKeyword(animal)) return false;
+	if (a_actor->IsPlayerTeammate() || a_actor->IsCommandedActor() || (playerHorse && a_actor->IsInFaction(playerHorse))) return false;
+	return a_actor->GetCrimeFaction() == nullptr;
+}
+
+void FlipFaunaInit() { FlipHunt::Init(); FlipFauna::Init(); }

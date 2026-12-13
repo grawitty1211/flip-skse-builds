@@ -1,0 +1,31 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index 6fd9812..f8cfa8a 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -1238,7 +1238,8 @@ namespace FlipLids {
+ 						if (!a_ev->opening) g_faderA = 0.f;
+ 					}
+ 				}
+-				const bool shutNow = a_ev && g_wakeOn && !a_ev->opening && std::string_view(a_ev->menuName.c_str()) == "Loading Menu";
++				// Dec 13 (user: eyes stuck shut after a load): only when FlipLids runs (g_on) - its Tick is what opens them again
++				const bool shutNow = a_ev && g_on && g_wakeOn && !a_ev->opening && std::string_view(a_ev->menuName.c_str()) == "Loading Menu";
+ 				SKSE::GetTaskInterface()->AddUITask([shutNow] {
+ 					auto* ui = RE::UI::GetSingleton();
+ 					bool up = false, hide = false;
+@@ -1329,6 +1330,16 @@ namespace FlipLids {
+ 			std::lock_guard lk(g_lock);
+ 			if (g_pend == 1 && now - g_pendAt > 0.3 && (g_faderA.load() < 0.05f || now - g_pendAt > 3.0)) { Wake(now, U(0.2f, 0.6f) * g_wakeTime); g_pend = 0; }
+ 			if (g_pend == 2) { Wake(now, U(0.2f, 0.5f) * g_wakeTime); g_pend = 0; }
++			// Dec 13 (user: the eyes must never get stuck shut on a save or a load): shut and held by the track with no wake
++			// on its way and no sleep / wait going on for 6 s -> open (a missed SaveOpen, a load in the middle of a save...)
++			{
++				static double s_heldSince = 0.0;
++				const bool held = !g_track.empty() && g_track.back().second >= 0.99f && now - g_trackAt > g_track.back().first;
++				if (held && g_pend == 0 && !g_swOpen) {
++					if (s_heldSince <= 0.0) s_heldSince = now;
++					else if (now - s_heldSince > 6.0) { Wake(now, 0.f); s_heldSince = 0.0; logger::info("FlipLids: eyes were held shut 6 s with nothing holding them: opened"); }
++				} else s_heldSince = 0.0;
++			}
+ 			// Dec 8: a fade's black (image space f, or the fader) held shut, now lifting -> flutter open (not when a loading
+ 			// screen / sleep wake is already on its way, or a track is running)
+ 			{

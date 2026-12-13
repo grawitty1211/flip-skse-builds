@@ -45,6 +45,7 @@
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <fstream>
 #include <mutex>
 #include <cctype>
 #include <initializer_list>
@@ -1315,6 +1316,7 @@ namespace FlipStatsHud {
 		bool g_closing = false;
 		double g_closeAt = 0.0;
 		int g_seq = 0;  // a new Raise cancels a restore still waiting
+		double g_artAt = -1.0;  // Dec 13b: glow + casting sound start then (Tab after a put-away)
 		double g_eqAt = -1.0;  // Dec 13: when the sigil was seen in the hand (its healing draw starts then; the queued equip can lag)
 		// Dec 13 v4 (user: Tab hand stuck, both arms sheathing): the old left item coming back after Tab went through the swap
 		// interceptor (sigil in hand = no one-hand plan -> full sheathe + draw, or held back) - Tab's own equips now pass straight
@@ -1322,6 +1324,7 @@ namespace FlipStatsHud {
 		void Later(int a_ms, int a_seq, int a_try);
 		namespace Swap::TabArm {  // Dec 13 hand split (below, after Swap::Hand)
 			bool Start();
+			double RaiseT();
 			void Lower();
 			void Tick();
 			bool Active();
@@ -1350,9 +1353,15 @@ namespace FlipStatsHud {
 				g_mine = true;
 				g_closing = false;
 				g_upAt = Now();
-				g_eqAt = Now() + 0.5;  // the hand is up: the HUD opens
-				HandArt(true);
-				CastSnd::Start();
+				// the hand is up: the HUD opens (Dec 13b: after the left item's put-away when there is one; the glow and the
+				// casting sound wait for the hand too)
+				const double up = std::max(0.5, Swap::TabArm::RaiseT() - 0.45);
+				g_eqAt = Now() + up;
+				if (up > 0.6) g_artAt = Now() + up - 0.3;
+				else {
+					HandArt(true);
+					CastSnd::Start();
+				}
 				return;
 			}
 			if (!g_swapBusy) pc->NotifyAnimationGraph("OffsetGPMAStop");  // Dec 13 v4: a one-arm layer left running would hold the arm
@@ -1435,6 +1444,7 @@ namespace FlipStatsHud {
 		void LowerNow() {
 			if (!g_mine) return;
 			g_mine = false;
+			g_artAt = -1.0;
 			HandArt(false);
 			CastSnd::Stop();
 			if (Swap::TabArm::Active()) {  // Dec 13 hand split: the left arm lowers on its own, the item comes back after
@@ -1453,6 +1463,13 @@ namespace FlipStatsHud {
 			auto* pc = PC();
 			auto* ui = RE::UI::GetSingleton();
 			if (!pc || !ui) return;
+			if (g_artAt > 0.0 && Now() >= g_artAt) {  // Dec 13b: the healing hand is coming up after the item's put-away
+				g_artAt = -1.0;
+				if (g_mine) {
+					HandArt(true);
+					CastSnd::Start();
+				}
+			}
 			const bool paused = ui->GameIsPaused();
 			if (g_away && g_away->value != 0.0f && !g_mine && pc->GetEquippedObject(true) != RingItem()) Away(false);  // sigil gone
 			if (g_upPaused && !paused) {  // back from the pause: still held? then its release lowers it
@@ -1760,116 +1777,19 @@ namespace FlipStatsHud {
 				// LEFT / RIGHT arm of SIGMA's own sheathe of the old item, then of its own draw of the new one, real speed
 				// (anim/handsplit_v3.py). Right sword / mace only; per Stances perk (H M L N). Codes: left 5000 + 100 right +
 				// 10 old + new (0 empty 1 sword 4 mace 5 shield 6 torch 7 compass), right 4000 + 100 left-weapon + 10 old + new.
-				struct PlanRow3 { int code; int st; float hide, swap, show, end; };
-				constexpr PlanRow3 kPlans3[] = {
-				{ 4010, 0, 1.000f, 1.130f, 1.230f, 1.400f }, { 4010, 1, 1.100f, 1.130f, 1.230f, 1.400f }, { 4010, 2, 1.000f, 1.130f, 1.230f, 1.400f },
-					{ 4010, 3, 1.033f, 1.130f, 1.230f, 1.400f }, { 4011, 0, 1.000f, 1.130f, 1.467f, 2.200f }, { 4011, 1, 1.100f, 1.130f, 1.367f, 2.300f },
-					{ 4011, 2, 1.000f, 1.130f, 1.400f, 2.900f }, { 4011, 3, 1.033f, 1.130f, 1.400f, 2.467f }, { 4014, 0, 1.000f, 1.130f, 1.636f, 3.133f },
-					{ 4014, 1, 1.100f, 1.130f, 1.636f, 2.933f }, { 4014, 2, 1.000f, 1.130f, 1.636f, 3.200f }, { 4014, 3, 1.033f, 1.130f, 1.636f, 3.433f },
-					{ 4040, 0, 1.000f, 1.330f, 1.430f, 1.600f }, { 4040, 1, 1.000f, 1.330f, 1.430f, 1.600f }, { 4040, 2, 1.000f, 1.597f, 1.697f, 1.867f },
-					{ 4040, 3, 1.000f, 1.330f, 1.430f, 1.600f }, { 4041, 0, 1.000f, 1.330f, 1.900f, 2.633f }, { 4041, 1, 1.000f, 1.330f, 1.833f, 2.733f },
-					{ 4041, 2, 1.000f, 1.597f, 2.133f, 3.633f }, { 4041, 3, 1.000f, 1.330f, 1.833f, 2.900f }, { 4044, 0, 1.000f, 1.330f, 1.836f, 3.333f },
-					{ 4044, 1, 1.000f, 1.330f, 1.836f, 3.133f }, { 4044, 2, 1.000f, 1.597f, 2.103f, 3.667f }, { 4044, 3, 1.000f, 1.330f, 1.836f, 3.633f },
-					{ 4110, 0, 1.000f, 1.130f, 1.230f, 1.400f }, { 4110, 1, 1.100f, 1.163f, 1.263f, 1.433f }, { 4110, 2, 1.100f, 1.130f, 1.230f, 1.400f },
-					{ 4110, 3, 1.033f, 1.130f, 1.230f, 1.400f }, { 4111, 0, 1.000f, 1.130f, 1.467f, 2.200f }, { 4111, 1, 1.100f, 1.163f, 1.400f, 2.333f },
-					{ 4111, 2, 1.100f, 1.130f, 1.400f, 2.900f }, { 4111, 3, 1.033f, 1.130f, 1.400f, 2.467f }, { 4114, 0, 1.000f, 1.130f, 1.636f, 3.133f },
-					{ 4114, 1, 1.100f, 1.163f, 1.670f, 2.933f }, { 4114, 2, 1.100f, 1.130f, 1.636f, 3.200f }, { 4114, 3, 1.033f, 1.130f, 1.636f, 3.433f },
-					{ 4140, 0, 1.000f, 1.330f, 1.430f, 1.600f }, { 4140, 1, 1.000f, 1.330f, 1.430f, 1.600f }, { 4140, 2, 1.000f, 1.597f, 1.697f, 1.867f },
-					{ 4140, 3, 1.000f, 1.330f, 1.430f, 1.600f }, { 4141, 0, 1.000f, 1.330f, 1.900f, 2.633f }, { 4141, 1, 1.000f, 1.330f, 1.833f, 2.733f },
-					{ 4141, 2, 1.000f, 1.597f, 2.133f, 3.633f }, { 4141, 3, 1.000f, 1.330f, 1.833f, 2.900f }, { 4144, 0, 1.000f, 1.330f, 1.836f, 3.333f },
-					{ 4144, 1, 1.000f, 1.330f, 1.836f, 3.100f }, { 4144, 2, 1.000f, 1.597f, 2.103f, 3.667f }, { 4144, 3, 1.000f, 1.330f, 1.836f, 3.633f },
-					{ 5101, 0, -1.000f, 1.130f, 1.834f, 2.567f }, { 5101, 1, -1.000f, 1.130f, 1.734f, 2.667f }, { 5101, 2, -1.000f, 1.130f, 1.400f, 2.900f },
-					{ 5101, 3, -1.000f, 1.130f, 1.767f, 2.833f }, { 5104, 0, -1.000f, 1.130f, 1.834f, 2.567f }, { 5104, 1, -1.000f, 1.130f, 1.734f, 2.667f },
-					{ 5104, 2, -1.000f, 1.130f, 1.400f, 2.900f }, { 5104, 3, -1.000f, 1.130f, 1.767f, 2.833f }, { 5105, 0, -1.000f, 1.130f, 1.834f, 2.567f },
-					{ 5105, 1, -1.000f, 1.130f, 1.734f, 2.667f }, { 5105, 2, -1.000f, 1.130f, 1.400f, 2.900f }, { 5105, 3, -1.000f, 1.130f, 1.767f, 2.833f },
-					{ 5106, 0, -1.000f, 1.130f, 1.417f, 2.800f }, { 5106, 1, -1.000f, 1.130f, 1.417f, 2.800f }, { 5106, 2, -1.000f, 1.130f, 1.417f, 2.800f },
-					{ 5106, 3, -1.000f, 1.130f, 1.417f, 2.800f }, { 5107, 0, -1.000f, 1.130f, 1.683f, 2.700f }, { 5107, 1, -1.000f, 1.130f, 1.683f, 2.700f },
-					{ 5107, 2, -1.000f, 1.130f, 1.683f, 2.700f }, { 5107, 3, -1.000f, 1.130f, 1.683f, 2.700f }, { 5110, 0, 1.000f, 1.130f, 1.834f, 2.567f },
-					{ 5110, 1, 1.100f, 1.163f, 1.767f, 2.700f }, { 5110, 2, 1.100f, 1.130f, 1.400f, 2.900f }, { 5110, 3, 1.033f, 1.130f, 1.767f, 2.833f },
-					{ 5111, 0, 1.000f, 1.130f, 1.834f, 2.567f }, { 5111, 1, 1.100f, 1.163f, 1.767f, 2.700f }, { 5111, 2, 1.100f, 1.130f, 1.400f, 2.900f },
-					{ 5111, 3, 1.033f, 1.130f, 1.767f, 2.833f }, { 5114, 0, 1.000f, 1.130f, 1.834f, 2.567f }, { 5114, 1, 1.100f, 1.163f, 1.767f, 2.700f },
-					{ 5114, 2, 1.100f, 1.130f, 1.400f, 2.900f }, { 5114, 3, 1.033f, 1.130f, 1.767f, 2.833f }, { 5115, 0, 1.000f, 1.130f, 1.834f, 2.567f },
-					{ 5115, 1, 1.100f, 1.163f, 1.767f, 2.700f }, { 5115, 2, 1.100f, 1.130f, 1.400f, 2.900f }, { 5115, 3, 1.033f, 1.130f, 1.767f, 2.833f },
-					{ 5116, 0, 1.000f, 1.130f, 1.417f, 2.800f }, { 5116, 1, 1.100f, 1.163f, 1.450f, 2.833f }, { 5116, 2, 1.100f, 1.130f, 1.417f, 2.800f },
-					{ 5116, 3, 1.033f, 1.130f, 1.417f, 2.800f }, { 5117, 0, 1.000f, 1.130f, 1.683f, 2.700f }, { 5117, 1, 1.100f, 1.163f, 1.717f, 2.733f },
-					{ 5117, 2, 1.100f, 1.130f, 1.683f, 2.700f }, { 5117, 3, 1.033f, 1.130f, 1.683f, 2.700f }, { 5140, 0, 1.000f, 1.130f, 1.834f, 2.567f },
-					{ 5140, 1, 1.100f, 1.163f, 1.767f, 2.700f }, { 5140, 2, 1.100f, 1.130f, 1.400f, 2.900f }, { 5140, 3, 1.033f, 1.130f, 1.767f, 2.833f },
-					{ 5141, 0, 1.000f, 1.130f, 1.834f, 2.567f }, { 5141, 1, 1.100f, 1.163f, 1.767f, 2.700f }, { 5141, 2, 1.100f, 1.130f, 1.400f, 2.900f },
-					{ 5141, 3, 1.033f, 1.130f, 1.767f, 2.833f }, { 5144, 0, 1.000f, 1.130f, 1.834f, 2.567f }, { 5144, 1, 1.100f, 1.163f, 1.767f, 2.700f },
-					{ 5144, 2, 1.100f, 1.130f, 1.400f, 2.900f }, { 5144, 3, 1.033f, 1.130f, 1.767f, 2.833f }, { 5145, 0, 1.000f, 1.130f, 1.834f, 2.567f },
-					{ 5145, 1, 1.100f, 1.163f, 1.767f, 2.700f }, { 5145, 2, 1.100f, 1.130f, 1.400f, 2.900f }, { 5145, 3, 1.033f, 1.130f, 1.767f, 2.833f },
-					{ 5146, 0, 1.000f, 1.130f, 1.417f, 2.800f }, { 5146, 1, 1.100f, 1.163f, 1.450f, 2.833f }, { 5146, 2, 1.100f, 1.130f, 1.417f, 2.800f },
-					{ 5146, 3, 1.033f, 1.130f, 1.417f, 2.800f }, { 5147, 0, 1.000f, 1.130f, 1.683f, 2.700f }, { 5147, 1, 1.100f, 1.163f, 1.717f, 2.733f },
-					{ 5147, 2, 1.100f, 1.130f, 1.683f, 2.700f }, { 5147, 3, 1.033f, 1.130f, 1.683f, 2.700f }, { 5150, 0, 1.000f, 1.130f, 1.834f, 2.567f },
-					{ 5150, 1, 1.100f, 1.130f, 1.734f, 2.667f }, { 5150, 2, 1.000f, 1.130f, 1.400f, 2.900f }, { 5150, 3, 1.033f, 1.130f, 1.767f, 2.833f },
-					{ 5151, 0, 1.000f, 1.130f, 1.834f, 2.567f }, { 5151, 1, 1.100f, 1.130f, 1.734f, 2.667f }, { 5151, 2, 1.000f, 1.130f, 1.400f, 2.900f },
-					{ 5151, 3, 1.033f, 1.130f, 1.767f, 2.833f }, { 5154, 0, 1.000f, 1.130f, 1.834f, 2.567f }, { 5154, 1, 1.100f, 1.130f, 1.734f, 2.667f },
-					{ 5154, 2, 1.000f, 1.130f, 1.400f, 2.900f }, { 5154, 3, 1.033f, 1.130f, 1.767f, 2.833f }, { 5155, 0, 1.000f, 1.130f, 1.834f, 2.567f },
-					{ 5155, 1, 1.100f, 1.130f, 1.734f, 2.667f }, { 5155, 2, 1.000f, 1.130f, 1.400f, 2.900f }, { 5155, 3, 1.033f, 1.130f, 1.767f, 2.833f },
-					{ 5156, 0, 1.000f, 1.130f, 1.417f, 2.800f }, { 5156, 1, 1.100f, 1.130f, 1.417f, 2.800f }, { 5156, 2, 1.000f, 1.130f, 1.417f, 2.800f },
-					{ 5156, 3, 1.033f, 1.130f, 1.417f, 2.800f }, { 5157, 0, 1.000f, 1.130f, 1.683f, 2.700f }, { 5157, 1, 1.100f, 1.130f, 1.683f, 2.700f },
-					{ 5157, 2, 1.000f, 1.130f, 1.683f, 2.700f }, { 5157, 3, 1.033f, 1.130f, 1.683f, 2.700f }, { 5160, 0, 0.500f, 0.563f, 1.400f, 2.133f },
-					{ 5160, 1, 0.500f, 0.563f, 1.300f, 2.233f }, { 5160, 2, 0.500f, 0.563f, 0.966f, 2.467f }, { 5160, 3, 0.500f, 0.563f, 1.333f, 2.400f },
-					{ 5161, 0, 0.500f, 0.563f, 1.400f, 2.133f }, { 5161, 1, 0.500f, 0.563f, 1.300f, 2.233f }, { 5161, 2, 0.500f, 0.563f, 0.966f, 2.467f },
-					{ 5161, 3, 0.500f, 0.563f, 1.333f, 2.400f }, { 5164, 0, 0.500f, 0.563f, 1.400f, 2.133f }, { 5164, 1, 0.500f, 0.563f, 1.300f, 2.233f },
-					{ 5164, 2, 0.500f, 0.563f, 0.966f, 2.467f }, { 5164, 3, 0.500f, 0.563f, 1.333f, 2.400f }, { 5165, 0, 0.500f, 0.563f, 1.400f, 2.133f },
-					{ 5165, 1, 0.500f, 0.563f, 1.300f, 2.233f }, { 5165, 2, 0.500f, 0.563f, 0.966f, 2.467f }, { 5165, 3, 0.500f, 0.563f, 1.333f, 2.400f },
-					{ 5166, 0, 0.500f, 0.563f, 0.983f, 2.367f }, { 5166, 1, 0.500f, 0.563f, 0.983f, 2.367f }, { 5166, 2, 0.500f, 0.563f, 0.983f, 2.367f },
-					{ 5166, 3, 0.500f, 0.563f, 0.983f, 2.367f }, { 5167, 0, 0.500f, 0.563f, 0.850f, 1.867f }, { 5167, 1, 0.500f, 0.563f, 0.850f, 1.867f },
-					{ 5167, 2, 0.500f, 0.563f, 0.850f, 1.867f }, { 5167, 3, 0.500f, 0.563f, 0.850f, 1.867f }, { 5170, 0, 0.500f, 0.563f, 1.400f, 2.133f },
-					{ 5170, 1, 0.500f, 0.563f, 1.300f, 2.233f }, { 5170, 2, 0.500f, 0.563f, 0.966f, 2.467f }, { 5170, 3, 0.500f, 0.563f, 1.333f, 2.400f },
-					{ 5171, 0, 0.500f, 0.563f, 1.400f, 2.133f }, { 5171, 1, 0.500f, 0.563f, 1.300f, 2.233f }, { 5171, 2, 0.500f, 0.563f, 0.966f, 2.467f },
-					{ 5171, 3, 0.500f, 0.563f, 1.333f, 2.400f }, { 5174, 0, 0.500f, 0.563f, 1.400f, 2.133f }, { 5174, 1, 0.500f, 0.563f, 1.300f, 2.233f },
-					{ 5174, 2, 0.500f, 0.563f, 0.966f, 2.467f }, { 5174, 3, 0.500f, 0.563f, 1.333f, 2.400f }, { 5175, 0, 0.500f, 0.563f, 1.400f, 2.133f },
-					{ 5175, 1, 0.500f, 0.563f, 1.300f, 2.233f }, { 5175, 2, 0.500f, 0.563f, 0.966f, 2.467f }, { 5175, 3, 0.500f, 0.563f, 1.333f, 2.400f },
-					{ 5176, 0, 0.500f, 0.563f, 0.983f, 2.367f }, { 5176, 1, 0.500f, 0.563f, 0.983f, 2.367f }, { 5176, 2, 0.500f, 0.563f, 0.983f, 2.367f },
-					{ 5176, 3, 0.500f, 0.563f, 0.983f, 2.367f }, { 5401, 0, -1.000f, 1.330f, 1.570f, 3.067f }, { 5401, 1, -1.000f, 1.330f, 1.603f, 2.867f },
-					{ 5401, 2, -1.000f, 1.597f, 1.833f, 3.067f }, { 5401, 3, -1.000f, 1.330f, 1.600f, 3.033f }, { 5404, 0, -1.000f, 1.330f, 1.570f, 3.067f },
-					{ 5404, 1, -1.000f, 1.330f, 1.603f, 2.867f }, { 5404, 2, -1.000f, 1.597f, 1.833f, 3.067f }, { 5404, 3, -1.000f, 1.330f, 1.600f, 3.033f },
-					{ 5405, 0, -1.000f, 1.330f, 1.570f, 3.067f }, { 5405, 1, -1.000f, 1.330f, 1.570f, 2.867f }, { 5405, 2, -1.000f, 1.597f, 1.833f, 3.067f },
-					{ 5405, 3, -1.000f, 1.330f, 1.570f, 3.367f }, { 5406, 0, -1.000f, 1.330f, 1.617f, 3.000f }, { 5406, 1, -1.000f, 1.330f, 1.617f, 3.000f },
-					{ 5406, 2, -1.000f, 1.597f, 1.883f, 3.267f }, { 5406, 3, -1.000f, 1.330f, 1.617f, 3.000f }, { 5407, 0, -1.000f, 1.330f, 1.750f, 2.767f },
-					{ 5407, 1, -1.000f, 1.330f, 1.750f, 2.767f }, { 5407, 2, -1.000f, 1.597f, 2.017f, 3.033f }, { 5407, 3, -1.000f, 1.330f, 1.750f, 2.767f },
-					{ 5410, 0, 1.000f, 1.330f, 1.570f, 3.067f }, { 5410, 1, 1.000f, 1.330f, 1.570f, 2.867f }, { 5410, 2, 1.000f, 1.597f, 1.833f, 3.067f },
-					{ 5410, 3, 1.000f, 1.330f, 1.570f, 3.367f }, { 5411, 0, 1.000f, 1.330f, 1.570f, 3.067f }, { 5411, 1, 1.000f, 1.330f, 1.603f, 2.867f },
-					{ 5411, 2, 1.000f, 1.597f, 1.833f, 3.067f }, { 5411, 3, 1.000f, 1.330f, 1.600f, 3.033f }, { 5414, 0, 1.000f, 1.330f, 1.570f, 3.067f },
-					{ 5414, 1, 1.000f, 1.330f, 1.603f, 2.867f }, { 5414, 2, 1.000f, 1.597f, 1.833f, 3.067f }, { 5414, 3, 1.000f, 1.330f, 1.600f, 3.033f },
-					{ 5415, 0, 1.000f, 1.330f, 1.570f, 3.067f }, { 5415, 1, 1.000f, 1.330f, 1.570f, 2.867f }, { 5415, 2, 1.000f, 1.597f, 1.833f, 3.067f },
-					{ 5415, 3, 1.000f, 1.330f, 1.570f, 3.367f }, { 5416, 0, 1.000f, 1.330f, 1.617f, 3.000f }, { 5416, 1, 1.000f, 1.330f, 1.617f, 3.000f },
-					{ 5416, 2, 1.000f, 1.597f, 1.883f, 3.267f }, { 5416, 3, 1.000f, 1.330f, 1.617f, 3.000f }, { 5417, 0, 1.000f, 1.330f, 1.750f, 2.767f },
-					{ 5417, 1, 1.000f, 1.330f, 1.750f, 2.767f }, { 5417, 2, 1.000f, 1.597f, 2.017f, 3.033f }, { 5417, 3, 1.000f, 1.330f, 1.750f, 2.767f },
-					{ 5440, 0, 1.000f, 1.330f, 1.570f, 3.067f }, { 5440, 1, 1.000f, 1.330f, 1.570f, 2.867f }, { 5440, 2, 1.000f, 1.597f, 1.833f, 3.067f },
-					{ 5440, 3, 1.000f, 1.330f, 1.570f, 3.367f }, { 5441, 0, 1.000f, 1.330f, 1.570f, 3.067f }, { 5441, 1, 1.000f, 1.330f, 1.603f, 2.867f },
-					{ 5441, 2, 1.000f, 1.597f, 1.833f, 3.067f }, { 5441, 3, 1.000f, 1.330f, 1.600f, 3.033f }, { 5444, 0, 1.000f, 1.330f, 1.570f, 3.067f },
-					{ 5444, 1, 1.000f, 1.330f, 1.603f, 2.867f }, { 5444, 2, 1.000f, 1.597f, 1.833f, 3.067f }, { 5444, 3, 1.000f, 1.330f, 1.600f, 3.033f },
-					{ 5445, 0, 1.000f, 1.330f, 1.570f, 3.067f }, { 5445, 1, 1.000f, 1.330f, 1.570f, 2.867f }, { 5445, 2, 1.000f, 1.597f, 1.833f, 3.067f },
-					{ 5445, 3, 1.000f, 1.330f, 1.570f, 3.367f }, { 5446, 0, 1.000f, 1.330f, 1.617f, 3.000f }, { 5446, 1, 1.000f, 1.330f, 1.617f, 3.000f },
-					{ 5446, 2, 1.000f, 1.597f, 1.883f, 3.267f }, { 5446, 3, 1.000f, 1.330f, 1.617f, 3.000f }, { 5447, 0, 1.000f, 1.330f, 1.750f, 2.767f },
-					{ 5447, 1, 1.000f, 1.330f, 1.750f, 2.767f }, { 5447, 2, 1.000f, 1.597f, 2.017f, 3.033f }, { 5447, 3, 1.000f, 1.330f, 1.750f, 2.767f },
-					{ 5450, 0, 1.000f, 1.330f, 1.570f, 3.067f }, { 5450, 1, 1.000f, 1.330f, 1.570f, 2.867f }, { 5450, 2, 1.000f, 1.597f, 1.833f, 3.067f },
-					{ 5450, 3, 1.000f, 1.330f, 1.570f, 3.367f }, { 5451, 0, 1.000f, 1.330f, 1.570f, 3.067f }, { 5451, 1, 1.000f, 1.330f, 1.603f, 2.867f },
-					{ 5451, 2, 1.000f, 1.597f, 1.833f, 3.067f }, { 5451, 3, 1.000f, 1.330f, 1.600f, 3.033f }, { 5454, 0, 1.000f, 1.330f, 1.570f, 3.067f },
-					{ 5454, 1, 1.000f, 1.330f, 1.603f, 2.867f }, { 5454, 2, 1.000f, 1.597f, 1.833f, 3.067f }, { 5454, 3, 1.000f, 1.330f, 1.600f, 3.033f },
-					{ 5455, 0, 1.000f, 1.330f, 1.570f, 3.067f }, { 5455, 1, 1.000f, 1.330f, 1.570f, 2.867f }, { 5455, 2, 1.000f, 1.597f, 1.833f, 3.067f },
-					{ 5455, 3, 1.000f, 1.330f, 1.570f, 3.367f }, { 5456, 0, 1.000f, 1.330f, 1.617f, 3.000f }, { 5456, 1, 1.000f, 1.330f, 1.617f, 3.000f },
-					{ 5456, 2, 1.000f, 1.597f, 1.883f, 3.267f }, { 5456, 3, 1.000f, 1.330f, 1.617f, 3.000f }, { 5457, 0, 1.000f, 1.330f, 1.750f, 2.767f },
-					{ 5457, 1, 1.000f, 1.330f, 1.750f, 2.767f }, { 5457, 2, 1.000f, 1.597f, 2.017f, 3.033f }, { 5457, 3, 1.000f, 1.330f, 1.750f, 2.767f },
-					{ 5460, 0, 0.500f, 0.563f, 0.836f, 2.333f }, { 5460, 1, 0.500f, 0.563f, 0.836f, 2.133f }, { 5460, 2, 0.500f, 0.563f, 0.833f, 2.100f },
-					{ 5460, 3, 0.500f, 0.563f, 0.836f, 2.633f }, { 5461, 0, 0.500f, 0.563f, 0.836f, 2.333f }, { 5461, 1, 0.500f, 0.563f, 0.936f, 2.200f },
-					{ 5461, 2, 0.500f, 0.563f, 0.833f, 2.100f }, { 5461, 3, 0.500f, 0.563f, 0.936f, 2.733f }, { 5464, 0, 0.500f, 0.563f, 0.836f, 2.333f },
-					{ 5464, 1, 0.500f, 0.563f, 0.936f, 2.200f }, { 5464, 2, 0.500f, 0.563f, 0.833f, 2.100f }, { 5464, 3, 0.500f, 0.563f, 0.936f, 2.733f },
-					{ 5465, 0, 0.500f, 0.563f, 0.836f, 2.333f }, { 5465, 1, 0.500f, 0.563f, 0.836f, 2.133f }, { 5465, 2, 0.500f, 0.563f, 0.833f, 2.100f },
-					{ 5465, 3, 0.500f, 0.563f, 0.836f, 2.633f }, { 5466, 0, 0.500f, 0.563f, 0.983f, 2.367f }, { 5466, 1, 0.500f, 0.563f, 0.983f, 2.367f },
-					{ 5466, 2, 0.500f, 0.563f, 0.983f, 2.367f }, { 5466, 3, 0.500f, 0.563f, 0.983f, 2.367f }, { 5467, 0, 0.500f, 0.563f, 0.850f, 1.867f },
-					{ 5467, 1, 0.500f, 0.563f, 0.850f, 1.867f }, { 5467, 2, 0.500f, 0.563f, 0.850f, 1.867f }, { 5467, 3, 0.500f, 0.563f, 0.850f, 1.867f },
-					{ 5470, 0, 0.500f, 0.563f, 0.836f, 2.333f }, { 5470, 1, 0.500f, 0.563f, 0.836f, 2.133f }, { 5470, 2, 0.500f, 0.563f, 0.833f, 2.100f },
-					{ 5470, 3, 0.500f, 0.563f, 0.836f, 2.633f }, { 5471, 0, 0.500f, 0.563f, 0.836f, 2.333f }, { 5471, 1, 0.500f, 0.563f, 0.936f, 2.200f },
-					{ 5471, 2, 0.500f, 0.563f, 0.833f, 2.100f }, { 5471, 3, 0.500f, 0.563f, 0.936f, 2.733f }, { 5474, 0, 0.500f, 0.563f, 0.836f, 2.333f },
-					{ 5474, 1, 0.500f, 0.563f, 0.936f, 2.200f }, { 5474, 2, 0.500f, 0.563f, 0.833f, 2.100f }, { 5474, 3, 0.500f, 0.563f, 0.936f, 2.733f },
-					{ 5475, 0, 0.500f, 0.563f, 0.836f, 2.333f }, { 5475, 1, 0.500f, 0.563f, 0.836f, 2.133f }, { 5475, 2, 0.500f, 0.563f, 0.833f, 2.100f },
-					{ 5475, 3, 0.500f, 0.563f, 0.836f, 2.633f }, { 5476, 0, 0.500f, 0.563f, 0.983f, 2.367f }, { 5476, 1, 0.500f, 0.563f, 0.983f, 2.367f },
-					{ 5476, 2, 0.500f, 0.563f, 0.983f, 2.367f }, { 5476, 3, 0.500f, 0.563f, 0.983f, 2.367f }
-				};
+				// Dec 13b: the plan timings (hide / swap / show / end, seconds into each clip; Tab up: hide + end, Tab down: show +
+				// end) are read from Data/SKSE/Plugins/EquipmentDurability/FLIP_HandSwaps.txt ("code stance hide swap show end" per
+				// line, written by anim/handsplit_v3.py with the clips) - no file: the v3 swaps are off, the older ones play.
+				struct PlanRow3 { int code = 0; int st = 0; float hide = -1.0f, swap = 0.0f, show = 0.0f, end = 0.0f; };
+				std::unordered_map<int, PlanRow3> g_plans3;  // code * 10 + stance
+				bool g_plans3Read = false;
+				void Read3() {
+					g_plans3Read = true;
+					std::ifstream f("Data/SKSE/Plugins/EquipmentDurability/FLIP_HandSwaps.txt");
+					PlanRow3 p;
+					while (f >> p.code >> p.st >> p.hide >> p.swap >> p.show >> p.end) g_plans3[p.code * 10 + p.st] = p;
+					logger::info("FlipSwap: {} one-arm plans (each arm's own sheathe -> draw) from FLIP_HandSwaps.txt", g_plans3.size());
+				}
 				int Stance(RE::PlayerCharacter* a_pc) {  // 0 High, 1 Mid, 2 Low, 3 Neutral (no stance perk)
 					static RE::BGSPerk* p[3] = { nullptr, nullptr, nullptr };
 					static bool once = false;
@@ -1882,14 +1802,16 @@ namespace FlipStatsHud {
 						if (p[i] && a_pc->HasPerk(p[i])) return i;
 					return 3;
 				}
+				const PlanRow3* Find3(int a_code, int a_st) {
+					if (!g_plans3Read) Read3();
+					const auto it = g_plans3.find(a_code * 10 + a_st);
+					return it == g_plans3.end() ? nullptr : &it->second;
+				}
 				bool Take3(RE::PlayerCharacter* a_pc, int a_code, bool a_un) {
-					const int st = Stance(a_pc);
-					for (const auto& p : kPlans3)
-						if (p.code == a_code && p.st == st) {
-							g_plan = { a_code, a_code >= 5000, a_un, p.hide, p.swap, p.end, p.show };
-							return true;
-						}
-					return false;
+					const auto* p = Find3(a_code, Stance(a_pc));
+					if (!p) return false;
+					g_plan = { a_code, a_code >= 5000, a_un, p->hide, p->swap, p->end, p->show };
+					return true;
 				}
 				bool V3(int k) { return k == 0 || k == 1 || k == 4 || k == 5 || k == 6 || k == 7; }
 				bool FirstPerson() {
@@ -1900,9 +1822,9 @@ namespace FlipStatsHud {
 					if (!FirstPerson()) return false;
 					const int nw = Kind(a_obj), l = Kind(a_pc->GetEquippedObject(true)), r = Kind(a_pc->GetEquippedObject(false));
 					const bool left = nw == 5 || nw == 6 || nw == 7 || (a_p.equipSlot && a_p.equipSlot->GetFormID() == 0x13F43);  // LeftHand slot
-					if ((r == 1 || r == 4) && V3(l)) {  // v3: SIGMA's own sheathe -> draw on the changing arm
-						if (!left && (nw == 1 || nw == 4) && Take3(a_pc, 4000 + 100 * (l == 1 || l == 4) + 10 * r + nw, false)) return true;
-						if (left && nw >= 1 && V3(nw) && Take3(a_pc, 5000 + 100 * r + 10 * l + nw, false)) return true;
+					if (r >= 1 && r <= 4) {  // v3: SIGMA's own sheathe -> draw on the changing arm (Dec 13b: dagger / war axe too)
+						if (!left && nw >= 1 && nw <= 4 && l >= 0 && Take3(a_pc, 4000 + 100 * (l >= 1 && l <= 4) + 10 * r + nw, false)) return true;
+						if (left && nw >= 1 && V3(l) && V3(nw) && Take3(a_pc, 5000 + 100 * r + 10 * l + nw, false)) return true;
 					}
 					int code = 0;
 					if (!left && r >= 1 && r <= 4 && nw >= 1 && nw <= 4 && l >= 0 && l <= 5) code = 100 + 10 * r + nw;
@@ -1912,9 +1834,9 @@ namespace FlipStatsHud {
 				bool UnPick(RE::PlayerCharacter* a_pc, bool a_left) {  // Dec 13 v4: a hand item put away with the weapon out
 					if (!FirstPerson()) return false;
 					const int l = Kind(a_pc->GetEquippedObject(true)), r = Kind(a_pc->GetEquippedObject(false));
-					if ((r == 1 || r == 4) && V3(l)) {
-						if (!a_left && Take3(a_pc, 4000 + 100 * (l == 1 || l == 4) + 10 * r, true)) return true;
-						if (a_left && l >= 1 && Take3(a_pc, 5000 + 100 * r + 10 * l, true)) return true;
+					if (r >= 1 && r <= 4) {
+						if (!a_left && l >= 0 && Take3(a_pc, 4000 + 100 * (l >= 1 && l <= 4) + 10 * r, true)) return true;
+						if (a_left && l >= 1 && V3(l) && Take3(a_pc, 5000 + 100 * r + 10 * l, true)) return true;
 					}
 					int code = 0;
 					if (!a_left && r >= 1 && r <= 4 && l >= 0) code = 100 + 10 * r;
@@ -1953,6 +1875,13 @@ namespace FlipStatsHud {
 				double g_t0 = 0.0;
 				bool g_hid = false;
 				constexpr double kRaise = 0.93, kLower = 0.87, kHideAt = 0.18;
+				// Dec 13b (user: "the shield is not getting put away at all ... first my shield got unequipped and then the tab menu
+				// came up"): weapon out, right one-handed, left shield / sword / mace / torch / compass -> the raise is that item's
+				// own sheathe (left arm), then the healing-spell raise (code 6000 + 100 right + 10 left); the lower is the healing
+				// hand going down, then the item's own draw (7000 + ...). The item is hidden at its sheathe moment and shown at
+				// its draw moment. Other cases: 290 / 291 as before.
+				int g_up = 290, g_down = 291;
+				double g_raiseT = kRaise, g_lowerT = kLower, g_hideT = kHideAt, g_showT = kLower;
 				void HideLeft(bool a_on) {
 					if (g_hid == a_on) return;
 					g_hid = a_on;
@@ -1961,12 +1890,24 @@ namespace FlipStatsHud {
 						if (auto* n = root->GetObjectByName("SHIELD")) n->SetAppCulled(a_on);
 				}
 				bool Active() { return g_phase == 1 || g_phase == 2; }
+				double RaiseT() { return g_raiseT; }
+				int Code() { return g_phase == 3 ? g_down : g_phase == 2 ? 292 : g_up; }
 				bool Busy() { return g_phase != 0; }
 				bool Start() {
 					auto* pc = PC();
 					auto* cam = RE::PlayerCamera::GetSingleton();
 					if (!g_on || !Hand::g_glob || !pc || !cam || !cam->IsInFirstPerson() || g_swapBusy || g_phase != 0) return false;
-					Hand::g_glob->value = 290.0f;
+					g_up = 290, g_down = 291, g_raiseT = kRaise, g_lowerT = kLower, g_hideT = kHideAt, g_showT = kLower;
+					if (const int r = Hand::Kind(pc->GetEquippedObject(false)), l = Hand::Kind(pc->GetEquippedObject(true));
+						pc->AsActorState()->IsWeaponDrawn() && r >= 1 && r <= 4 && l >= 1 && Hand::V3(l)) {
+						const int st = Hand::Stance(pc);
+						const auto *u = Hand::Find3(6000 + 100 * r + 10 * l, st), *d = Hand::Find3(7000 + 100 * r + 10 * l, st);
+						if (u && d) {
+							g_up = u->code, g_down = d->code;
+							g_raiseT = u->end, g_hideT = u->hide, g_lowerT = d->end, g_showT = d->show;
+						}
+					}
+					Hand::g_glob->value = static_cast<float>(g_up);
 					pc->SetGraphVariableInt("iGPMAOffsetType", 2);
 					if (!pc->NotifyAnimationGraph("OffsetGPMA")) {
 						Hand::g_glob->value = 0.0f;
@@ -1977,13 +1918,13 @@ namespace FlipStatsHud {
 					g_phase = 1;
 					g_t0 = Now();
 					static int s_n = 0;
-					if (s_n++ < 5) logger::info("FlipStatsHud: Tab - left arm layer up, nothing equipped");
+					if (s_n++ < 5) logger::info("FlipStatsHud: Tab - left arm layer up (code {}, raise {:.2f} s), nothing equipped", g_up, g_raiseT);
 					return true;
 				}
 				void Lower() {
 					if (g_phase != 1 && g_phase != 2) return;
-					const double wait = g_phase == 1 ? std::max(0.0, kRaise - (Now() - g_t0)) : 0.0;  // the raise can't be cut: lower after it
-					if (Hand::g_glob) Hand::g_glob->value = 291.0f;
+					const double wait = g_phase == 1 ? std::max(0.0, g_raiseT - (Now() - g_t0)) : 0.0;  // the raise can't be cut: lower after it
+					if (Hand::g_glob) Hand::g_glob->value = static_cast<float>(g_down);
 					g_phase = 3;
 					g_t0 = Now() + wait;
 				}
@@ -1993,14 +1934,14 @@ namespace FlipStatsHud {
 					if (!pc) return;
 					const double t = Now() - g_t0;
 					if (g_phase == 1) {
-						if (t >= kHideAt) HideLeft(true);
-						if (t >= kRaise - 0.12 && Hand::g_glob) {
+						if (t >= g_hideT) HideLeft(true);
+						if (t >= g_raiseT - 0.12 && Hand::g_glob) {
 							Hand::g_glob->value = 292.0f;  // taken when the raise loops
 							g_phase = 2;
 						}
 					} else if (g_phase == 3) {
-						if (t >= kHideAt) HideLeft(true);
-						if (t >= kLower) {
+						if (t >= 0.0) HideLeft(t < g_showT || (g_up == 290 && t < g_lowerT));  // v3: the item comes back at its draw moment
+						if (t >= g_lowerT) {
 							pc->NotifyAnimationGraph("OffsetGPMAStop");
 							HideLeft(false);
 							if (Hand::g_glob) Hand::g_glob->value = 0.0f;
@@ -2209,9 +2150,63 @@ namespace FlipStatsHud {
 				if (n) n->SetAppCulled(on);
 				if (!on) g_compassUntil = -1.0;
 			}
+			// Dec 13b (user: "the arms flicker in place, most where an equip / unequip starts or ends"): during each one-hand swap
+			// and Tab, both 1st-person hands are followed in the camera's frame every frame; the biggest sudden change of their
+			// motion (a pop: units the hand jumped beyond its own movement) is logged once per swap with when it happened, and
+			// any frame the 1st-person model was rebuilt (an equip re-attaches the arms) - so the next test shows the cause.
+			namespace Watch {
+				RE::NiPoint3 g_p[2], g_v[2];
+				bool g_have = false, g_on = false;
+				int g_code = 0, g_lines = 0;
+				double g_t0 = 0.0, g_worst[2] = { 0.0, 0.0 }, g_at[2] = { 0.0, 0.0 };
+				RE::NiAVObject* g_root = nullptr;
+				void Frame(RE::PlayerCharacter* a_pc, int a_code) {
+					if (!a_code) {
+						if (g_on && g_lines < 60) {
+							++g_lines;
+							logger::info("FlipSwapWatch: code {} - biggest pop left {:.1f} at {:.2f} s, right {:.1f} at {:.2f} s", g_code, g_worst[0], g_at[0], g_worst[1], g_at[1]);
+						}
+						g_on = g_have = false;
+						return;
+					}
+					auto* root = a_pc->Get3D(true);
+					if (!root) return;
+					if (!g_on || a_code != g_code) {
+						if (g_on && g_lines < 60) {
+							++g_lines;
+							logger::info("FlipSwapWatch: code {} - biggest pop left {:.1f} at {:.2f} s, right {:.1f} at {:.2f} s", g_code, g_worst[0], g_at[0], g_worst[1], g_at[1]);
+						}
+						g_on = true, g_have = false, g_code = a_code, g_t0 = Now(), g_root = root;
+						g_worst[0] = g_worst[1] = 0.0;
+					}
+					const double t = Now() - g_t0;
+					if (root != g_root && g_lines < 60) {
+						++g_lines;
+						logger::info("FlipSwapWatch: code {} - the 1st-person model was rebuilt at {:.2f} s", g_code, t);
+					}
+					g_root = root;
+					auto* cam = root->GetObjectByName("Camera1st [Cam1]");
+					const auto& cw = cam ? cam->world : root->world;
+					const auto inv = cw.rotate.Transpose();
+					for (int i = 0; i < 2; ++i) {
+						auto* h = root->GetObjectByName(i ? "NPC R Hand [RHnd]" : "NPC L Hand [LHnd]");
+						if (!h) return;
+						const auto p = inv * (h->world.translate - cw.translate);
+						if (g_have) {
+							const auto v = p - g_p[i];
+							const double pop = (v - g_v[i]).Length();
+							if (pop > g_worst[i]) g_worst[i] = pop, g_at[i] = t;
+							g_v[i] = v;
+						} else g_v[i] = {};
+						g_p[i] = p;
+					}
+					g_have = true;
+				}
+			}
 			void Full(RE::PlayerCharacter* pc, double now, RE::WEAPON_STATE ws);
 			void Step() {  // main thread, every frame
 				CompassTick();
+				if (auto* p = PC()) Watch::Frame(p, Hand::g_phase ? Hand::g_plan.code : TabArm::Busy() ? TabArm::Code() : 0);
 				if (g_s == S::kIdle && !Hand::g_phase) return;
 				auto* pc = PC();
 				auto* ui = RE::UI::GetSingleton();

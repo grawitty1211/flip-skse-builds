@@ -1231,6 +1231,11 @@ namespace FlipStatsHud {
 		// the sigil is really in hand. Pausing while held keeps it up; another hotkey meanwhile ends it and leaves that item.
 		bool g_down = false, g_up = false, g_upPaused = false;
 		std::atomic<bool> g_swapBusy{ false };  // Dec 13: a one-hand swap is playing - Tab waits
+		// Dec 14f (user: a right swap right after a left one - "the weapon disappears without my hand starting to animate ...";
+		// zz14 dump of 5307 0.08 s after a put-away: the arm played something else for 1.4 s, then jumped 29 units): the
+		// layer's stop is a 0.5 s blend. A new OffsetGPMA inside it re-enters the state while its clip is still running - the
+		// clip is not restarted (old animation, old time) and the arm mask stays the old arm's. A new layer session waits it out.
+		std::atomic<double> g_layerFreeAt{ 0.0 };
 		std::atomic<bool> g_keyHeld{ false };  // the Tab key as the input events last said
 		RE::BGSArtObject* g_handArt = nullptr;
 		void HandArt(bool a_on) {
@@ -1967,6 +1972,7 @@ namespace FlipStatsHud {
 					if (g_phase == 1) {  // Dec 14e: let go before the hand was up
 						if (g_up == 290 || Now() - g_t0 < g_hideT) {
 							if (auto* pc = PC()) pc->NotifyAnimationGraph("OffsetGPMAStop");
+							g_layerFreeAt = Now() + 0.56;
 							HideLeft(false);
 							g_phase = 4;
 							g_t0 = Now();
@@ -2011,6 +2017,7 @@ namespace FlipStatsHud {
 						if (t >= 0.0 && Hand::g_glob && Hand::g_glob->value != static_cast<float>(g_down)) Hand::g_glob->value = static_cast<float>(g_down);
 						if (t >= 0.0) HideLeft(t < g_showT || (g_up == 290 && t < g_lowerT));  // v3: the item comes back at its draw moment
 						if (t >= g_lowerT) {
+							g_layerFreeAt = Now() + 0.56;
 							pc->NotifyAnimationGraph("OffsetGPMAStop");
 							HideLeft(false);
 							if (Hand::g_glob) Hand::g_glob->value = 0.0f;
@@ -2105,6 +2112,7 @@ namespace FlipStatsHud {
 				using namespace Hand;
 				const double t = a_now - g_t0;
 				if (g_phase == 1 && g_t0 < 0.0) {  // start the one-arm layer (main thread)
+					if (a_now < g_layerFreeAt) return;  // Dec 14f: the last layer is still blending out
 					g_glob->value = static_cast<float>(g_plan.code);
 					// Dec 14b: back on the ONE-ARM layer (2 left, 1 right). The both-arm state (0, zz10) changed nothing at the equip
 					// (same jumps in the log) and its blender has Havok's SYNC flag: it re-times our clip against the body's own
@@ -2143,6 +2151,7 @@ namespace FlipStatsHud {
 					if (t >= g_plan.end) {  // the arm is on the new idle: drop the layer (retried: a refused stop left the arm stuck before)
 						const bool ok = a_pc->NotifyAnimationGraph("OffsetGPMAStop");
 						if (ok || ++g_stopTries > 20) {
+							g_layerFreeAt = a_now + 0.56;
 							if (!ok) logger::info("FlipSwap: code {} - the layer never took its stop", g_plan.code);
 							Hide(a_pc, false);
 							g_phase = 2;
@@ -2436,12 +2445,76 @@ namespace FlipStatsHud {
 					g_have = true;
 				}
 			}
+			// Dec 14f - the "buzzing" (user: just walking, "both hands stutter together ... shaking violently in that split second";
+			// zz14 recorder): on a long frame the first-person model's own size was 1.000 instead of 1.100 for exactly one
+			// frame - the whole arm rig shrank 9 % towards the feet and came back. A size that slips for up to 3 frames after
+			// 30 steady ones is put back (and the model's transforms redone) before it is drawn; a lasting change is taken over.
+			void RootScale(RE::PlayerCharacter* a_pc) {
+				static float s_ok = 0.0f;
+				static int s_held = 0, s_bad = 0, s_n = 0;
+				static RE::NiAVObject* s_root = nullptr;
+				auto* cam = RE::PlayerCamera::GetSingleton();
+				auto* root = cam && cam->IsInFirstPerson() ? a_pc->Get3D(true) : nullptr;
+				if (!root || root != s_root) {
+					s_root = root;
+					s_held = s_bad = 0;
+					s_ok = root ? root->local.scale : 0.0f;
+					return;
+				}
+				const float sc = root->local.scale;
+				if (std::abs(sc - s_ok) < 1e-4f) {
+					if (s_held < 1000) ++s_held;
+					s_bad = 0;
+					return;
+				}
+				if (s_held >= 30 && s_bad < 3) {
+					++s_bad;
+					root->local.scale = s_ok;
+					RE::NiUpdateData ud{};
+					root->Update(ud);
+					if (s_n++ < 12) logger::info("FlipSwap: the first-person model's size was {:.3f} for a frame (normally {:.3f}) - put back", sc, s_ok);
+					return;
+				}
+				s_ok = sc;
+				s_held = s_bad = 0;
+			}
+			// Dec 14f TEST, this build only (user: "a completely modular animation system instead of Skyrim's janky old one ...
+			// let's try it"): our own arm player would write the arm bones itself every frame. Does a bone turned here reach the
+			// screen? For 2 s after the weapons come out (not after a swap) the left forearm is turned 40 degrees each frame.
+			// Steady = yes; flicker = something else writes after us; nothing = the animation is applied after this point.
+			void Probe(RE::PlayerCharacter* a_pc) {
+				static double s_until = -1.0;
+				static bool s_was = false;
+				const bool drawn = a_pc->AsActorState()->GetWeaponState() == RE::WEAPON_STATE::kDrawn;
+				if (drawn && !s_was && !Hand::g_phase && Now() > g_layerFreeAt + 3.0) {
+					s_until = Now() + 2.0;
+					static int s_n = 0;
+					if (s_n++ < 5) logger::info("FlipSwap: bone test - left forearm turned 40 degrees for 2 s");
+				}
+				s_was = drawn;
+				auto* cam = RE::PlayerCamera::GetSingleton();
+				if (Now() >= s_until || !cam || !cam->IsInFirstPerson() || Hand::g_phase || TabArm::Busy()) return;
+				auto* root = a_pc->Get3D(true);
+				auto* b = root ? root->GetObjectByName("NPC L Forearm [LLar]") : nullptr;
+				if (!b) return;
+				const float c = 0.7660f, sn = 0.6428f;
+				auto& m = b->local.rotate.entry;
+				for (int i = 0; i < 3; ++i) {  // m = m * Rz(40 deg)
+					const float x = m[i][0], y = m[i][1];
+					m[i][0] = x * c + y * sn;
+					m[i][1] = -x * sn + y * c;
+				}
+				RE::NiUpdateData ud{};
+				b->Update(ud);
+			}
 			void Full(RE::PlayerCharacter* pc, double now, RE::WEAPON_STATE ws);
 			void Step() {  // main thread, every frame
 				CompassTick();
 				if (auto* p = PC()) {
 					auto* cam = RE::PlayerCamera::GetSingleton();
 					Watch::Frame(p, Hand::g_phase ? Hand::g_plan.code : TabArm::Busy() ? TabArm::Code() : (cam && cam->IsInFirstPerson() && p->AsActorState()->IsWeaponDrawn()) ? 1 : 0);
+					RootScale(p);
+					Probe(p);
 				}
 				if (g_s == S::kIdle && !Hand::g_phase) {
 					// Dec 14c (user: "my torch is stuck in a loop of animation which I cannot exit", after loading Save267 - written the
@@ -3611,7 +3684,7 @@ namespace FlipStatsHud {
 						if (b->IsUp()) g_swallow = g_down = g_up = false;
 						continue;
 					}
-					if (b->IsHeld() && g_down && !g_up && b->HeldDuration() >= g_hold && !InMenu() && !g_swapBusy) {
+					if (b->IsHeld() && g_down && !g_up && b->HeldDuration() >= g_hold && !InMenu() && !g_swapBusy && Now() >= g_layerFreeAt) {
 						g_up = true;
 						SKSE::GetTaskInterface()->AddTask([] { Raise(); });
 					} else if (b->IsUp()) {

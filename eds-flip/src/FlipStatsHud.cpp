@@ -2284,10 +2284,7 @@ namespace FlipStatsHud {
 					if (s_n++ < 60) logger::info("FlipArm: {} arm done in {:.2f} s ({} picks, biggest jump of the hand as drawn {:.1f})", a_p.side ? "right" : "left", a_now - a_p.began, a_p.picks, a_p.worst);
 					a_p.state = 0;
 					a_p.obj = nullptr;
-					if (!Busy()) {
-						Hand::Lock(false);
-						Guard::Done(9000);
-					}
+					if (!Busy()) Hand::Lock(false);
 				}
 				void DoEquip(RE::PlayerCharacter* a_pc, Player& a_p, double a_now, RE::WEAPON_STATE a_ws) {  // under g_lock; g_bypass keeps the hooks out
 					a_p.equipped = true;
@@ -2337,10 +2334,11 @@ namespace FlipStatsHud {
 				// the item still in the hand picked again while it is going down: the swap is called off, the arm blends back
 				bool Back(RE::PlayerCharacter* a_pc, RE::TESBoundObject* a_obj) {  // under g_lock
 					for (auto& p : g_p)
-						if (p.state == 1 && !p.equipped && a_obj == p.oldObj && a_pc->GetEquippedObject(p.side == 0) == a_obj) {
+						if ((p.state == 1 || p.state == 2) && !p.equipped && a_obj == p.oldObj && a_pc->GetEquippedObject(p.side == 0) == a_obj) {
 							p.obj = nullptr;
 							p.equipped = true;
 							p.state = 3, p.t0 = Now();
+							Show(a_pc, p);  // it never left the hand
 							++p.picks;
 							return true;
 						}
@@ -2502,6 +2500,15 @@ namespace FlipStatsHud {
 				void Tick(RE::PlayerCharacter* a_pc) {  // main thread, every frame, under g_lock
 					const double now = Now();
 					auto* ui = RE::UI::GetSingleton();
+					const auto ws = a_pc->AsActorState()->GetWeaponState();
+					if (g_guardUntil > 0.0) {  // Improved Camera's arm switch after our equips: undone for 1.5 s, playing or not
+						if (now < g_guardUntil) {
+							if (ws == RE::WEAPON_STATE::kWantToDraw || ws == RE::WEAPON_STATE::kDrawing) Guard::Hold(a_pc);
+						} else if (!Busy()) {
+							g_guardUntil = -1.0;
+							if (!Hand::g_phase) Guard::Done(9000);
+						}
+					}
 					if (!Busy()) {
 						if (g_codeUntil > 0.0 && now > g_codeUntil) {
 							g_codeUntil = -1.0;
@@ -2518,8 +2525,6 @@ namespace FlipStatsHud {
 								p.t0 += d, p.drawT0 += d, p.equipAt += d, p.fadeT0 += d, p.began += d;
 							}
 					g_last = now;
-					const auto ws = a_pc->AsActorState()->GetWeaponState();
-					if ((ws == RE::WEAPON_STATE::kWantToDraw || ws == RE::WEAPON_STATE::kDrawing) && now < g_guardUntil) Guard::Hold(a_pc);
 					for (auto& p : g_p)
 						if (p.state) Play(a_pc, p, now, ws);
 				}

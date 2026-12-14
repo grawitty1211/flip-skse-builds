@@ -2112,6 +2112,418 @@ namespace FlipStatsHud {
 					g_frames = 0;
 				}
 			}
+			// ---- our own arm player (Dec 14h) ------------------------------------------------------------------------------
+			// User: "both the hands are independent ... a completely modular animation system instead of Skyrim's janky old one";
+			// the game's graph has ONE layer clip for the arms (one arm at a time, restarts, wraps, fixed blends). The bone test
+			// (zz15: the left forearm turned here every frame stayed "bent, holding still") showed a bone written in Step reaches
+			// the screen - so each arm gets its own player. It reads the pieces our clips were built from, uncompressed
+			// (FLIP_ArmPoses.bin: 26 bones a side, 30 fps; AWAY of the old item, DRAW of the new one from the hip) and writes the
+			// arm chain over the game's pose every frame: away -> the real equip at the hip -> draw -> a 0.35 s blend back.
+			// The user's rules: the other hand is free; a new pick for the same hand while it is going down / down just replaces
+			// what comes up; once the last pick is already coming up, the hand goes back down from where it is and the new one
+			// comes up; picking the item that is still in the hand calls the swap off. Native.ini [Swap] ArmPlayer.
+			namespace Arm {
+				struct Piece {
+					int n = 0, side = 0;
+					float mark = 0.0f;
+					std::vector<float> d;  // n * bones * 7: pos x y z, quat x y z w
+				};
+				struct Bone {
+					RE::NiPoint3 p;
+					float q[4]{ 0.0f, 0.0f, 0.0f, 1.0f };
+				};
+				std::vector<std::string> g_bone[2];
+				std::vector<Piece> g_piece;
+				std::unordered_map<std::uint32_t, int> g_key;
+				bool g_on = true, g_loaded = false;
+				double g_codeUntil = -1.0, g_guardUntil = -1.0, g_last = 0.0;
+				std::uint32_t Key(int a_side, int a_kind, int a_a, int a_item, int a_st) { return static_cast<std::uint32_t>(a_side | a_kind << 1 | a_a << 4 | a_item << 8 | a_st << 12); }
+				void Load() {
+					g_loaded = true;
+					std::ifstream f("Data/SKSE/Plugins/EquipmentDurability/FLIP_ArmPoses.bin", std::ios::binary);
+					char mg[4]{};
+					std::uint32_t ver = 0, np = 0, nk = 0;
+					std::uint16_t nb[2]{};
+					f.read(mg, 4);
+					f.read(reinterpret_cast<char*>(&ver), 4);
+					f.read(reinterpret_cast<char*>(&nb[0]), 2);
+					f.read(reinterpret_cast<char*>(&nb[1]), 2);
+					f.read(reinterpret_cast<char*>(&np), 4);
+					f.read(reinterpret_cast<char*>(&nk), 4);
+					if (!f || std::memcmp(mg, "FARM", 4) != 0 || ver != 2 || nb[0] == 0 || nb[0] > 64 || nb[1] == 0 || nb[1] > 64 || np > 4096 || nk > 8192) {
+						logger::info("FlipArm: FLIP_ArmPoses.bin not found / not ours - the layer clips play as before");
+						return;
+					}
+					for (int s = 0; s < 2; ++s)
+						for (int i = 0; i < nb[s]; ++i) {
+							std::uint8_t n = 0;
+							f.read(reinterpret_cast<char*>(&n), 1);
+							std::string nm(n, '\0');
+							f.read(nm.data(), n);
+							g_bone[s].push_back(nm);
+						}
+					for (std::uint32_t i = 0; i < nk; ++i) {
+						std::uint8_t k[6]{};
+						std::uint16_t pid = 0;
+						f.read(reinterpret_cast<char*>(k), 6);
+						f.read(reinterpret_cast<char*>(&pid), 2);
+						g_key[Key(k[0], k[1], k[2], k[3], k[4])] = pid;
+					}
+					g_piece.resize(np);
+					for (auto& p : g_piece) {
+						std::uint16_t n = 0, side = 0;
+						f.read(reinterpret_cast<char*>(&n), 2);
+						f.read(reinterpret_cast<char*>(&side), 2);
+						f.read(reinterpret_cast<char*>(&p.mark), 4);
+						if (!f || side > 1 || n == 0) break;
+						p.n = n, p.side = side;
+						p.d.resize(static_cast<std::size_t>(n) * nb[side] * 7);
+						f.read(reinterpret_cast<char*>(p.d.data()), static_cast<std::streamsize>(p.d.size() * 4));
+					}
+					if (!f) {
+						g_piece.clear();
+						logger::info("FlipArm: FLIP_ArmPoses.bin is cut short - the layer clips play as before");
+						return;
+					}
+					logger::info("FlipArm: {} pieces, {} keys, {} + {} bones - each arm plays on its own", np, nk, nb[0], nb[1]);
+				}
+				const Piece* Find(int a_side, int a_kind, int a_a, int a_item, int a_st) {
+					const auto it = g_key.find(Key(a_side, a_kind, a_a, a_item, a_st));
+					return it != g_key.end() && it->second < static_cast<int>(g_piece.size()) && g_piece[it->second].n > 0 ? &g_piece[it->second] : nullptr;
+				}
+				struct Player {
+					int side = 0, state = 0;  // 0 idle, 1 away, 2 down / draw, 3 blending back
+					const Piece *away = nullptr, *draw = nullptr;
+					double t0 = 0.0, drawT0 = 0.0, equipAt = 0.0, began = 0.0;
+					bool equipped = false, hidden = false, un = false, snd = true;
+					RE::TESBoundObject* obj = nullptr;
+					RE::TESForm* oldObj = nullptr;
+					RE::ExtraDataList* xl = nullptr;
+					const RE::BGSEquipSlot* slot = nullptr;
+					std::int32_t count = 1;
+					int code = 0, oldKind = 0, picks = 0;
+					float w = 0.0f;
+					std::vector<Bone> last, from, shown;  // our pose last frame; where a crossfade started; what was written (as drawn)
+					double fadeT0 = 0.0, fadeDur = 0.0;
+					std::vector<RE::NiAVObject*> node;
+					RE::NiAVObject *root = nullptr, *cam = nullptr;
+					RE::NiPoint3 hp, hv;  // the hand after our write, in the camera's frame (pop check)
+					bool have = false;
+					double worst = 0.0;
+				};
+				Player g_p[2];
+				bool Busy() { return g_p[0].state != 0 || g_p[1].state != 0; }
+				int Code() { return 9000 + (g_p[0].state ? 1 : 0) + (g_p[1].state ? 2 : 0); }
+				float Ease(float x) {
+					x = std::clamp(x, 0.0f, 1.0f);
+					return x * x * (3.0f - 2.0f * x);
+				}
+				void Mix(Bone& a_out, const Bone& a_a, const Bone& a_b, float a_w) {  // a -> b
+					float d = 0.0f;
+					for (int i = 0; i < 4; ++i) d += a_a.q[i] * a_b.q[i];
+					const float s = d < 0.0f ? -1.0f : 1.0f;
+					float n = 0.0f;
+					for (int i = 0; i < 4; ++i) {
+						a_out.q[i] = a_a.q[i] * (1.0f - a_w) + s * a_b.q[i] * a_w;
+						n += a_out.q[i] * a_out.q[i];
+					}
+					n = n > 1e-12f ? 1.0f / std::sqrt(n) : 1.0f;
+					for (int i = 0; i < 4; ++i) a_out.q[i] *= n;
+					a_out.p = a_a.p * (1.0f - a_w) + a_b.p * a_w;
+				}
+				void FromNode(Bone& a_b, const RE::NiAVObject* a_n) {
+					const auto& m = a_n->local.rotate.entry;
+					float x, y, z, w;
+					const float tr = m[0][0] + m[1][1] + m[2][2];
+					if (tr > 0.0f) {
+						const float s = std::sqrt(tr + 1.0f) * 2.0f;
+						w = 0.25f * s, x = (m[2][1] - m[1][2]) / s, y = (m[0][2] - m[2][0]) / s, z = (m[1][0] - m[0][1]) / s;
+					} else if (m[0][0] > m[1][1] && m[0][0] > m[2][2]) {
+						const float s = std::sqrt(1.0f + m[0][0] - m[1][1] - m[2][2]) * 2.0f;
+						w = (m[2][1] - m[1][2]) / s, x = 0.25f * s, y = (m[0][1] + m[1][0]) / s, z = (m[0][2] + m[2][0]) / s;
+					} else if (m[1][1] > m[2][2]) {
+						const float s = std::sqrt(1.0f + m[1][1] - m[0][0] - m[2][2]) * 2.0f;
+						w = (m[0][2] - m[2][0]) / s, x = (m[0][1] + m[1][0]) / s, y = 0.25f * s, z = (m[1][2] + m[2][1]) / s;
+					} else {
+						const float s = std::sqrt(1.0f + m[2][2] - m[0][0] - m[1][1]) * 2.0f;
+						w = (m[1][0] - m[0][1]) / s, x = (m[0][2] + m[2][0]) / s, y = (m[1][2] + m[2][1]) / s, z = 0.25f * s;
+					}
+					a_b.q[0] = x, a_b.q[1] = y, a_b.q[2] = z, a_b.q[3] = w;
+					a_b.p = a_n->local.translate;
+				}
+				void ToNode(RE::NiAVObject* a_n, const Bone& a_b) {  // the game keeps a bone's turn as this matrix (checked against the zz12 dump)
+					const float x = a_b.q[0], y = a_b.q[1], z = a_b.q[2], w = a_b.q[3];
+					auto& m = a_n->local.rotate.entry;
+					m[0][0] = 1 - 2 * (y * y + z * z), m[0][1] = 2 * (x * y - z * w), m[0][2] = 2 * (x * z + y * w);
+					m[1][0] = 2 * (x * y + z * w), m[1][1] = 1 - 2 * (x * x + z * z), m[1][2] = 2 * (y * z - x * w);
+					m[2][0] = 2 * (x * z - y * w), m[2][1] = 2 * (y * z + x * w), m[2][2] = 1 - 2 * (x * x + y * y);
+					a_n->local.translate = a_b.p;
+				}
+				void Sample(std::vector<Bone>& a_out, const Piece& a_p, double a_t) {  // 30 fps, held on its last frame
+					const std::size_t nb = a_out.size();
+					const double f = std::clamp(a_t * 30.0, 0.0, static_cast<double>(a_p.n - 1));
+					const int i0 = static_cast<int>(f), i1 = std::min(i0 + 1, a_p.n - 1);
+					const float u = static_cast<float>(f - i0);
+					for (std::size_t b = 0; b < nb; ++b) {
+						const float *A = &a_p.d[(static_cast<std::size_t>(i0) * nb + b) * 7], *B = &a_p.d[(static_cast<std::size_t>(i1) * nb + b) * 7];
+						Bone x, y;
+						x.p = RE::NiPoint3(A[0], A[1], A[2]);
+						y.p = RE::NiPoint3(B[0], B[1], B[2]);
+						for (int k = 0; k < 4; ++k) x.q[k] = A[3 + k], y.q[k] = B[3 + k];
+						Mix(a_out[b], x, y, u);
+					}
+				}
+				void Show(RE::PlayerCharacter* a_pc, Player& a_p) {
+					if (!a_p.hidden) return;
+					a_p.hidden = false;
+					Hand::Cull(a_pc, a_p.side ? "WEAPON" : "SHIELD", false);
+				}
+				void Finish(RE::PlayerCharacter* a_pc, Player& a_p, double a_now) {
+					Show(a_pc, a_p);
+					static int s_n = 0;
+					if (s_n++ < 60) logger::info("FlipArm: {} arm done in {:.2f} s ({} picks, biggest jump of the hand as drawn {:.1f})", a_p.side ? "right" : "left", a_now - a_p.began, a_p.picks, a_p.worst);
+					a_p.state = 0;
+					a_p.obj = nullptr;
+					if (!Busy()) {
+						Hand::Lock(false);
+						Guard::Done(9000);
+					}
+				}
+				void DoEquip(RE::PlayerCharacter* a_pc, Player& a_p, double a_now, RE::WEAPON_STATE a_ws) {  // under g_lock; g_bypass keeps the hooks out
+					a_p.equipped = true;
+					if (!a_p.obj) return;
+					if (a_ws == RE::WEAPON_STATE::kDrawn) Guard::Snap(a_pc);  // the arms as they are with the weapon out
+					g_guardUntil = a_now + 1.5;
+					if (Hand::g_glob) Hand::g_glob->value = static_cast<float>(a_p.code);  // the game's own equip clip underneath: our "Draw L / R" folders
+					g_codeUntil = a_now + 2.0;
+					g_bypass = true;
+					if (a_p.un) {
+						auto* x = WornList(a_p.obj, a_p.side ? RE::ExtraDataType::kWorn : RE::ExtraDataType::kWornLeft);
+						RE::ActorEquipManager::GetSingleton()->UnequipObject(a_pc, a_p.obj, x, 1, Slot(a_p.side == 0), false, false, a_p.snd, false, nullptr);
+					} else {
+						RE::ActorEquipManager::GetSingleton()->EquipObject(a_pc, a_p.obj, a_p.xl, a_p.count, a_p.slot, false, false, a_p.snd, false);
+					}
+					g_bypass = false;
+				}
+				void Start(RE::PlayerCharacter* a_pc, Player& a_p, int a_side, const Piece* a_away, const Piece* a_draw, RE::TESBoundObject* a_obj, RE::ExtraDataList* a_xl, const RE::BGSEquipSlot* a_slot, std::int32_t a_count, bool a_snd, bool a_un, int a_oldKind, int a_code) {
+					const double now = Now();
+					a_p.side = a_side, a_p.state = 1, a_p.away = a_away, a_p.draw = a_draw;
+					a_p.t0 = a_p.began = now;
+					a_p.equipped = a_p.hidden = false, a_p.un = a_un, a_p.snd = a_snd;
+					a_p.obj = a_obj, a_p.xl = a_xl, a_p.slot = a_slot, a_p.count = a_count;
+					a_p.oldObj = a_pc->GetEquippedObject(a_side == 0);
+					a_p.code = a_code, a_p.oldKind = a_oldKind, a_p.picks = 1;
+					a_p.w = 0.0f, a_p.fadeDur = 0.0, a_p.have = false, a_p.worst = 0.0;
+					a_p.last.clear();
+					a_p.shown.clear();
+					Hand::Lock(true);
+				}
+				// a new pick for an arm that is already playing
+				void Again(RE::PlayerCharacter* a_pc, Player& a_p, const Piece* a_draw, RE::TESBoundObject* a_obj, RE::ExtraDataList* a_xl, const RE::BGSEquipSlot* a_slot, std::int32_t a_count, bool a_snd, bool a_un, int a_code) {
+					const double now = Now();
+					++a_p.picks;
+					a_p.obj = a_obj, a_p.xl = a_xl, a_p.slot = a_slot, a_p.count = a_count, a_p.snd = a_snd, a_p.un = a_un, a_p.code = a_code;
+					a_p.draw = a_draw;
+					if (!a_p.equipped) return;  // still going down / down: the newest pick is what comes up
+					// the last pick is already coming up (or out): back down from where the hand is, then the new one
+					a_p.from = a_p.shown;
+					a_p.fadeT0 = now, a_p.fadeDur = 0.3;
+					a_p.oldObj = a_pc->GetEquippedObject(a_p.side == 0);
+					if (const int k = Hand::Kind(a_p.oldObj); k >= 0) a_p.oldKind = k;
+					a_p.state = 2, a_p.equipped = false;
+					a_p.equipAt = a_p.drawT0 = a_p.t0 = now + 0.3;
+					a_p.w = 1.0f;
+				}
+				// the item still in the hand picked again while it is going down: the swap is called off, the arm blends back
+				bool Back(RE::PlayerCharacter* a_pc, RE::TESBoundObject* a_obj) {  // under g_lock
+					for (auto& p : g_p)
+						if (p.state == 1 && !p.equipped && a_obj == p.oldObj && a_pc->GetEquippedObject(p.side == 0) == a_obj) {
+							p.obj = nullptr;
+							p.equipped = true;
+							p.state = 3, p.t0 = Now();
+							++p.picks;
+							return true;
+						}
+					return false;
+				}
+				bool Pick(RE::PlayerCharacter* a_pc, RE::TESBoundObject* a_obj, const RE::ObjectEquipParams& a_e) {  // under g_lock
+					if (!g_on || !Hand::FirstPerson()) return false;
+					if (!g_loaded) Load();
+					if (g_piece.empty()) return false;
+					const int nw = Hand::Kind(a_obj), l = Hand::Kind(a_pc->GetEquippedObject(true)), r = Hand::Kind(a_pc->GetEquippedObject(false));
+					const bool left = nw == 5 || nw == 6 || nw == 7 || (a_e.equipSlot && a_e.equipSlot->GetFormID() == 0x13F43);
+					const int st = Hand::Stance(a_pc);
+					const std::int32_t cnt = a_e.count > 0 ? a_e.count : 1;
+					if (left) {
+						auto& p = g_p[0];
+						const int rr = r == 0 ? 1 : r;  // right hand empty: the sword set's left arm
+						if (nw < 1 || !Hand::V3(nw) || rr < 1 || rr > 4) return false;
+						const auto* dr = Find(0, 1, rr, nw, st);
+						if (!dr) return false;
+						if (p.state) {
+							Again(a_pc, p, dr, a_obj, a_e.extraDataList, a_e.equipSlot, cnt, a_e.playEquipSounds, false, 5000 + 100 * rr + 10 * p.oldKind + nw);
+							return true;
+						}
+						const auto* aw = Hand::V3(l) ? Find(0, 0, rr, l, st) : nullptr;
+						if (!aw) return false;
+						Start(a_pc, p, 0, aw, dr, a_obj, a_e.extraDataList, a_e.equipSlot, cnt, a_e.playEquipSounds, false, l, 5000 + 100 * rr + 10 * l + nw);
+						return true;
+					}
+					auto& p = g_p[1];
+					if (nw < 1 || nw > 4 || l < 0) return false;
+					const int g = l >= 1 && l <= 4 ? 1 : 0;
+					const auto* dr = Find(1, 1, g, nw, st);
+					if (!dr) return false;
+					if (p.state) {
+						Again(a_pc, p, dr, a_obj, a_e.extraDataList, a_e.equipSlot, cnt, a_e.playEquipSounds, false, 4000 + 100 * g + 10 * p.oldKind + nw);
+						return true;
+					}
+					const auto* aw = r >= 1 && r <= 4 ? Find(1, 0, g, r, st) : nullptr;
+					if (!aw) return false;
+					Start(a_pc, p, 1, aw, dr, a_obj, a_e.extraDataList, a_e.equipSlot, cnt, a_e.playEquipSounds, false, r, 4000 + 100 * g + 10 * r + nw);
+					return true;
+				}
+				bool UnPick(RE::PlayerCharacter* a_pc, bool a_left, RE::TESBoundObject* a_obj) {  // under g_lock: a hand item put away
+					if (!g_on || !Hand::FirstPerson()) return false;
+					if (!g_loaded) Load();
+					if (g_piece.empty()) return false;
+					const int l = Hand::Kind(a_pc->GetEquippedObject(true)), r = Hand::Kind(a_pc->GetEquippedObject(false));
+					const int st = Hand::Stance(a_pc);
+					auto& p = g_p[a_left ? 0 : 1];
+					const int rr = r == 0 ? 1 : r, g = l >= 1 && l <= 4 ? 1 : 0;
+					if (p.state) {
+						Again(a_pc, p, nullptr, a_obj, nullptr, Slot(a_left), 1, true, true, a_left ? 5000 + 100 * rr + 10 * p.oldKind : 4000 + 100 * g + 10 * p.oldKind);
+						return true;
+					}
+					const Piece* aw = nullptr;
+					if (a_left && l >= 1 && Hand::V3(l) && rr >= 1 && rr <= 4) aw = Find(0, 0, rr, l, st);
+					else if (!a_left && r >= 1 && r <= 4 && l >= 0) aw = Find(1, 0, g, r, st);
+					if (!aw) return false;
+					Start(a_pc, p, a_left ? 0 : 1, aw, nullptr, a_obj, nullptr, Slot(a_left), 1, true, true, a_left ? l : r, a_left ? 5000 + 100 * rr + 10 * l : 4000 + 100 * g + 10 * r);
+					return true;
+				}
+				void Play(RE::PlayerCharacter* a_pc, Player& a_p, double a_now, RE::WEAPON_STATE a_ws) {
+					auto* root = a_pc->Get3D(true);
+					const auto& names = g_bone[a_p.side];
+					if (root != a_p.root || a_p.node.size() != names.size()) {
+						a_p.root = root;
+						a_p.node.assign(names.size(), nullptr);
+						a_p.cam = root ? root->GetObjectByName("Camera1st [Cam1]") : nullptr;
+						if (root)
+							for (std::size_t i = 0; i < names.size(); ++i) a_p.node[i] = root->GetObjectByName(names[i]);
+					}
+					const bool putAway = a_ws == RE::WEAPON_STATE::kWantToSheathe || a_ws == RE::WEAPON_STATE::kSheathing || a_ws == RE::WEAPON_STATE::kSheathed;
+					if (!root || !a_p.node[0] || !Hand::FirstPerson() || a_now - a_p.began > 12.0) {  // no arms to move (view changed) / stuck: do what was asked, stop
+						if (!a_p.equipped) DoEquip(a_pc, a_p, a_now, a_ws);
+						Finish(a_pc, a_p, a_now);
+						return;
+					}
+					const std::size_t nb = names.size();
+					std::vector<Bone> ours(nb);
+					double t = a_now - a_p.t0;
+					if (a_p.state == 1) {  // the old item goes down
+						const double dur = (a_p.away->n - 1) / 30.0;
+						a_p.w = Ease(static_cast<float>(t / 0.2));
+						if (a_p.away->mark >= 0.0f && t >= a_p.away->mark && a_p.oldKind) a_p.hidden = true;
+						Sample(ours, *a_p.away, t);
+						if (t >= dur + 0.1 || putAway) {  // the hand is at the hip: the real equip / unequip
+							DoEquip(a_pc, a_p, a_now, a_ws);
+							if (!a_p.un && a_p.obj) a_p.hidden = true;  // the new model stays hidden till its draw moment
+							if (a_p.draw && !a_p.un && !putAway) {
+								a_p.state = 2, a_p.t0 = a_p.drawT0 = a_now;
+								a_p.from = ours, a_p.fadeT0 = a_now, a_p.fadeDur = 0.15;
+							} else {
+								a_p.state = 3, a_p.t0 = a_now;
+							}
+						}
+					} else if (a_p.state == 2) {  // down, then the new item comes up
+						a_p.w = 1.0f;
+						if (!a_p.equipped) {
+							if (a_now >= a_p.equipAt - 0.08) a_p.hidden = true;
+							if (a_now >= a_p.equipAt || putAway) {
+								DoEquip(a_pc, a_p, a_now, a_ws);
+								a_p.drawT0 = a_now;
+								if (a_p.un || !a_p.obj || !a_p.draw || putAway) a_p.state = 3, a_p.t0 = a_now;
+							}
+						}
+						const double tp = a_p.equipped ? a_now - a_p.drawT0 : 0.0;
+						if (a_p.draw && !a_p.un) {
+							Sample(ours, *a_p.draw, tp);
+							if (a_p.equipped && tp >= a_p.draw->mark) Show(a_pc, a_p);
+							if (a_p.state == 2 && a_p.equipped && (tp >= (a_p.draw->n - 1) / 30.0 || putAway)) a_p.state = 3, a_p.t0 = a_now;
+						} else {
+							Sample(ours, *a_p.away, 1e9);  // a put-away picked late: back to the hip
+						}
+					} else {  // 3: our hold on the arm fades, the game's own pose takes over
+						a_p.w = 1.0f - Ease(static_cast<float>(t / 0.35));
+						ours = a_p.last.size() == nb ? a_p.last : ours;
+						if (a_p.last.size() != nb)
+							for (std::size_t i = 0; i < nb; ++i)
+								if (a_p.node[i]) FromNode(ours[i], a_p.node[i]);
+						if (t >= 0.35) {
+							Finish(a_pc, a_p, a_now);
+							return;
+						}
+					}
+					if (a_p.hidden) Hand::Cull(a_pc, a_p.side ? "WEAPON" : "SHIELD", true);  // every frame (something un-hides the node each frame)
+					if (a_p.state != 3 && a_p.fadeDur > 0.0 && a_now < a_p.fadeT0 + a_p.fadeDur && a_p.from.size() == nb) {
+						const float u = Ease(static_cast<float>((a_now - a_p.fadeT0) / a_p.fadeDur));
+						for (std::size_t i = 0; i < nb; ++i) Mix(ours[i], a_p.from[i], ours[i], u);
+					}
+					std::vector<Bone> out(nb);
+					for (std::size_t i = 0; i < nb; ++i) {
+						auto* n = a_p.node[i];
+						if (!n) {
+							out[i] = ours[i];
+							continue;
+						}
+						if (a_p.w >= 0.999f) out[i] = ours[i];
+						else {
+							Bone game;
+							FromNode(game, n);
+							Mix(out[i], game, ours[i], a_p.w);
+						}
+						ToNode(n, out[i]);
+					}
+					a_p.last = a_p.state == 3 ? ours : out;  // while fading out, "ours" stays the pose the fade started from
+					a_p.shown = out;
+					RE::NiUpdateData ud{};
+					a_p.node[0]->Update(ud);
+					if (auto* h = root->GetObjectByName(a_p.side ? "NPC R Hand [RHnd]" : "NPC L Hand [LHnd]"); h && a_p.cam) {  // what is drawn: any jump left?
+						const auto p = a_p.cam->world.rotate.Transpose() * (h->world.translate - a_p.cam->world.translate);
+						if (a_p.have) {
+							const auto v = p - a_p.hp;
+							a_p.worst = std::max(a_p.worst, static_cast<double>((v - a_p.hv).Length()));
+							a_p.hv = v;
+						} else a_p.hv = {};
+						a_p.hp = p, a_p.have = true;
+					}
+				}
+				void Tick(RE::PlayerCharacter* a_pc) {  // main thread, every frame, under g_lock
+					const double now = Now();
+					auto* ui = RE::UI::GetSingleton();
+					if (!Busy()) {
+						if (g_codeUntil > 0.0 && now > g_codeUntil) {
+							g_codeUntil = -1.0;
+							if (Hand::g_glob && !Hand::g_phase && !TabArm::Busy()) Hand::g_glob->value = 0.0f;
+						}
+						g_last = now;
+						return;
+					}
+					if (!ui || ui->GameIsPaused()) return;
+					if (now - g_last > 0.1)  // paused / a long hitch: the players' clocks waited
+						for (auto& p : g_p)
+							if (p.state) {
+								const double d = now - g_last;
+								p.t0 += d, p.drawT0 += d, p.equipAt += d, p.fadeT0 += d, p.began += d;
+							}
+					g_last = now;
+					const auto ws = a_pc->AsActorState()->GetWeaponState();
+					if ((ws == RE::WEAPON_STATE::kWantToDraw || ws == RE::WEAPON_STATE::kDrawing) && now < g_guardUntil) Guard::Hold(a_pc);
+					for (auto& p : g_p)
+						if (p.state) Play(a_pc, p, now, ws);
+				}
+			}
 			void HandStep(RE::PlayerCharacter* a_pc, double a_now, RE::WEAPON_STATE a_ws, Pend& a_re) {  // under g_lock
 				using namespace Hand;
 				const double t = a_now - g_t0;
@@ -2200,8 +2612,15 @@ namespace FlipStatsHud {
 				const bool fromMenu = ui->GameIsPaused();
 				if (fromMenu && !ui->IsMenuOpen("InventoryMenu") && !ui->IsMenuOpen("FavoritesMenu")) return false;
 				if (!HandItem(a_obj) || !pc->AsActorState()->IsWeaponDrawn()) return false;
-				if (pc->GetEquippedObject(false) == a_obj || pc->GetEquippedObject(true) == a_obj) return false;
 				std::scoped_lock l(g_lock);
+				if (Arm::Back(pc, a_obj)) return true;  // Dec 14h: the item still in that hand picked again - the swap is called off
+				if (pc->GetEquippedObject(false) == a_obj || pc->GetEquippedObject(true) == a_obj) return false;
+				if (g_s == S::kIdle && !Hand::g_phase && Arm::Pick(pc, a_obj, a_p)) {  // Dec 14h: our own arm player takes it (each arm on its own)
+					if (fromMenu)
+						for (const char* m : { "InventoryMenu", "FavoritesMenu", "TweenMenu" })
+							if (ui->IsMenuOpen(m)) RE::UIMessageQueue::GetSingleton()->AddMessage(m, RE::UI_MESSAGE_TYPE::kHide, nullptr);
+					return true;
+				}
 				if (Hand::g_phase) {
 					g_pend = { a_obj, a_p.extraDataList, a_p.equipSlot, a_p.count > 0 ? a_p.count : 1, a_p.playEquipSounds, false };
 					return true;
@@ -2211,6 +2630,10 @@ namespace FlipStatsHud {
 				// the R draw plays" - both arms change anyway: the full sheathe -> swap -> draw director below
 				const bool both = !hand && (BothHands(a_obj) || BothHands(pc->GetEquippedObject(false)));
 				if (!hand && !both && (!g_on || fromMenu)) return false;  // [Swap] Animated=false: other swaps stay the game's own
+				if (Arm::Busy()) {  // Dec 14h: a both-hands swap waits for the arm that is playing (Step plays it after)
+					g_pend = { a_obj, a_p.extraDataList, a_p.equipSlot, a_p.count > 0 ? a_p.count : 1, a_p.playEquipSounds, false };
+					return true;
+				}
 				g_obj = a_obj;  // a second press during a swap just changes what comes out
 				g_xl = a_p.extraDataList;
 				g_slot = a_p.equipSlot;
@@ -2263,6 +2686,12 @@ namespace FlipStatsHud {
 				if (g_s != S::kIdle) return false;
 				if (Hand::g_phase) {
 					g_pend = { a_obj, nullptr, Slot(left), 1, true, true };
+					return true;
+				}
+				if (Arm::UnPick(pc, left, a_obj)) {  // Dec 14h
+					if (fromMenu)
+						for (const char* m : { "InventoryMenu", "FavoritesMenu", "TweenMenu" })
+							if (ui->IsMenuOpen(m)) RE::UIMessageQueue::GetSingleton()->AddMessage(m, RE::UI_MESSAGE_TYPE::kHide, nullptr);
 					return true;
 				}
 				if (!Hand::UnPick(pc, left)) return false;
@@ -2493,8 +2922,10 @@ namespace FlipStatsHud {
 				CompassTick();
 				if (auto* p = PC()) {
 					auto* cam = RE::PlayerCamera::GetSingleton();
-					Watch::Frame(p, Hand::g_phase ? Hand::g_plan.code : TabArm::Busy() ? TabArm::Code() : (cam && cam->IsInFirstPerson() && p->AsActorState()->IsWeaponDrawn()) ? 1 : 0);
+					Watch::Frame(p, Hand::g_phase ? Hand::g_plan.code : TabArm::Busy() ? TabArm::Code() : Arm::Busy() ? Arm::Code() : (cam && cam->IsInFirstPerson() && p->AsActorState()->IsWeaponDrawn()) ? 1 : 0);
 					RootScale(p);
+					std::scoped_lock l(g_lock);
+					Arm::Tick(p);  // Dec 14h: our own arm player writes the arms last
 				}
 				if (g_s == S::kIdle && !Hand::g_phase) {
 					// Dec 14c (user: "my torch is stuck in a loop of animation which I cannot exit", after loading Save267 - written the
@@ -2502,7 +2933,7 @@ namespace FlipStatsHud {
 					// save too, but this DLL starts fresh - nothing ever ended them and the layer clip looped for good. A swap code
 					// with no swap / Tab running is stale: code 0, layer stopped (again a second later), items shown, controls back.
 					static double s_stopAgain = -1.0;
-					if (Hand::g_glob && Hand::g_glob->value != 0.0f && !TabArm::Busy()) {
+					if (Hand::g_glob && Hand::g_glob->value != 0.0f && !TabArm::Busy() && !Arm::Busy() && Arm::g_codeUntil < 0.0) {
 						if (auto* p = PC()) {
 							static int s_n = 0;
 							if (s_n++ < 5) logger::info("FlipSwap: swap code {:.0f} with no swap running (a save made mid-swap) - arm layer stopped, items shown, controls back", Hand::g_glob->value);
@@ -2519,7 +2950,7 @@ namespace FlipStatsHud {
 						s_stopAgain = -1.0;
 						if (auto* p = PC()) p->NotifyAnimationGraph("OffsetGPMAStop");
 					}
-					if (g_pend.obj && !TabArm::Busy() && !Tab::Active()) {  // Dec 14b: picked during Tab - its turn now
+					if (g_pend.obj && !TabArm::Busy() && !Tab::Active() && !Arm::Busy()) {  // Dec 14b: picked during Tab - its turn now
 						Pend q;
 						{
 							std::scoped_lock l(g_lock);
@@ -3710,6 +4141,7 @@ namespace FlipStatsHud {
 			Swap::g_on = ini.GetBoolValue("Swap", "Animated", true);  // Dec 12n
 			Swap::Hand::g_on = ini.GetBoolValue("Swap", "OneHand", true);  // Dec 12s
 			Swap::TabArm::g_on = ini.GetBoolValue("Swap", "TabArm", true);  // Dec 13 hand split
+			Swap::Arm::g_on = ini.GetBoolValue("Swap", "ArmPlayer", true);  // Dec 14h: our own arm player
 		}
 		if (!on) return;
 		auto* dh = RE::TESDataHandler::GetSingleton();

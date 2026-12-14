@@ -1838,6 +1838,9 @@ namespace FlipStatsHud {
 						if (!left && nw >= 1 && nw <= 4 && l >= 0 && Take3(a_pc, 4000 + 100 * (l >= 1 && l <= 4) + 10 * r + nw, false)) return true;
 						if (left && nw >= 1 && V3(l) && V3(nw) && Take3(a_pc, 5000 + 100 * r + 10 * l + nw, false)) return true;
 					}
+					// Dec 14g (user: "the shield ... appear and disappear out of thin air", log: no swap at all after the right weapon
+					// was put away): right hand empty -> the left arm still does its own put-away / draw (the sword set's left arm)
+					if (r == 0 && left && nw >= 1 && V3(l) && V3(nw) && Take3(a_pc, 5100 + 10 * l + nw, false)) return true;
 					int code = 0;
 					if (!left && r >= 1 && r <= 4 && nw >= 1 && nw <= 4 && l >= 0 && l <= 5) code = 100 + 10 * r + nw;
 					else if (left && nw >= 1 && nw <= 5 && l >= 0 && r >= 1 && r <= 4) code = 200 + 10 * l + nw;
@@ -1850,6 +1853,7 @@ namespace FlipStatsHud {
 						if (!a_left && l >= 0 && Take3(a_pc, 4000 + 100 * (l >= 1 && l <= 4) + 10 * r, true)) return true;
 						if (a_left && l >= 1 && V3(l) && Take3(a_pc, 5000 + 100 * r + 10 * l, true)) return true;
 					}
+					if (r == 0 && a_left && l >= 1 && V3(l) && Take3(a_pc, 5100 + 10 * l, true)) return true;  // Dec 14g: right hand empty
 					int code = 0;
 					if (!a_left && r >= 1 && r <= 4 && l >= 0) code = 100 + 10 * r;
 					else if (a_left && l >= 1 && l <= 5 && r >= 1 && r <= 4) code = 200 + 10 * l;
@@ -1943,7 +1947,7 @@ namespace FlipStatsHud {
 					if (!g_on || !Hand::g_glob || !pc || !cam || !cam->IsInFirstPerson() || g_swapBusy || g_phase != 0) return false;
 					g_up = 290, g_down = 291, g_raiseT = kRaise, g_lowerT = kLower, g_hideT = kHideAt, g_showT = kLower;
 					g_back = 0;
-					if (const int r = Hand::Kind(pc->GetEquippedObject(false)), l = Hand::Kind(pc->GetEquippedObject(true));
+					if (const int r0 = Hand::Kind(pc->GetEquippedObject(false)), r = r0 == 0 ? 1 : r0, l = Hand::Kind(pc->GetEquippedObject(true));  // Dec 14g: right empty = the sword set
 						pc->AsActorState()->IsWeaponDrawn() && r >= 1 && r <= 4 && l >= 1 && Hand::V3(l)) {
 						const int st = Hand::Stance(pc);
 						const auto *u = Hand::Find3(6000 + 100 * r + 10 * l, st), *d = Hand::Find3(7000 + 100 * r + 10 * l, st);
@@ -2016,7 +2020,7 @@ namespace FlipStatsHud {
 					} else if (g_phase == 3) {
 						if (t >= 0.0 && Hand::g_glob && Hand::g_glob->value != static_cast<float>(g_down)) Hand::g_glob->value = static_cast<float>(g_down);
 						if (t >= 0.0) HideLeft(t < g_showT || (g_up == 290 && t < g_lowerT));  // v3: the item comes back at its draw moment
-						if (t >= g_lowerT) {
+						if (t >= g_lowerT - 0.2) {  // Dec 14g: 0.2 s early, so the blend-out ends before the clip wraps
 							g_layerFreeAt = Now() + 0.56;
 							pc->NotifyAnimationGraph("OffsetGPMAStop");
 							HideLeft(false);
@@ -2148,7 +2152,11 @@ namespace FlipStatsHud {
 					if (a_ws == RE::WEAPON_STATE::kWantToDraw || a_ws == RE::WEAPON_STATE::kDrawing) Guard::Hold(a_pc);  // Dec 14d
 					if (t > g_plan.show) Hide(a_pc, false);  // v3: at the new item's weaponDraw (old plans: swap + 0.1)
 					else if (g_hidden) Hide(a_pc, true);  // Dec 14b: held every frame till then (the new model arrives a frame or two after the equip)
-					if (t >= g_plan.end) {  // the arm is on the new idle: drop the layer (retried: a refused stop left the arm stuck before)
+					// Dec 14g (user: the torch "comes up all the way, then goes down a bit and comes back up"; log: left pop 15.5 at
+					// end + 0.33 s): the stop is a 0.5 s blend but the clips only hold their last pose for 0.33 s - the clip wrapped
+					// (and with the code gone, OAR put the default hands-at-the-sides clip in) while a third of the blend was left.
+					// The stop now goes 0.2 s before the end and the code stays until the blend is over.
+					if (t >= std::max(g_plan.swap + 0.15, g_plan.end - 0.2)) {  // drop the layer (retried: a refused stop left the arm stuck before)
 						const bool ok = a_pc->NotifyAnimationGraph("OffsetGPMAStop");
 						if (ok || ++g_stopTries > 20) {
 							g_layerFreeAt = a_now + 0.56;
@@ -2161,7 +2169,7 @@ namespace FlipStatsHud {
 					return;
 				}
 				if (a_ws == RE::WEAPON_STATE::kWantToDraw || a_ws == RE::WEAPON_STATE::kDrawing) Guard::Hold(a_pc);
-				if (t > 0.3) {  // the layer has blended out (its clip choice kept the code till now)
+				if (t > 0.56) {  // the layer has blended out (its clip choice kept the code till now)
 					Guard::Done(g_plan.code);
 					g_glob->value = 0.0f;
 					a_pc->SetGraphVariableInt("iGPMAOffsetType", 0);
@@ -2478,35 +2486,8 @@ namespace FlipStatsHud {
 				s_ok = sc;
 				s_held = s_bad = 0;
 			}
-			// Dec 14f TEST, this build only (user: "a completely modular animation system instead of Skyrim's janky old one ...
-			// let's try it"): our own arm player would write the arm bones itself every frame. Does a bone turned here reach the
-			// screen? For 2 s after the weapons come out (not after a swap) the left forearm is turned 40 degrees each frame.
-			// Steady = yes; flicker = something else writes after us; nothing = the animation is applied after this point.
-			void Probe(RE::PlayerCharacter* a_pc) {
-				static double s_until = -1.0;
-				static bool s_was = false;
-				const bool drawn = a_pc->AsActorState()->GetWeaponState() == RE::WEAPON_STATE::kDrawn;
-				if (drawn && !s_was && !Hand::g_phase && Now() > g_layerFreeAt + 3.0) {
-					s_until = Now() + 2.0;
-					static int s_n = 0;
-					if (s_n++ < 5) logger::info("FlipSwap: bone test - left forearm turned 40 degrees for 2 s");
-				}
-				s_was = drawn;
-				auto* cam = RE::PlayerCamera::GetSingleton();
-				if (Now() >= s_until || !cam || !cam->IsInFirstPerson() || Hand::g_phase || TabArm::Busy()) return;
-				auto* root = a_pc->Get3D(true);
-				auto* b = root ? root->GetObjectByName("NPC L Forearm [LLar]") : nullptr;
-				if (!b) return;
-				const float c = 0.7660f, sn = 0.6428f;
-				auto& m = b->local.rotate.entry;
-				for (int i = 0; i < 3; ++i) {  // m = m * Rz(40 deg)
-					const float x = m[i][0], y = m[i][1];
-					m[i][0] = x * c + y * sn;
-					m[i][1] = -x * sn + y * c;
-				}
-				RE::NiUpdateData ud{};
-				b->Update(ud);
-			}
+			// Dec 14f/g: a 2 s test turned the left forearm 40 degrees here every frame (+ Update) - the user saw the arm "stuck in
+			// a weird" pose, steady: a bone written at this point reaches the screen. That is the ground for our own arm player.
 			void Full(RE::PlayerCharacter* pc, double now, RE::WEAPON_STATE ws);
 			void Step() {  // main thread, every frame
 				CompassTick();
@@ -2514,7 +2495,6 @@ namespace FlipStatsHud {
 					auto* cam = RE::PlayerCamera::GetSingleton();
 					Watch::Frame(p, Hand::g_phase ? Hand::g_plan.code : TabArm::Busy() ? TabArm::Code() : (cam && cam->IsInFirstPerson() && p->AsActorState()->IsWeaponDrawn()) ? 1 : 0);
 					RootScale(p);
-					Probe(p);
 				}
 				if (g_s == S::kIdle && !Hand::g_phase) {
 					// Dec 14c (user: "my torch is stuck in a loop of animation which I cannot exit", after loading Save267 - written the

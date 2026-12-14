@@ -2284,7 +2284,10 @@ namespace FlipStatsHud {
 					if (s_n++ < 60) logger::info("FlipArm: {} arm done in {:.2f} s ({} picks, biggest jump of the hand as drawn {:.1f})", a_p.side ? "right" : "left", a_now - a_p.began, a_p.picks, a_p.worst);
 					a_p.state = 0;
 					a_p.obj = nullptr;
-					if (!Busy()) Hand::Lock(false);
+					if (!Busy() && !Hand::g_phase) {
+						Hand::Lock(false);
+						g_swapBusy = false;
+					}
 				}
 				void DoEquip(RE::PlayerCharacter* a_pc, Player& a_p, double a_now, RE::WEAPON_STATE a_ws) {  // under g_lock; g_bypass keeps the hooks out
 					a_p.equipped = true;
@@ -2313,7 +2316,7 @@ namespace FlipStatsHud {
 					a_p.w = 0.0f, a_p.fadeDur = 0.0, a_p.have = false, a_p.worst = 0.0;
 					a_p.last.clear();
 					a_p.shown.clear();
-					Hand::Lock(true);
+					g_swapBusy = true;  // Tab waits. Dec 15: no control lock - the menu lock also turned the hotkeys off (user: "it's not reading my inputs at all")
 				}
 				// a new pick for an arm that is already playing
 				void Again(RE::PlayerCharacter* a_pc, Player& a_p, const Piece* a_draw, RE::TESBoundObject* a_obj, RE::ExtraDataList* a_xl, const RE::BGSEquipSlot* a_slot, std::int32_t a_count, bool a_snd, bool a_un, int a_code) {
@@ -2602,6 +2605,10 @@ namespace FlipStatsHud {
 				auto* pc = PC();
 				auto* ui = RE::UI::GetSingleton();
 				if (a_actor != pc || !ui) return false;
+				if (Arm::Busy()) {
+					static int s_i = 0;
+					if (s_i++ < 30) logger::info("FlipArm: equip of {:08X} reached us while an arm plays", a_obj->GetFormID());
+				}
 				RE::TESForm* back = a_obj;
 				if (a_obj == RingItem() || g_restoring.compare_exchange_strong(back, nullptr)) return false;  // Dec 13 v4: Tab's own equips
 				if (Tab::Active() || TabArm::Busy()) {
@@ -2616,7 +2623,7 @@ namespace FlipStatsHud {
 				// a one-hand pair picked in those menus closes them and plays like a hotkey swap; anything else in a menu: as before
 				const bool fromMenu = ui->GameIsPaused();
 				if (fromMenu && !ui->IsMenuOpen("InventoryMenu") && !ui->IsMenuOpen("FavoritesMenu")) return false;
-				if (!HandItem(a_obj) || !pc->AsActorState()->IsWeaponDrawn()) return false;
+				if (!HandItem(a_obj) || !(pc->AsActorState()->IsWeaponDrawn() || Arm::Busy())) return false;
 				std::scoped_lock l(g_lock);
 				if (Arm::Back(pc, a_obj)) return true;  // Dec 14h: the item still in that hand picked again - the swap is called off
 				if (pc->GetEquippedObject(false) == a_obj || pc->GetEquippedObject(true) == a_obj) return false;
@@ -2626,7 +2633,7 @@ namespace FlipStatsHud {
 							if (ui->IsMenuOpen(m)) RE::UIMessageQueue::GetSingleton()->AddMessage(m, RE::UI_MESSAGE_TYPE::kHide, nullptr);
 					return true;
 				}
-				if (Hand::g_phase) {
+				if (Hand::g_phase || Arm::Busy()) {  // Dec 15: also while our arm player plays
 					g_pend = { a_obj, a_p.extraDataList, a_p.equipSlot, a_p.count > 0 ? a_p.count : 1, a_p.playEquipSounds, false };
 					return true;
 				}
@@ -2635,10 +2642,6 @@ namespace FlipStatsHud {
 				// the R draw plays" - both arms change anyway: the full sheathe -> swap -> draw director below
 				const bool both = !hand && (BothHands(a_obj) || BothHands(pc->GetEquippedObject(false)));
 				if (!hand && !both && (!g_on || fromMenu)) return false;  // [Swap] Animated=false: other swaps stay the game's own
-				if (Arm::Busy()) {  // Dec 14h: a both-hands swap waits for the arm that is playing (Step plays it after)
-					g_pend = { a_obj, a_p.extraDataList, a_p.equipSlot, a_p.count > 0 ? a_p.count : 1, a_p.playEquipSounds, false };
-					return true;
-				}
 				g_obj = a_obj;  // a second press during a swap just changes what comes out
 				g_xl = a_p.extraDataList;
 				g_slot = a_p.equipSlot;
@@ -2670,6 +2673,10 @@ namespace FlipStatsHud {
 				auto* pc = PC();
 				auto* ui = RE::UI::GetSingleton();
 				if (a_actor != pc || !ui || a_obj == RingItem()) return false;
+				if (Arm::Busy()) {
+					static int s_u = 0;
+					if (s_u++ < 30) logger::info("FlipArm: put-away of {:08X} reached us while an arm plays", a_obj->GetFormID());
+				}
 				if (Tab::Active() || TabArm::Busy()) {  // Dec 14b: a put-away pressed during Tab waits for Tab to end too
 					if (!TabArm::Busy() || ui->GameIsPaused() || !pc->AsActorState()->IsWeaponDrawn()) return false;
 					const bool l = pc->GetEquippedObject(true) == a_obj;
@@ -2680,7 +2687,7 @@ namespace FlipStatsHud {
 				}
 				const bool fromMenu = ui->GameIsPaused();
 				if (fromMenu && !ui->IsMenuOpen("InventoryMenu") && !ui->IsMenuOpen("FavoritesMenu")) return false;
-				if (!pc->AsActorState()->IsWeaponDrawn()) return false;
+				if (!pc->AsActorState()->IsWeaponDrawn() && !Arm::Busy()) return false;
 				auto *lo = pc->GetEquippedObject(true), *ro = pc->GetEquippedObject(false);
 				bool left;
 				if (lo == a_obj && ro != a_obj) left = true;
@@ -2693,10 +2700,15 @@ namespace FlipStatsHud {
 					g_pend = { a_obj, nullptr, Slot(left), 1, true, true };
 					return true;
 				}
+				if (Arm::Back(pc, a_obj)) return true;  // Dec 15: its hotkey pressed while the hand goes down for another item - it stays
 				if (Arm::UnPick(pc, left, a_obj)) {  // Dec 14h
 					if (fromMenu)
 						for (const char* m : { "InventoryMenu", "FavoritesMenu", "TweenMenu" })
 							if (ui->IsMenuOpen(m)) RE::UIMessageQueue::GetSingleton()->AddMessage(m, RE::UI_MESSAGE_TYPE::kHide, nullptr);
+					return true;
+				}
+				if (Arm::Busy()) {  // Dec 15: no piece for it - waits for the arm that plays
+					g_pend = { a_obj, nullptr, Slot(left), 1, true, true };
 					return true;
 				}
 				if (!Hand::UnPick(pc, left)) return false;
@@ -4088,6 +4100,10 @@ namespace FlipStatsHud {
 							SKSE::GetTaskInterface()->AddTask([pg] { H3::SetPage(pg); });
 						}
 						continue;
+					}
+					if (b && b->GetDevice() == RE::INPUT_DEVICE::kKeyboard && b->IsDown() && Swap::Arm::Busy()) {
+						static int s_k = 0;
+						if (s_k++ < 30) logger::info("FlipArm: key {} pressed while an arm plays", b->GetIDCode());
 					}
 					if (!b || b->GetDevice() != RE::INPUT_DEVICE::kKeyboard || b->GetIDCode() != g_key) continue;
 					g_keyHeld = !b->IsUp();

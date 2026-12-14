@@ -1912,6 +1912,13 @@ namespace FlipStatsHud {
 				// its draw moment. Other cases: 290 / 291 as before.
 				int g_up = 290, g_down = 291;
 				double g_raiseT = kRaise, g_lowerT = kLower, g_hideT = kHideAt, g_showT = kLower;
+				// Dec 14e (user: "if I cancel before the animation completes ... my hand will come up, do the action, then go back
+				// down - I want it to smoothly transition back"): let go during the raise ->
+				//  - item not put away yet (or the plain raise): the layer just lets go, the arm blends back to its idle (phase 4);
+				//  - item already away: code 8000 + 100 right + 10 left - an OAR blend from wherever the arm is to the hip, then
+				//    the item's own draw (clips "V3 Tab back"), instead of finishing the raise first.
+				int g_back = 0;
+				double g_backT = 0.0, g_backShow = 0.0;
 				void HideLeft(bool a_on) {
 					if (!g_hid && !a_on) return;
 					const bool edge = g_hid != a_on;
@@ -1930,6 +1937,7 @@ namespace FlipStatsHud {
 					auto* cam = RE::PlayerCamera::GetSingleton();
 					if (!g_on || !Hand::g_glob || !pc || !cam || !cam->IsInFirstPerson() || g_swapBusy || g_phase != 0) return false;
 					g_up = 290, g_down = 291, g_raiseT = kRaise, g_lowerT = kLower, g_hideT = kHideAt, g_showT = kLower;
+					g_back = 0;
 					if (const int r = Hand::Kind(pc->GetEquippedObject(false)), l = Hand::Kind(pc->GetEquippedObject(true));
 						pc->AsActorState()->IsWeaponDrawn() && r >= 1 && r <= 4 && l >= 1 && Hand::V3(l)) {
 						const int st = Hand::Stance(pc);
@@ -1937,6 +1945,7 @@ namespace FlipStatsHud {
 						if (u && d) {
 							g_up = u->code, g_down = d->code;
 							g_raiseT = u->end, g_hideT = u->hide, g_lowerT = d->end, g_showT = d->show;
+							if (const auto* b = Hand::Find3(8000 + 100 * r + 10 * l, st)) g_back = b->code, g_backT = b->end, g_backShow = b->show;
 						}
 					}
 					Hand::g_glob->value = static_cast<float>(g_up);
@@ -1955,6 +1964,22 @@ namespace FlipStatsHud {
 				}
 				void Lower() {
 					if (g_phase != 1 && g_phase != 2) return;
+					if (g_phase == 1) {  // Dec 14e: let go before the hand was up
+						if (g_up == 290 || Now() - g_t0 < g_hideT) {
+							if (auto* pc = PC()) pc->NotifyAnimationGraph("OffsetGPMAStop");
+							HideLeft(false);
+							g_phase = 4;
+							g_t0 = Now();
+							return;
+						}
+						if (g_back) {
+							g_down = g_back, g_lowerT = g_backT, g_showT = g_backShow;
+							if (Hand::g_glob) Hand::g_glob->value = static_cast<float>(g_down);
+							g_phase = 3;
+							g_t0 = Now();
+							return;
+						}
+					}
 					const double wait = g_phase == 1 ? std::max(0.0, g_raiseT - (Now() - g_t0)) : 0.0;  // the raise can't be cut: lower after it
 					// Dec 14d: the raise folders are interruptible now (the hold blends in 0.12 s before the raise ends - at the loop
 					// OAR let the raise start over for a few frames: the hand dropped 35 units to the item's idle, zz12 dump), so
@@ -1976,6 +2001,12 @@ namespace FlipStatsHud {
 						}
 					} else if (g_phase == 2) {
 						HideLeft(true);  // Dec 14b: held hidden every frame
+					} else if (g_phase == 4) {  // Dec 14e: let go early - the layer is blending out (0.5 s), then the code goes
+						if (t >= 0.5) {
+							if (Hand::g_glob) Hand::g_glob->value = 0.0f;
+							pc->SetGraphVariableInt("iGPMAOffsetType", 0);
+							g_phase = 0;
+						}
 					} else if (g_phase == 3) {
 						if (t >= 0.0 && Hand::g_glob && Hand::g_glob->value != static_cast<float>(g_down)) Hand::g_glob->value = static_cast<float>(g_down);
 						if (t >= 0.0) HideLeft(t < g_showT || (g_up == 290 && t < g_lowerT));  // v3: the item comes back at its draw moment
@@ -1989,6 +2020,8 @@ namespace FlipStatsHud {
 					}
 				}
 			}
+			// Dec 14e (user: with Tab up "the compass's UI is still visible"): the compass stays equipped while Tab hides it
+			bool LeftHidden() { return TabArm::g_hid || (Hand::g_hidden && Hand::g_plan.left); }
 			struct Pend {
 				RE::TESBoundObject* obj = nullptr;
 				RE::ExtraDataList* xl = nullptr;
@@ -2292,11 +2325,15 @@ namespace FlipStatsHud {
 					RE::NiPoint3 hc[2], hr[2], cl[2], cam;
 					float rot[4][6]{};
 					float sc[3]{};
+					float spd = 0, dir = 0;
 				};
 				Rec g_ring[10];
-				int g_rn = 0, g_after = -1, g_dumps = 0;
+				int g_rn = 0, g_after = -1, g_dumps = 0, g_buzz = 0;
 				double g_lastT = 0.0;
-				void Keep(RE::PlayerCharacter* a_pc, RE::NiAVObject* a_root, double a_t, const RE::NiPoint3 a_hc[2], double a_pop) {
+				// Dec 14e (user: just walking, "both hands stutter together ... shaking violently in that split second, a few
+				// pixels"): code 1 = first person, weapon out, no swap. a_buzz = both hands reversed their motion on the same
+				// frame (a shake, not a sway - a sway is slow where it turns); such frames are written out the same way (6 times).
+				void Keep(RE::PlayerCharacter* a_pc, RE::NiAVObject* a_root, double a_t, const RE::NiPoint3 a_hc[2], double a_pop, bool a_buzz) {
 					static constexpr const char* kArm[4] = { "NPC L UpperArm [LUar]", "NPC L Forearm [LLar]", "NPC R UpperArm [RUar]", "NPC R Forearm [RLar]" };
 					Rec r;
 					r.t = static_cast<float>(a_t);
@@ -2318,23 +2355,25 @@ namespace FlipStatsHud {
 							if (i % 2 == 0) r.sc[i / 2] = o->local.scale;
 						}
 					r.sc[2] = a_root->local.scale;
+					a_pc->GetGraphVariableFloat("Speed", r.spd);
+					a_pc->GetGraphVariableFloat("Direction", r.dir);
 					g_ring[g_rn++ % 10] = r;
-					if (g_after < 0 && a_pop > 8.0 && g_dumps < 8 && g_rn > 3) g_after = 4;
+					if (g_after < 0 && g_rn > 3 && a_pop > 8.0 && g_code != 1 && g_dumps < 8) g_after = 4, ++g_dumps;
+					else if (g_after < 0 && g_rn > 3 && a_buzz && g_buzz < 6) g_after = 4, ++g_buzz;
 					else if (g_after > 0) --g_after;
 					if (g_after != 0) return;
 					g_after = -1;
-					++g_dumps;
 					const auto P = [](const RE::NiPoint3& a_p) { return std::format("{:.1f} {:.1f} {:.1f}", a_p.x, a_p.y, a_p.z); };
 					for (int k = std::max(0, g_rn - 10); k < g_rn; ++k) {
 						const auto& q = g_ring[k % 10];
 						std::string rots;
 						for (int i = 0; i < 4; ++i) rots += std::format(" | {:.3f} {:.3f} {:.3f} {:.3f} {:.3f} {:.3f}", q.rot[i][0], q.rot[i][1], q.rot[i][2], q.rot[i][3], q.rot[i][4], q.rot[i][5]);
-						logger::info("FlipSwapFrames: code {} t {:.3f} dt {:.3f} ws {} | Lc {} | Rc {} | Lr {} | Rr {} | clL {} | clR {} | cam {}{} | sc {:.3f} {:.3f} {:.3f}", g_code, q.t, q.dt, q.ws, P(q.hc[0]), P(q.hc[1]), P(q.hr[0]), P(q.hr[1]), P(q.cl[0]), P(q.cl[1]), P(q.cam), rots, q.sc[0], q.sc[1], q.sc[2]);
+						logger::info("FlipSwapFrames: code {} t {:.3f} dt {:.3f} ws {} | Lc {} | Rc {} | Lr {} | Rr {} | clL {} | clR {} | cam {}{} | sc {:.3f} {:.3f} {:.3f} | spd {:.1f} dir {:.2f}", g_code, q.t, q.dt, q.ws, P(q.hc[0]), P(q.hc[1]), P(q.hr[0]), P(q.hr[1]), P(q.cl[0]), P(q.cl[1]), P(q.cam), rots, q.sc[0], q.sc[1], q.sc[2], q.spd, q.dir);
 					}
 				}
 				void Frame(RE::PlayerCharacter* a_pc, int a_code) {
 					if (!a_code) {
-						if (g_on && g_lines < 60) {
+						if (g_on && g_code != 1 && g_lines < 60) {
 							++g_lines;
 							logger::info("FlipSwapWatch: code {} - biggest pop left {:.1f} at {:.2f} s, right {:.1f} at {:.2f} s", g_code, g_worst[0], g_at[0], g_worst[1], g_at[1]);
 						}
@@ -2344,7 +2383,7 @@ namespace FlipStatsHud {
 					auto* root = a_pc->Get3D(true);
 					if (!root) return;
 					if (!g_on || a_code != g_code) {
-						if (g_on && g_lines < 60) {
+						if (g_on && g_code != 1 && g_lines < 60) {
 							++g_lines;
 							logger::info("FlipSwapWatch: code {} - biggest pop left {:.1f} at {:.2f} s, right {:.1f} at {:.2f} s", g_code, g_worst[0], g_at[0], g_worst[1], g_at[1]);
 						}
@@ -2368,7 +2407,7 @@ namespace FlipStatsHud {
 									m = c.get();
 									break;
 								}
-						if (g_have && m != g_m[i] && g_mLines < 80) {
+						if (g_have && m != g_m[i] && g_code != 1 && g_mLines < 80) {
 							++g_mLines;
 							logger::info("FlipSwapWatch: code {} - {} item model {} at {:.2f} s", g_code, i ? "right" : "left", !m ? "GONE" : !g_m[i] ? "back" : "replaced", t);
 						}
@@ -2378,6 +2417,7 @@ namespace FlipStatsHud {
 					const auto& cw = cam ? cam->world : root->world;
 					const auto inv = cw.rotate.Transpose();
 					double big = 0.0;
+					int rev = 0;
 					for (int i = 0; i < 2; ++i) {
 						auto* h = root->GetObjectByName(i ? "NPC R Hand [RHnd]" : "NPC L Hand [LHnd]");
 						if (!h) return;
@@ -2387,18 +2427,22 @@ namespace FlipStatsHud {
 							const double pop = (v - g_v[i]).Length();
 							if (pop > g_worst[i]) g_worst[i] = pop, g_at[i] = t;
 							big = std::max(big, pop);
+							if (const float a = v.Length(), b = g_v[i].Length(); a > 0.3f && b > 0.3f && v.Dot(g_v[i]) < -0.5f * a * b) ++rev;
 							g_v[i] = v;
 						} else g_v[i] = {};
 						g_p[i] = p;
 					}
-					Keep(a_pc, root, t, g_p, big);
+					Keep(a_pc, root, t, g_p, big, rev == 2);
 					g_have = true;
 				}
 			}
 			void Full(RE::PlayerCharacter* pc, double now, RE::WEAPON_STATE ws);
 			void Step() {  // main thread, every frame
 				CompassTick();
-				if (auto* p = PC()) Watch::Frame(p, Hand::g_phase ? Hand::g_plan.code : TabArm::Busy() ? TabArm::Code() : 0);
+				if (auto* p = PC()) {
+					auto* cam = RE::PlayerCamera::GetSingleton();
+					Watch::Frame(p, Hand::g_phase ? Hand::g_plan.code : TabArm::Busy() ? TabArm::Code() : (cam && cam->IsInFirstPerson() && p->AsActorState()->IsWeaponDrawn()) ? 1 : 0);
+				}
 				if (g_s == S::kIdle && !Hand::g_phase) {
 					// Dec 14c (user: "my torch is stuck in a loop of animation which I cannot exit", after loading Save267 - written the
 					// second swap 5365 began): the swap code is a game global and the arm layer + the menu / activate lock live in the
@@ -3217,7 +3261,7 @@ namespace FlipStatsHud {
 				const float fuel = FlipTorchFuel();
 				const bool torch = left && left->Is(RE::FormType::Light) && left != g_compass && left != g_sigil && fuel >= 0.0f;
 				const float chL = ChargeOf(true), chR = ChargeOf(false);
-				const bool on[4] = { Tab::Shown(), left && left == g_compass, torch || (drawn && chL >= 0.0f && !Tab::Active()), drawn && chR >= 0.0f };
+				const bool on[4] = { Tab::Shown(), left && left == g_compass && !Swap::LeftHidden(), torch || (drawn && chL >= 0.0f && !Tab::Active()), drawn && chR >= 0.0f };
 				static constexpr const char* kAt[4] = { "NPC L MagicNode [LMag]", "SHIELD", "SHIELD", "WEAPON" };
 				static constexpr float kBase[4][3] = { { 0.0f, 0.0f, 0.0f }, { -0.48f, 0.72f, 4.01f }, { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f } };  // the compass dial in SHIELD's frame
 				for (int k = 0; k < 4; ++k) {
@@ -3462,7 +3506,7 @@ namespace FlipStatsHud {
 					});
 				const Proj pj = MakeProj(mv);
 				Rings(pj, rings && g_draw2D);                    // Dec 12q: the drawn / 3D sigil HUDs are off; the game's own
-				Clock(pj, left && left == g_compass && g_draw2D);  // HUD shows while Tab is held (Hide), the capsules always
+				Clock(pj, left && left == g_compass && g_draw2D && !Swap::LeftHidden());  // HUD shows while Tab is held (Hide), the capsules always
 				Fuel(pj, left);
 				Cap::Tick(pj);
 				if (g_low) Low::Tick();

@@ -1355,7 +1355,10 @@ namespace FlipStatsHud {
 				g_upAt = Now();
 				// the hand is up: the HUD opens (Dec 13b: after the left item's put-away when there is one; the glow and the
 				// casting sound wait for the hand too)
-				const double up = std::max(0.5, Swap::TabArm::RaiseT() - 0.45);
+				// Dec 14b (user: "the menu should only open once the item is put away and the hand has come up"): after a
+				// put-away raise (longer than 1.2 s) the HUD opens as the hand arrives, not 0.45 s before
+				const double rt = Swap::TabArm::RaiseT();
+				const double up = std::max(0.5, rt - (rt > 1.2 ? 0.15 : 0.45));
 				g_eqAt = Now() + up;
 				if (up > 0.6) g_artAt = Now() + up - 0.3;
 				else {
@@ -1864,20 +1867,32 @@ namespace FlipStatsHud {
 				}
 				// Dec 14 (user: Tab showed the shield "out" with the HUD on the palm in front of it): Improved Camera draws the
 				// 3rd-person body too, and its shield / weapon hang on the 3rd-person SHIELD / WEAPON nodes - both models are culled
+				// Dec 14b (user, third time: "the Tab menu opens with the item still in my hand"): one cull of the node did not
+				// hold in Improved Camera's first person. Now the node AND every model on it are culled and shrunk, and the callers
+				// repeat it every frame while the item must stay hidden; g_undone counts the frames something showed it again.
+				int g_undone = 0;
 				int Cull(RE::PlayerCharacter* a_pc, const char* a_node, bool a_on) {
 					int n = 0;
 					for (bool fp : { true, false })
 						if (auto* root = a_pc ? a_pc->Get3D(fp) : nullptr)
 							if (auto* o = root->GetObjectByName(a_node)) {
+								if (a_on && fp && !o->GetAppCulled()) ++g_undone;
 								o->SetAppCulled(a_on);
+								if (auto* nd = o->AsNode())
+									for (auto& c : nd->GetChildren())
+										if (c) {
+											c->SetAppCulled(a_on);
+											if (a_on) c->local.scale = 0.001f;
+											else if (c->local.scale < 0.01f) c->local.scale = 1.0f;
+										}
 								n += fp ? 1 : 2;
 							}
 					return n;
 				}
 				void Hide(RE::PlayerCharacter* a_pc, bool a_on) {  // the old item's 3D (left items hang on SHIELD, right on WEAPON)
-					if (g_hidden == a_on) return;
+					if (!g_hidden && !a_on) return;
 					g_hidden = a_on;
-					Cull(a_pc, g_plan.left ? "SHIELD" : "WEAPON", a_on);
+					Cull(a_pc, g_plan.left ? "SHIELD" : "WEAPON", a_on);  // on: every frame it is called
 				}
 			}
 			// Dec 13 hand split: Tab on the left arm only (first person = the 1st-person arms; Improved Camera shows those,
@@ -1898,11 +1913,13 @@ namespace FlipStatsHud {
 				int g_up = 290, g_down = 291;
 				double g_raiseT = kRaise, g_lowerT = kLower, g_hideT = kHideAt, g_showT = kLower;
 				void HideLeft(bool a_on) {
-					if (g_hid == a_on) return;
+					if (!g_hid && !a_on) return;
+					const bool edge = g_hid != a_on;
+					if (edge && a_on) Hand::g_undone = -1;  // the first cull finds it shown: not counted
 					g_hid = a_on;
-					const int n = Hand::Cull(PC(), "SHIELD", a_on);
+					const int n = Hand::Cull(PC(), "SHIELD", a_on);  // on: repeated every frame (Tick)
 					static int s_n = 0;
-					if (s_n++ < 6) logger::info("FlipStatsHud: Tab - left item {} (SHIELD node: 1st person {}, 3rd person {})", a_on ? "hidden" : "shown", (n & 1) != 0, (n & 2) != 0);
+					if (edge && s_n++ < 12) logger::info("FlipStatsHud: Tab - left item {} (SHIELD node: 1st person {}, 3rd person {}; shown again by something else on {} frames)", a_on ? "hidden" : "shown", (n & 1) != 0, (n & 2) != 0, a_on ? 0 : Hand::g_undone);
 				}
 				bool Active() { return g_phase == 1 || g_phase == 2; }
 				double RaiseT() { return g_raiseT; }
@@ -1954,6 +1971,8 @@ namespace FlipStatsHud {
 							Hand::g_glob->value = 292.0f;  // taken when the raise loops
 							g_phase = 2;
 						}
+					} else if (g_phase == 2) {
+						HideLeft(true);  // Dec 14b: held hidden every frame
 					} else if (g_phase == 3) {
 						if (t >= 0.0) HideLeft(t < g_showT || (g_up == 290 && t < g_lowerT));  // v3: the item comes back at its draw moment
 						if (t >= g_lowerT) {
@@ -1999,11 +2018,11 @@ namespace FlipStatsHud {
 				const double t = a_now - g_t0;
 				if (g_phase == 1 && g_t0 < 0.0) {  // start the one-arm layer (main thread)
 					g_glob->value = static_cast<float>(g_plan.code);
-					// Dec 14 (user: "the other hand should ignore every animation while one hand sheathes / draws"): the v3 swaps
-					// ride the UPPER-BODY layer (iGPMAOffsetType 0 = GPMAOffsetBehavior state 0, both arms): the changing arm plays its
-					// sheathe -> draw, the other arm is held on its idle inside the clip, so the game's own equip animation (both
-					// arms) can't move either arm. Older plans keep their one-arm layer.
-					a_pc->SetGraphVariableInt("iGPMAOffsetType", g_plan.code >= 4000 ? 0 : g_plan.left ? 2 : 1);
+					// Dec 14b: back on the ONE-ARM layer (2 left, 1 right). The both-arm state (0, zz10) changed nothing at the equip
+					// (same jumps in the log) and its blender has Havok's SYNC flag: it re-times our clip against the body's own
+					// animations (user: "its in-game clock is imbalanced", the compass came up, went down again, came up) - the
+					// one-arm states have no sync. The clips keep the other arm's tracks; the one-arm mask ignores them.
+					a_pc->SetGraphVariableInt("iGPMAOffsetType", g_plan.left ? 2 : 1);
 					const bool ok = a_pc->NotifyAnimationGraph("OffsetGPMA");
 					logger::info("FlipSwap: {} {} code {} - layer {}", g_plan.un ? "put away" : "swap", g_plan.left ? "left" : "right", g_plan.code, ok ? "on" : "REFUSED, plain");
 					if (!ok) {  // refused by the graph: done at once, as the game does it
@@ -2030,6 +2049,7 @@ namespace FlipStatsHud {
 						return;
 					}
 					if (t > g_plan.show) Hide(a_pc, false);  // v3: at the new item's weaponDraw (old plans: swap + 0.1)
+					else if (g_hidden) Hide(a_pc, true);  // Dec 14b: held every frame till then (the new model arrives a frame or two after the equip)
 					if (t >= g_plan.end) {  // the arm is on the new idle: drop the layer (retried: a refused stop left the arm stuck before)
 						const bool ok = a_pc->NotifyAnimationGraph("OffsetGPMAStop");
 						if (ok || ++g_stopTries > 20) {
@@ -2055,9 +2075,17 @@ namespace FlipStatsHud {
 				if ((!g_on && !Hand::g_on) || g_bypass || !a_obj || a_p.forceEquip) return false;
 				auto* pc = PC();
 				auto* ui = RE::UI::GetSingleton();
-				if (a_actor != pc || !ui || Tab::Active()) return false;
+				if (a_actor != pc || !ui) return false;
 				RE::TESForm* back = a_obj;
 				if (a_obj == RingItem() || g_restoring.compare_exchange_strong(back, nullptr)) return false;  // Dec 13 v4: Tab's own equips
+				if (Tab::Active() || TabArm::Busy()) {
+					// Dec 14b (user: "a proper queuing system ... everything is queued"): a hand item picked while the Tab hand is
+					// up / going down waits - Step() plays it as a normal swap once Tab is over (the newest pick wins)
+					if (!TabArm::Busy() || ui->GameIsPaused() || !HandItem(a_obj) || !pc->AsActorState()->IsWeaponDrawn()) return false;
+					std::scoped_lock l(g_lock);
+					g_pend = { a_obj, a_p.extraDataList, a_p.equipSlot, a_p.count > 0 ? a_p.count : 1, a_p.playEquipSounds, false };
+					return true;
+				}
 				// Dec 13 (user): equipping from the inventory / favourites "should exit from the menu ... then play that animation" -
 				// a one-hand pair picked in those menus closes them and plays like a hotkey swap; anything else in a menu: as before
 				const bool fromMenu = ui->GameIsPaused();
@@ -2104,7 +2132,15 @@ namespace FlipStatsHud {
 				if (!Hand::g_on || g_bypass || !a_obj || !a_p || g_removing > 0 || Now() - t_passEquip < 0.05) return false;
 				auto* pc = PC();
 				auto* ui = RE::UI::GetSingleton();
-				if (a_actor != pc || !ui || Tab::Active() || a_obj == RingItem()) return false;
+				if (a_actor != pc || !ui || a_obj == RingItem()) return false;
+				if (Tab::Active() || TabArm::Busy()) {  // Dec 14b: a put-away pressed during Tab waits for Tab to end too
+					if (!TabArm::Busy() || ui->GameIsPaused() || !pc->AsActorState()->IsWeaponDrawn()) return false;
+					const bool l = pc->GetEquippedObject(true) == a_obj;
+					if (!l && pc->GetEquippedObject(false) != a_obj) return false;
+					std::scoped_lock lk(g_lock);
+					g_pend = { a_obj, nullptr, Slot(l), 1, true, true };
+					return true;
+				}
 				const bool fromMenu = ui->GameIsPaused();
 				if (fromMenu && !ui->IsMenuOpen("InventoryMenu") && !ui->IsMenuOpen("FavoritesMenu")) return false;
 				if (!pc->AsActorState()->IsWeaponDrawn()) return false;
@@ -2187,6 +2223,56 @@ namespace FlipStatsHud {
 				RE::NiAVObject* g_root = nullptr;
 				RE::NiAVObject* g_m[2] = { nullptr, nullptr };  // Dec 14: the item model hanging on SHIELD / WEAPON (1st person)
 				int g_mLines = 0;
+				// Dec 14b (the jump right after an equip is the same size whatever the clip, on both arms, zz10 log): the last
+				// 10 frames are kept; a jump over 8 units writes them out with 4 more - both hands in the camera's and the
+				// model's frame, the shoulders and the camera bone in the model's frame, the upper arm / forearm turns as the
+				// animation set them, the arm scales and the weapon state - enough to tell which pose showed on that frame.
+				struct Rec {
+					float t = 0, dt = 0;
+					int ws = 0;
+					RE::NiPoint3 hc[2], hr[2], cl[2], cam;
+					float rot[4][6]{};
+					float sc[3]{};
+				};
+				Rec g_ring[10];
+				int g_rn = 0, g_after = -1, g_dumps = 0;
+				double g_lastT = 0.0;
+				void Keep(RE::PlayerCharacter* a_pc, RE::NiAVObject* a_root, double a_t, const RE::NiPoint3 a_hc[2], double a_pop) {
+					static constexpr const char* kArm[4] = { "NPC L UpperArm [LUar]", "NPC L Forearm [LLar]", "NPC R UpperArm [RUar]", "NPC R Forearm [RLar]" };
+					Rec r;
+					r.t = static_cast<float>(a_t);
+					r.dt = static_cast<float>(a_t - g_lastT);
+					g_lastT = a_t;
+					r.ws = static_cast<int>(a_pc->AsActorState()->GetWeaponState());
+					const auto rinv = a_root->world.rotate.Transpose();
+					const auto In = [&](const char* a_n) {
+						auto* o = a_root->GetObjectByName(a_n);
+						return o ? rinv * (o->world.translate - a_root->world.translate) : RE::NiPoint3{};
+					};
+					r.hc[0] = a_hc[0], r.hc[1] = a_hc[1];
+					r.hr[0] = In("NPC L Hand [LHnd]"), r.hr[1] = In("NPC R Hand [RHnd]");
+					r.cl[0] = In("NPC L Clavicle [LClv]"), r.cl[1] = In("NPC R Clavicle [RClv]");
+					r.cam = In("Camera1st [Cam1]");
+					for (int i = 0; i < 4; ++i)
+						if (auto* o = a_root->GetObjectByName(kArm[i])) {
+							for (int k = 0; k < 6; ++k) r.rot[i][k] = o->local.rotate.entry[k / 3][k % 3];
+							if (i % 2 == 0) r.sc[i / 2] = o->local.scale;
+						}
+					r.sc[2] = a_root->local.scale;
+					g_ring[g_rn++ % 10] = r;
+					if (g_after < 0 && a_pop > 8.0 && g_dumps < 8 && g_rn > 3) g_after = 4;
+					else if (g_after > 0) --g_after;
+					if (g_after != 0) return;
+					g_after = -1;
+					++g_dumps;
+					const auto P = [](const RE::NiPoint3& a_p) { return std::format("{:.1f} {:.1f} {:.1f}", a_p.x, a_p.y, a_p.z); };
+					for (int k = std::max(0, g_rn - 10); k < g_rn; ++k) {
+						const auto& q = g_ring[k % 10];
+						std::string rots;
+						for (int i = 0; i < 4; ++i) rots += std::format(" | {:.3f} {:.3f} {:.3f} {:.3f} {:.3f} {:.3f}", q.rot[i][0], q.rot[i][1], q.rot[i][2], q.rot[i][3], q.rot[i][4], q.rot[i][5]);
+						logger::info("FlipSwapFrames: code {} t {:.3f} dt {:.3f} ws {} | Lc {} | Rc {} | Lr {} | Rr {} | clL {} | clR {} | cam {}{} | sc {:.3f} {:.3f} {:.3f}", g_code, q.t, q.dt, q.ws, P(q.hc[0]), P(q.hc[1]), P(q.hr[0]), P(q.hr[1]), P(q.cl[0]), P(q.cl[1]), P(q.cam), rots, q.sc[0], q.sc[1], q.sc[2]);
+					}
+				}
 				void Frame(RE::PlayerCharacter* a_pc, int a_code) {
 					if (!a_code) {
 						if (g_on && g_lines < 60) {
@@ -2204,6 +2290,7 @@ namespace FlipStatsHud {
 							logger::info("FlipSwapWatch: code {} - biggest pop left {:.1f} at {:.2f} s, right {:.1f} at {:.2f} s", g_code, g_worst[0], g_at[0], g_worst[1], g_at[1]);
 						}
 						g_on = true, g_have = false, g_code = a_code, g_t0 = Now(), g_root = root;
+						g_rn = 0, g_after = -1, g_lastT = 0.0;
 						g_worst[0] = g_worst[1] = 0.0;
 					}
 					const double t = Now() - g_t0;
@@ -2231,6 +2318,7 @@ namespace FlipStatsHud {
 					auto* cam = root->GetObjectByName("Camera1st [Cam1]");
 					const auto& cw = cam ? cam->world : root->world;
 					const auto inv = cw.rotate.Transpose();
+					double big = 0.0;
 					for (int i = 0; i < 2; ++i) {
 						auto* h = root->GetObjectByName(i ? "NPC R Hand [RHnd]" : "NPC L Hand [LHnd]");
 						if (!h) return;
@@ -2239,10 +2327,12 @@ namespace FlipStatsHud {
 							const auto v = p - g_p[i];
 							const double pop = (v - g_v[i]).Length();
 							if (pop > g_worst[i]) g_worst[i] = pop, g_at[i] = t;
+							big = std::max(big, pop);
 							g_v[i] = v;
 						} else g_v[i] = {};
 						g_p[i] = p;
 					}
+					Keep(a_pc, root, t, g_p, big);
 					g_have = true;
 				}
 			}
@@ -2250,7 +2340,19 @@ namespace FlipStatsHud {
 			void Step() {  // main thread, every frame
 				CompassTick();
 				if (auto* p = PC()) Watch::Frame(p, Hand::g_phase ? Hand::g_plan.code : TabArm::Busy() ? TabArm::Code() : 0);
-				if (g_s == S::kIdle && !Hand::g_phase) return;
+				if (g_s == S::kIdle && !Hand::g_phase) {
+					if (g_pend.obj && !TabArm::Busy() && !Tab::Active()) {  // Dec 14b: picked during Tab - its turn now
+						Pend q;
+						{
+							std::scoped_lock l(g_lock);
+							q = g_pend;
+							g_pend = {};
+						}
+						if (auto* p = PC(); p && q.obj && q.un) RE::ActorEquipManager::GetSingleton()->UnequipObject(p, q.obj, nullptr, 1, q.slot, false, false, true, false, nullptr);
+						else if (p && q.obj) RE::ActorEquipManager::GetSingleton()->EquipObject(p, q.obj, q.xl, q.count, q.slot, false, false, q.snd, false);
+					}
+					return;
+				}
 				auto* pc = PC();
 				auto* ui = RE::UI::GetSingleton();
 				static double last = 0.0;

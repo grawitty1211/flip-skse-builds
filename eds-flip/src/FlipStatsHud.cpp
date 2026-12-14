@@ -66,6 +66,10 @@ void FlipAudioMuffle(float a_cutoffHz, float a_gain);
 void FlipAudioRing(float a_level);  // FlipAudio.cpp (Dec 13: ear ringing)
 std::vector<std::tuple<std::string, float, float, float>> FlipDiseaseBuild();  // FlipNative.cpp (Dec 13): disease build-ups - name, points, threshold, fade a game hour
 
+// Dec 15: FlipNative's weapon lock lets the hotkeys through while this is set (our arm player is swapping a hand item)
+namespace FlipArmShared {
+	std::atomic<bool> g_busy{ false };
+}
 namespace FlipStatsHud {
 	namespace {
 		using GV = RE::GFxValue;
@@ -2284,6 +2288,7 @@ namespace FlipStatsHud {
 					if (s_n++ < 60) logger::info("FlipArm: {} arm done in {:.2f} s ({} picks, biggest jump of the hand as drawn {:.1f})", a_p.side ? "right" : "left", a_now - a_p.began, a_p.picks, a_p.worst);
 					a_p.state = 0;
 					a_p.obj = nullptr;
+					if (!Busy()) ::FlipArmShared::g_busy = false;
 					if (!Busy() && !Hand::g_phase) {
 						Hand::Lock(false);
 						g_swapBusy = false;
@@ -2316,6 +2321,7 @@ namespace FlipStatsHud {
 					a_p.w = 0.0f, a_p.fadeDur = 0.0, a_p.have = false, a_p.worst = 0.0;
 					a_p.last.clear();
 					a_p.shown.clear();
+					::FlipArmShared::g_busy = true;
 					g_swapBusy = true;  // Tab waits. Dec 15: no control lock - the menu lock also turned the hotkeys off (user: "it's not reading my inputs at all")
 				}
 				// a new pick for an arm that is already playing

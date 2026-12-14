@@ -1956,7 +1956,10 @@ namespace FlipStatsHud {
 				void Lower() {
 					if (g_phase != 1 && g_phase != 2) return;
 					const double wait = g_phase == 1 ? std::max(0.0, g_raiseT - (Now() - g_t0)) : 0.0;  // the raise can't be cut: lower after it
-					if (Hand::g_glob) Hand::g_glob->value = static_cast<float>(g_down);
+					// Dec 14d: the raise folders are interruptible now (the hold blends in 0.12 s before the raise ends - at the loop
+					// OAR let the raise start over for a few frames: the hand dropped 35 units to the item's idle, zz12 dump), so
+					// the lower code is only set once the raise is through (Tick)
+					if (Hand::g_glob && wait <= 0.0) Hand::g_glob->value = static_cast<float>(g_down);
 					g_phase = 3;
 					g_t0 = Now() + wait;
 				}
@@ -1974,6 +1977,7 @@ namespace FlipStatsHud {
 					} else if (g_phase == 2) {
 						HideLeft(true);  // Dec 14b: held hidden every frame
 					} else if (g_phase == 3) {
+						if (t >= 0.0 && Hand::g_glob && Hand::g_glob->value != static_cast<float>(g_down)) Hand::g_glob->value = static_cast<float>(g_down);
 						if (t >= 0.0) HideLeft(t < g_showT || (g_up == 290 && t < g_lowerT));  // v3: the item comes back at its draw moment
 						if (t >= g_lowerT) {
 							pc->NotifyAnimationGraph("OffsetGPMAStop");
@@ -2013,6 +2017,57 @@ namespace FlipStatsHud {
 				g_obj = nullptr;
 				g_un = false;
 			}
+			// Dec 14d - the cause of "the hands and the shield just disappear / jump" at every equip (zz12 frame dump): after an
+			// equip the game runs its own draw, the weapon state is 'drawing' for ~0.3 s, and Improved Camera treats that as "weapon
+			// not out": it shrinks the 1st-person upper arms to 0.001 (both, or only the right one when the left holds a torch /
+			// compass) and shows the 3rd-person arms instead - so for those ~10 frames our one-arm animation was invisible and the
+			// body's arms popped in. The bone sizes of both skeletons are noted right before the equip; while the state is
+			// 'drawing' they are put back every frame (Improved Camera writes before this runs, the world update comes after).
+			namespace Guard {
+				struct Kept {
+					RE::NiPointer<RE::NiAVObject> o;
+					float s;
+				};
+				std::vector<Kept> g_keep;
+				RE::NiAVObject* g_roots[2] = { nullptr, nullptr };
+				int g_frames = 0, g_bones = 0;
+				void Snap(RE::PlayerCharacter* a_pc) {
+					g_keep.clear();
+					g_frames = g_bones = 0;
+					for (int fp = 0; fp < 2; ++fp) {
+						auto* root = a_pc->Get3D(fp != 0);
+						g_roots[fp] = root;
+						std::vector<RE::NiAVObject*> st;
+						if (root) st.push_back(root);
+						while (!st.empty()) {
+							auto* o = st.back();
+							st.pop_back();
+							if (!o) continue;
+							if (!o->name.empty() && std::strncmp(o->name.c_str(), "NPC ", 4) == 0) g_keep.push_back({ RE::NiPointer<RE::NiAVObject>(o), o->local.scale });
+							if (auto* nd = o->AsNode())
+								for (auto& c : nd->GetChildren()) st.push_back(c.get());
+						}
+					}
+				}
+				void Hold(RE::PlayerCharacter* a_pc) {
+					if (g_keep.empty() || a_pc->Get3D(true) != g_roots[1] || a_pc->Get3D(false) != g_roots[0]) return;  // a rebuilt model: leave it
+					int n = 0;
+					for (auto& k : g_keep)
+						if (k.o->local.scale != k.s) {
+							k.o->local.scale = k.s;
+							RE::NiUpdateData ud{};
+							k.o->Update(ud);
+							++n;
+						}
+					if (n) ++g_frames, g_bones = std::max(g_bones, n);
+				}
+				void Done(int a_code) {
+					static int s_n = 0;
+					if (g_frames && s_n++ < 40) logger::info("FlipSwap: code {} - Improved Camera's switch to the body's arms (weapon state 'drawing' after the equip) undone on {} frames, {} bones", a_code, g_frames, g_bones);
+					g_keep.clear();
+					g_frames = 0;
+				}
+			}
 			void HandStep(RE::PlayerCharacter* a_pc, double a_now, RE::WEAPON_STATE a_ws, Pend& a_re) {  // under g_lock
 				using namespace Hand;
 				const double t = a_now - g_t0;
@@ -2042,12 +2097,14 @@ namespace FlipStatsHud {
 					if (!g_done) {
 						if (!abort && g_plan.hide >= 0.0f && t >= g_plan.hide) Hide(a_pc, true);
 						if (abort || t >= g_plan.swap) {  // the hand is at the hip: equip / unequip there, the layer stays on
+							if (!abort) Guard::Snap(a_pc);  // Dec 14d: the arms as they are with the weapon out
 							EquipNow(a_pc);
 							g_done = true;
 							g_t0 -= abort ? 1e3 : 0.0;  // aborted: drop the layer right away
 						}
 						return;
 					}
+					if (a_ws == RE::WEAPON_STATE::kWantToDraw || a_ws == RE::WEAPON_STATE::kDrawing) Guard::Hold(a_pc);  // Dec 14d
 					if (t > g_plan.show) Hide(a_pc, false);  // v3: at the new item's weaponDraw (old plans: swap + 0.1)
 					else if (g_hidden) Hide(a_pc, true);  // Dec 14b: held every frame till then (the new model arrives a frame or two after the equip)
 					if (t >= g_plan.end) {  // the arm is on the new idle: drop the layer (retried: a refused stop left the arm stuck before)
@@ -2061,7 +2118,9 @@ namespace FlipStatsHud {
 					}
 					return;
 				}
+				if (a_ws == RE::WEAPON_STATE::kWantToDraw || a_ws == RE::WEAPON_STATE::kDrawing) Guard::Hold(a_pc);
 				if (t > 0.3) {  // the layer has blended out (its clip choice kept the code till now)
+					Guard::Done(g_plan.code);
 					g_glob->value = 0.0f;
 					a_pc->SetGraphVariableInt("iGPMAOffsetType", 0);
 					g_phase = 0;

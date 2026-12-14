@@ -1999,7 +1999,11 @@ namespace FlipStatsHud {
 				const double t = a_now - g_t0;
 				if (g_phase == 1 && g_t0 < 0.0) {  // start the one-arm layer (main thread)
 					g_glob->value = static_cast<float>(g_plan.code);
-					a_pc->SetGraphVariableInt("iGPMAOffsetType", g_plan.left ? 2 : 1);
+					// Dec 14 (user: "the other hand should ignore every animation while one hand sheathes / draws"): the v3 swaps
+					// ride the UPPER-BODY layer (iGPMAOffsetType 0 = GPMAOffsetBehavior state 0, both arms): the changing arm plays its
+					// sheathe -> draw, the other arm is held on its idle inside the clip, so the game's own equip animation (both
+					// arms) can't move either arm. Older plans keep their one-arm layer.
+					a_pc->SetGraphVariableInt("iGPMAOffsetType", g_plan.code >= 4000 ? 0 : g_plan.left ? 2 : 1);
 					const bool ok = a_pc->NotifyAnimationGraph("OffsetGPMA");
 					logger::info("FlipSwap: {} {} code {} - layer {}", g_plan.un ? "put away" : "swap", g_plan.left ? "left" : "right", g_plan.code, ok ? "on" : "REFUSED, plain");
 					if (!ok) {  // refused by the graph: done at once, as the game does it
@@ -2181,6 +2185,8 @@ namespace FlipStatsHud {
 				int g_code = 0, g_lines = 0;
 				double g_t0 = 0.0, g_worst[2] = { 0.0, 0.0 }, g_at[2] = { 0.0, 0.0 };
 				RE::NiAVObject* g_root = nullptr;
+				RE::NiAVObject* g_m[2] = { nullptr, nullptr };  // Dec 14: the item model hanging on SHIELD / WEAPON (1st person)
+				int g_mLines = 0;
 				void Frame(RE::PlayerCharacter* a_pc, int a_code) {
 					if (!a_code) {
 						if (g_on && g_lines < 60) {
@@ -2206,6 +2212,22 @@ namespace FlipStatsHud {
 						logger::info("FlipSwapWatch: code {} - the 1st-person model was rebuilt at {:.2f} s", g_code, t);
 					}
 					g_root = root;
+					// Dec 14 (user: "the hands and the shield sort of just disappear"): does the engine take an item model off its
+					// node at the equip (a real blink), or does the arm only jump? Logs each time a hand's model leaves / comes back.
+					for (int i = 0; i < 2; ++i) {
+						RE::NiAVObject* m = nullptr;
+						if (auto* n = root->GetObjectByName(i ? "WEAPON" : "SHIELD"); n && n->AsNode())
+							for (auto& c : n->AsNode()->GetChildren())
+								if (c && !c->GetAppCulled()) {
+									m = c.get();
+									break;
+								}
+						if (g_have && m != g_m[i] && g_mLines < 80) {
+							++g_mLines;
+							logger::info("FlipSwapWatch: code {} - {} item model {} at {:.2f} s", g_code, i ? "right" : "left", !m ? "GONE" : !g_m[i] ? "back" : "replaced", t);
+						}
+						g_m[i] = m;
+					}
 					auto* cam = root->GetObjectByName("Camera1st [Cam1]");
 					const auto& cw = cam ? cam->world : root->world;
 					const auto inv = cw.rotate.Transpose();

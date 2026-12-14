@@ -2234,7 +2234,7 @@ namespace FlipStatsHud {
 					return r;
 				}
 				struct Player {
-					int side = 0, state = 0;  // 0 the game's, 1 away, 2 down / draw, 3 blending back to the game, 4 held by us
+					int side = 0, state = 0, bound = -1;  // 0 the game's, 1 away, 2 down / draw, 3 blending back to the game, 4 held by us; bound: the side its bones are
 					const Piece *away = nullptr, *draw = nullptr;
 					bool rev = false;  // the draw piece plays backwards (left put-away: hip -> empty hand)
 					double t0 = 0.0, drawT0 = 0.0, equipAt = 0.0, began = 0.0;
@@ -2502,8 +2502,9 @@ namespace FlipStatsHud {
 				}
 				void Bind(Player& a_p, RE::NiAVObject* a_root) {
 					const auto& names = g_bone[a_p.side];
-					if (a_root == a_p.root && a_p.node.size() == names.size()) return;
+					if (a_root == a_p.root && a_p.bound == a_p.side && a_p.node.size() == names.size()) return;
 					a_p.root = a_root;
+					a_p.bound = a_p.side;
 					a_p.node.assign(names.size(), nullptr);
 					a_p.cam = a_root ? a_root->GetObjectByName("Camera1st [Cam1]") : nullptr;
 					a_p.hand = a_root ? a_root->GetObjectByName(a_p.side ? "NPC R Hand [RHnd]" : "NPC L Hand [LHnd]") : nullptr;
@@ -2619,7 +2620,10 @@ namespace FlipStatsHud {
 					if (dt > 0.1) g_lastEquip += dt, g_lastAct += dt, g_sessT0 += dt;
 					g_last = now;
 					auto* root = a_pc->Get3D(true);
-					for (auto& p : g_p) Bind(p, root);
+					for (int s = 0; s < 2; ++s) {  // zz19 bug: the right player kept the side 0 it was made with and grabbed the LEFT arm's bones
+						g_p[s].side = s;
+						Bind(g_p[s], root);
+					}
 					const bool sheathe = ws == RE::WEAPON_STATE::kWantToSheathe || ws == RE::WEAPON_STATE::kSheathing || ws == RE::WEAPON_STATE::kSheathed;
 					bool stuck = false;
 					for (auto& p : g_p) stuck |= (p.state == 1 || p.state == 2) && now - p.began > 12.0;

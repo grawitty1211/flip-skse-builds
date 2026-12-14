@@ -1,0 +1,29 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index 4e1bbe3..c00ea4d 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -2714,6 +2714,11 @@ namespace FlipGuides {
+ // IsUnequipping are set, or TailSeconds after the state changed, the Ready Weapon key and hotkeys 1-8 do nothing.
+ // Never longer than MaxLockSeconds in one go (a stuck animation variable cannot lock you out).
+ // =====================================================================================================================
++// FLIP Dec 15: set by FlipStatsHud while its own arm player swaps a hand item (hotkeys stay live then: a new press
++// changes what comes up - user: "it's not reading my inputs at all when an animation is happening")
++namespace FlipArmShared {
++	extern std::atomic<bool> g_busy;
++}
+ namespace FlipWeaponLock {
+ 	namespace {
+ 		bool g_on = false, g_busy = false;
+@@ -2763,7 +2768,11 @@ namespace FlipWeaponLock {
+ 		};
+ 		struct HotkeyHook {
+ 			static bool thunk(RE::MenuEventHandler* a_this, RE::InputEvent* a_ev) {
+-				if (g_busy && a_ev)
++				// Dec 15: weapon out (a one-hand swap, the game's equip clip after it) or our arm player busy: the swap code takes
++				// the press; only a press while drawing / sheathing from nothing waits
++				auto* pc = PC();
++				const bool out = pc && pc->AsActorState()->GetWeaponState() == RE::WEAPON_STATE::kDrawn;
++				if (g_busy && a_ev && !out && !FlipArmShared::g_busy)
+ 					if (auto* b = a_ev->AsButtonEvent())
+ 						if (auto* ue = RE::UserEvents::GetSingleton()) {
+ 							const auto& n = b->QUserEvent();

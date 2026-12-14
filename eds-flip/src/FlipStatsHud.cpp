@@ -2341,6 +2341,28 @@ namespace FlipStatsHud {
 				CompassTick();
 				if (auto* p = PC()) Watch::Frame(p, Hand::g_phase ? Hand::g_plan.code : TabArm::Busy() ? TabArm::Code() : 0);
 				if (g_s == S::kIdle && !Hand::g_phase) {
+					// Dec 14c (user: "my torch is stuck in a loop of animation which I cannot exit", after loading Save267 - written the
+					// second swap 5365 began): the swap code is a game global and the arm layer + the menu / activate lock live in the
+					// save too, but this DLL starts fresh - nothing ever ended them and the layer clip looped for good. A swap code
+					// with no swap / Tab running is stale: code 0, layer stopped (again a second later), items shown, controls back.
+					static double s_stopAgain = -1.0;
+					if (Hand::g_glob && Hand::g_glob->value != 0.0f && !TabArm::Busy()) {
+						if (auto* p = PC()) {
+							static int s_n = 0;
+							if (s_n++ < 5) logger::info("FlipSwap: swap code {:.0f} with no swap running (a save made mid-swap) - arm layer stopped, items shown, controls back", Hand::g_glob->value);
+							Hand::g_glob->value = 0.0f;
+							p->NotifyAnimationGraph("OffsetGPMAStop");
+							p->SetGraphVariableInt("iGPMAOffsetType", 0);
+							Hand::Cull(p, "SHIELD", false);
+							Hand::Cull(p, "WEAPON", false);
+							Hand::g_locked = true;  // the lock came with the save: take it off for real
+							Hand::Lock(false);
+							s_stopAgain = Now() + 1.0;
+						}
+					} else if (s_stopAgain > 0.0 && Now() >= s_stopAgain) {
+						s_stopAgain = -1.0;
+						if (auto* p = PC()) p->NotifyAnimationGraph("OffsetGPMAStop");
+					}
 					if (g_pend.obj && !TabArm::Busy() && !Tab::Active()) {  // Dec 14b: picked during Tab - its turn now
 						Pend q;
 						{

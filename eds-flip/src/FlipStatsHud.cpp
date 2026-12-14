@@ -2261,7 +2261,7 @@ namespace FlipStatsHud {
 						return;
 					}
 					int tabs = 0;
-					for (const auto& [k, v] : g_key) tabs += ((k >> 1) & 7) == 2;
+					for (const auto& kv : g_key) tabs += ((kv.first >> 1) & 7) == 2 ? 1 : 0;
 					logger::info("FlipArm: {} pieces, {} keys ({} Tab raises), {} + {} bones - each arm plays on its own", np, nk, tabs, nb[0], nb[1]);
 				}
 				const Piece* Find(int a_side, int a_kind, int a_a, int a_item, int a_st) {
@@ -2438,7 +2438,6 @@ namespace FlipStatsHud {
 						Mix(a_out[b], x, y, u);
 					}
 				}
-				double Dur(const Piece* a_p) { return a_p ? (a_p->n - 1) / 30.0 : 0.0; }
 				double Dur(const Piece* a_p) { return a_p ? (a_p->n - 1) / 30.0 : 0.0; }
 				double Lead(const Piece* a_draw) { return a_draw && a_draw->mark2 > a_draw->mark ? a_draw->mark2 - a_draw->mark : 0.0; }
 				void Show(RE::PlayerCharacter* a_pc, Player& a_p) {

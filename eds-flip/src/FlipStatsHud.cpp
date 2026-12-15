@@ -1993,12 +1993,13 @@ namespace FlipStatsHud {
 					const bool sh = !pc->AsActorState()->IsWeaponDrawn();  // away, or still coming out
 					if (Arm::On()) {  // Dec 15e: on our arm player
 						const int r0 = Hand::Kind(pc->GetEquippedObject(false)), l0 = Hand::Kind(pc->GetEquippedObject(true));
-						const int r = sh ? (r0 >= 1 && r0 <= 4 ? r0 : 1) : (r0 == 0 ? 1 : r0), l = sh ? 0 : l0;
+						// Dec 15i (user: sheathed, the torch / compass Tab was "pretty fast"): those stay in the hand sheathed - their own raise
+						const int r = sh ? (r0 >= 1 && r0 <= 4 ? r0 : 1) : (r0 == 0 ? 1 : r0), l = sh && l0 != 6 && l0 != 7 ? 0 : l0;
 						const auto* t = r >= 1 && r <= 4 && l >= 0 && Hand::V3(l) ? Arm::TabPiece(r, l, Hand::Stance(pc)) : nullptr;
 						if (t && Arm::TabStart(pc, t, sh)) {
 							g_arm = true;
 							g_up = g_down = 6000 + 100 * r + 10 * l;
-							g_raiseT = Arm::PieceUp(t), g_hideT = sh ? 0.0 : Arm::PieceMark(t);
+							g_raiseT = Arm::PieceUp(t), g_hideT = sh && l == 0 ? 0.0 : Arm::PieceMark(t);
 							g_back = 0;
 							g_phase = 1;
 							g_t0 = Now();
@@ -2757,7 +2758,7 @@ namespace FlipStatsHud {
 					std::scoped_lock l(g_lock);
 					const auto& p = g_p[0];
 					if (p.state != 6 || !p.tab) return -1.0;
-					return p.tabSh ? 0.0 : p.tab->mark;
+					return p.tabSh && p.tab->mark < 0.0f ? 0.0 : p.tab->mark;  // sheathed, empty hand's raise: hidden all along
 				}
 				void NextSpine() {  // '[' in game
 					g_spine = (g_spine + 1) % 3;
@@ -2944,7 +2945,7 @@ namespace FlipStatsHud {
 							a_p.tabSh = false;
 							const int r0 = Hand::Kind(a_pc->GetEquippedObject(false)), l = Hand::Kind(a_pc->GetEquippedObject(true));
 							const int r = r0 >= 1 && r0 <= 4 ? r0 : 1;
-							if (const auto* t = l >= 1 && Hand::V3(l) ? Find(0, 2, r, l, Hand::Stance(a_pc)) : nullptr) {  // the drawn item's own Tab piece, from its hand-up
+							if (const auto* t = l >= 1 && Hand::V3(l) ? Find(0, 2, r, l, Hand::Stance(a_pc)) : nullptr; t && t != a_p.tab) {  // the drawn item's own Tab piece, from its hand-up
 								a_p.from = a_p.shown, a_p.fadeT0 = a_now, a_p.fadeDur = 0.25;
 								a_p.tab = t, a_p.pos = PieceUp(t);
 							}
@@ -2977,7 +2978,7 @@ namespace FlipStatsHud {
 								a_p.from = ours, a_p.fadeT0 = a_now, a_p.fadeDur = 0.15;
 							} else {
 								a_p.hold = ours;
-								if (a_p.tabSh) a_p.hidden = true;  // sheathed: a torch stays out of sight while the arm goes back
+								if (a_p.tabSh && a_p.tab->mark < 0.0f) a_p.hidden = true;  // sheathed, empty hand's raise: the item stays out of sight while the arm goes back
 								a_p.state = 4;  // Tab is over: held till the game has settled, then back to the game
 							}
 						}

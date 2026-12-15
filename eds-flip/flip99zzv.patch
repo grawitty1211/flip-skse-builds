@@ -1,0 +1,179 @@
+diff --git a/src/FlipFauna.cpp b/src/FlipFauna.cpp
+index 4e336dd..f3370e3 100644
+--- a/src/FlipFauna.cpp
++++ b/src/FlipFauna.cpp
+@@ -33,6 +33,8 @@
+ #include <vector>
+ 
+ namespace FlipFauna {
++	extern std::vector<RE::TESRace*> g_hareRaces;
++	extern std::atomic<int> g_hareAnimCalls;
+ 	namespace {
+ 		struct Rule {
+ 			std::vector<RE::TESBoundObject*> extras;
+@@ -47,6 +49,10 @@ namespace FlipFauna {
+ 		RE::TESBoundObject *g_cow = nullptr, *g_pheasant = nullptr;
+ 		int g_placed = 0;
+ 		double g_lastLoad = -100.0;
++		float g_hareHealth = 0.0f;  // Dec 15v (user: rabbits as easy as a pheasant - one hit): wild hares' base health, 0 = as is
++		float g_hareSpeedMult = 0.0f;  // Dec 15v (user: they still run like crazy): wild hares' SpeedMult (100 = normal), 0 = as is
++		int g_hareLogs = 0;
++		double g_hareLogAt = 0.0;
+ 
+ 		double Now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+ 		// Dec 13 crash: goats were placed while a save was loading, the load wiped them half-way and the sweep then called
+@@ -75,6 +81,21 @@ namespace FlipFauna {
+ 			return a && (a->GetFormID() >> 24) == 0xFF && !a->IsPlayerTeammate() && !a->IsCommandedActor() && !a->extraList.HasQuestObjectAlias() &&
+ 			       g_extraBases.contains(BaseId(a));
+ 		}
++		bool IsHare(RE::Actor* a) {
++			auto* r = a ? a->GetRace() : nullptr;
++			return r && std::find(g_hareRaces.begin(), g_hareRaces.end(), r) != g_hareRaces.end();
++		}
++		void HareHealth(RE::Actor* a) {
++			if (!a || a->IsDead() || a->IsPlayerTeammate() || !IsHare(a)) return;
++			auto* av = a->AsActorValueOwner();
++			if (!av) return;
++			if (g_hareHealth > 0.0f && av->GetBaseActorValue(RE::ActorValue::kHealth) > g_hareHealth) av->SetBaseActorValue(RE::ActorValue::kHealth, g_hareHealth);
++			if (g_hareSpeedMult > 0.0f && av->GetBaseActorValue(RE::ActorValue::kSpeedMult) > g_hareSpeedMult) {
++				av->SetBaseActorValue(RE::ActorValue::kSpeedMult, g_hareSpeedMult);
++				av->ModActorValue(RE::ActorValue::kCarryWeight, 0.01f);  // makes the game read the new speed
++				av->ModActorValue(RE::ActorValue::kCarryWeight, -0.01f);
++			}
++		}
+ 		float Roll(RE::FormID a_id, std::uint32_t a_salt) {  // the same answer for a spawn point every time
+ 			return static_cast<float>(((a_id ^ a_salt) * 2654435761u) >> 16 & 0xFFFF) / 65535.0f;
+ 		}
+@@ -96,9 +117,15 @@ namespace FlipFauna {
+ 				if (g_pheasant && Roll(orig->GetFormID(), 0xB1) < 0.5f) want.push_back(g_pheasant);
+ 			}
+ 			int have = 0;  // companions already here (a quick re-attach, or saved with the game)
++			// Dec 15v: another spawn point's companions nearby no longer count (they used to leave this one empty)
++			std::unordered_map<std::uint32_t, RE::FormID> owner;
++			for (auto& e : g_extras) owner[e.h.native_handle()] = e.origin;
+ 			if (auto* tes = RE::TES::GetSingleton())
+ 				tes->ForEachReferenceInRange(orig, 2500.f, [&](RE::TESObjectREFR* r) {
+-					if (auto* a = r ? r->As<RE::Actor>() : nullptr; a && Companion(a)) ++have;
++					if (auto* a = r ? r->As<RE::Actor>() : nullptr; a && Companion(a)) {
++						const auto o = owner.find(a->GetHandle().native_handle());
++						if (o == owner.end() || o->second == 0 || o->second == orig->GetFormID()) ++have;
++					}
+ 					return RE::BSContainer::ForEachResult::kContinue;
+ 				});
+ 			for (std::size_t i = static_cast<std::size_t>(have); i < want.size(); ++i) {
+@@ -106,6 +133,7 @@ namespace FlipFauna {
+ 				auto made = orig->PlaceObjectAtMe(want[i], false);
+ 				if (!made) continue;
+ 				g_extras.push_back({ made->GetHandle(), orig->GetFormID(), Now() });
++				HareHealth(made->As<RE::Actor>());
+ 				if (++g_placed <= 5 || g_placed % 100 == 0) logger::info("FlipFauna: {} companions placed (latest {} at {})", g_placed, want[i]->GetName(), orig->GetName());
+ 			}
+ 		}
+@@ -119,6 +147,33 @@ namespace FlipFauna {
+ 			for (auto& h : pending) Spawn(h);
+ 			const auto me = RE::PlayerCharacter::GetSingleton()->GetPosition();
+ 			const double now = Now();
++			if (g_hareLogs < 10 && now - g_hareLogAt > 60.0) {  // Dec 15v (user: not one rabbit seen): how many are around
++				g_hareLogAt = now;
++				int alive = 0, dead = 0, ours = 0;
++				std::string sample;
++				if (auto* tes = RE::TES::GetSingleton())
++					tes->ForEachReferenceInRange(RE::PlayerCharacter::GetSingleton(), 8000.f, [&](RE::TESObjectREFR* r) {
++						if (auto* a = r ? r->As<RE::Actor>() : nullptr; a && IsHare(a)) {
++							a->IsDead() ? ++dead : ++alive;
++							if (Companion(a)) ++ours;
++							if (sample.empty() && !a->IsDead()) {
++								bool drv = false;
++								float spd = -1.0f;
++								a->GetGraphVariableBool("bAnimationDriven", drv);
++								a->GetGraphVariableFloat("Speed", spd);
++								auto* av = a->AsActorValueOwner();
++								sample = std::format("{} {:08X}: health {:.0f}, SpeedMult {:.0f}, graph Speed {:.0f}, animation driven {}", a->GetName(), a->GetFormID(),
++									av ? av->GetActorValue(RE::ActorValue::kHealth) : -1.0f, av ? av->GetActorValue(RE::ActorValue::kSpeedMult) : -1.0f, spd, drv);
++							}
++						}
++						return RE::BSContainer::ForEachResult::kContinue;
++					});
++				if (alive + dead > 0 || g_hareLogs < 3) {
++					++g_hareLogs;
++					logger::info("FlipFauna: hares within 8000 units - {} alive, {} dead ({} of them ours); {} companions tracked; slow-motion hook hit {} times; {}", alive, dead, ours,
++						g_extras.size(), g_hareAnimCalls.exchange(0), sample.empty() ? std::string("no live hare") : sample);
++				}
++			}
+ 			std::erase_if(g_extras, [&](Extra& e) {
+ 				auto ref = e.h.get();
+ 				auto* a = ref ? ref->As<RE::Actor>() : nullptr;
+@@ -150,6 +205,13 @@ namespace FlipFauna {
+ 				auto* r = e && e->reference ? e->reference.get() : nullptr;
+ 				auto* a = r ? r->As<RE::Actor>() : nullptr;
+ 				if (!a || !e->attached) return RE::BSEventNotifyControl::kContinue;
++				if ((g_hareHealth > 0.0f || g_hareSpeedMult > 0.0f) && IsHare(a)) {
++					const auto h = a->GetHandle();
++					SKSE::GetTaskInterface()->AddTask([h] {
++						auto p = h.get();
++						HareHealth(p ? p->As<RE::Actor>() : nullptr);
++					});
++				}
+ 				if (Companion(a)) {  // one saved with the game: back under the sweep
+ 					const auto h = a->GetHandle();
+ 					SKSE::GetTaskInterface()->AddTask([h] {
+@@ -172,11 +234,12 @@ namespace FlipFauna {
+ 	// movement-type speeds alone changed nothing. Now their animations play at HareSpeed too (the time step handed to
+ 	// Character::UpdateAnimation, the way Precision's hit-stop slows actors), and running is off: run = walk speed.
+ 	std::vector<RE::TESRace*> g_hareRaces;
++	std::atomic<int> g_hareAnimCalls{ 0 };
+ 	float g_hareAnim = 1.0f;
+ 	struct AnimHook {
+ 		static void thunk(RE::Character* a_this, float a_delta) {
+ 			if (g_hareAnim < 0.999f && a_this)
+-				if (auto* r = a_this->GetRace(); r && std::find(g_hareRaces.begin(), g_hareRaces.end(), r) != g_hareRaces.end()) a_delta *= g_hareAnim;
++				if (auto* r = a_this->GetRace(); r && std::find(g_hareRaces.begin(), g_hareRaces.end(), r) != g_hareRaces.end()) a_delta *= g_hareAnim, ++g_hareAnimCalls;
+ 			func(a_this, a_delta);
+ 		}
+ 		static inline REL::Relocation<decltype(thunk)> func;
+@@ -214,8 +277,15 @@ namespace FlipFauna {
+ 			return;
+ 		}
+ 		const int copies = std::clamp(static_cast<int>(ini.GetLongValue("Fauna", "Copies", 4)), 0, 9);
+-		const int hareCopies = std::clamp(static_cast<int>(ini.GetLongValue("Fauna", "HareCopies", 7)), 0, 12);
++		const int hareCopies = std::clamp(static_cast<int>(ini.GetLongValue("Fauna", "HareCopies", 7)), 0, 25);
+ 		const int half = copies / 2;
++		// Dec 15v (user: rabbits as common as deer, deer a bit rarer): prey points get PreySame of their own + PreyHares hares,
++		// deer / elk points DeerCopies of their own + PreyHares hares
++		const int preySame = std::clamp(static_cast<int>(ini.GetLongValue("Fauna", "PreySame", half)), 0, 9);
++		const int preyHares = std::clamp(static_cast<int>(ini.GetLongValue("Fauna", "PreyHares", copies - half)), 0, 12);
++		const int deerCopies = std::clamp(static_cast<int>(ini.GetLongValue("Fauna", "DeerCopies", copies)), 0, 9);
++		g_hareHealth = std::clamp(static_cast<float>(ini.GetDoubleValue("Fauna", "HareHealth", 0.0)), 0.0f, 1000.0f);
++		g_hareSpeedMult = std::clamp(static_cast<float>(ini.GetDoubleValue("Fauna", "HareSpeedMult", 0.0)), 0.0f, 100.0f);
+ 		SlowHares(static_cast<float>(ini.GetDoubleValue("Fauna", "HareScale", 2.0)), static_cast<float>(ini.GetDoubleValue("Fauna", "HareSpeed", 0.4)));
+ 		auto* hare = Sky(0x6DC9D);     // EncHare
+ 		auto* wolf = Sky(0x23ABE);     // EncWolf
+@@ -230,14 +300,15 @@ namespace FlipFauna {
+ 			return r;
+ 		};
+ 		// regional prey lists: Plains, Forest, Canyon, Marsh / MountainSnow, SnowFields
+-		for (RE::FormID id : { 0x422B1, 0x422AF, 0x422B4, 0x42478 }) g_rules[id] = mix(Sky(id), half, hare, copies - half, true);
+-		for (RE::FormID id : { 0x422B2, 0x65A3B }) g_rules[id] = mix(Sky(id), half, hare, copies - half, false);
++		for (RE::FormID id : { 0x422B1, 0x422AF, 0x422B4, 0x42478 }) g_rules[id] = mix(Sky(id), preySame, hare, preyHares, true);
++		for (RE::FormID id : { 0x422B2, 0x65A3B }) g_rules[id] = mix(Sky(id), preySame, hare, preyHares, false);
+ 		// regional predator lists: Forest, Plains, Canyon, Hills, Marsh / MountainSnow, CoastSnow, ForestSnow
+ 		for (RE::FormID id : { 0x1E7A0, 0x1E7A1, 0x422B3, 0xDC5A3, 0x422B7 }) g_rules[id] = mix(Sky(id), half, wolf, copies - half, false);
+ 		for (RE::FormID id : { 0x1E7A3, 0x422B5, 0x422B0 }) g_rules[id] = mix(Sky(id), half, wolfIce, copies - half, false);
+ 		// fixed ones: hare (its own count), wolf, ice wolf, skeever, deer (2), elk (2), fox, arctic fox, wild goat
+ 		g_rules[0x6DC9D] = mix(hare, hareCopies, nullptr, 0, false);
+-		for (RE::FormID id : { 0x23ABE, 0x23ABF, 0x23AB7, 0xCF89D, 0xABEE0, 0x23A91, 0xABEDF, 0x829B3, 0x829B6, 0x2EBE2 }) g_rules[id] = mix(Sky(id), copies, nullptr, 0, false);
++		for (RE::FormID id : { 0x23ABE, 0x23ABF, 0x23AB7, 0x829B3, 0x829B6, 0x2EBE2 }) g_rules[id] = mix(Sky(id), copies, nullptr, 0, false);
++		for (RE::FormID id : { 0xCF89D, 0xABEE0, 0x23A91, 0xABEDF }) g_rules[id] = mix(Sky(id), deerCopies, hare, preyHares, false);  // deer, elk
+ 		// Solstheim (Dragonborn.esm): snow / forest predators and prey, wild boars
+ 		for (RE::FormID local : { 0x03A9C1, 0x03A9C2, 0x03A9C3, 0x03A9C4, 0x03284D })
+ 			if (auto* b = Mod(local, "Dragonborn.esm")) g_rules[b->GetFormID()] = mix(b, copies, nullptr, 0, false);
+@@ -255,7 +326,8 @@ namespace FlipFauna {
+ 				SKSE::GetTaskInterface()->AddTask([] { Tick(); });
+ 			}
+ 		}).detach();
+-		logger::info("FlipFauna: {} kinds of spawn point get companions ({} each, hares {}; cow {}, pheasant {})", g_rules.size(), copies, hareCopies, g_cow != nullptr, g_pheasant != nullptr);
++		logger::info("FlipFauna: {} kinds of spawn point get companions ({} each, hares {}; prey +{} own +{} hares, deer / elk +{} own +{} hares; hare health {}, SpeedMult {}; cow {}, pheasant {})",
++			g_rules.size(), copies, hareCopies, preySame, preyHares, deerCopies, preyHares, g_hareHealth, g_hareSpeedMult, g_cow != nullptr, g_pheasant != nullptr);
+ 	}
+ }
+ 

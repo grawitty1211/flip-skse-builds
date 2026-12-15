@@ -1,0 +1,280 @@
+diff --git a/src/FlipFauna.cpp b/src/FlipFauna.cpp
+index 4007e32..e947b5b 100644
+--- a/src/FlipFauna.cpp
++++ b/src/FlipFauna.cpp
+@@ -498,10 +498,21 @@ namespace FlipBodies {
+ 		bool Skin(RE::TESObjectREFR* a_target, RE::TESObjectREFR* a_by) {
+ 			auto* pc = RE::PlayerCharacter::GetSingleton();
+ 			auto* a = a_target ? a_target->As<RE::Actor>() : nullptr;
+-			if (!pc || a_by != pc || !a || !a->IsDead() || Check(a) != State::kPelts) return false;
++			if (!pc || a_by != pc || !a || !a->IsDead()) return false;
++			// Dec 15q (user: SHO's "Pick Up Carcass" on Shift is gone - Shift now shows "Skin" on any dead animal): with Shift held
++			// a dead animal (not an NPC race, not unique) gives its pelts even when other loot is left on it (that stays lootable)
++			const auto st = Check(a);
++			bool ok = st == State::kPelts;
++			if (!ok && g_shift && st == State::kNormal) {
++				auto* race = a->GetRace();
++				auto* base = a->GetActorBase();
++				ok = !((race && g_npc && race->HasKeyword(g_npc)) || (base && base->IsUnique()));
++			}
++			if (!ok) return false;
+ 			std::vector<std::pair<RE::TESBoundObject*, std::int32_t>> take;
+ 			for (auto& [obj, data] : a->GetInventory())
+ 				if (data.first > 0 && !Hidden(obj, data.second.get()) && Pelt(obj)) take.emplace_back(obj, data.first);
++			if (take.empty()) return false;
+ 			for (auto& [obj, n] : take) a->RemoveItem(obj, n, RE::ITEM_REMOVE_REASON::kStoreInContainer, nullptr, pc);  // SHO hears it: fade, time, carcass
+ 			SKSE::GetTaskInterface()->AddTask([id = a->GetFormID()] { g_pelts.erase(id); });
+ 			logger::info("FlipBodies: skinned {} ({} kind(s) of pelt) without the inventory", a->GetName(), take.size());
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index c00ea4d..6e39cbc 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -4107,6 +4107,21 @@ namespace FlipSlow {
+ 		double g_last = 0.0, g_scan = 0.0, g_settle1 = 0.0, g_settle2 = 0.0;
+ 		bool g_eating = false, g_pending = false, g_slowed = false;
+ 		RE::TESGlobal* g_iiBusy = nullptr;
++		// Dec 15q (user: "the slowing down and speeding up ... blended together ... both take 2 seconds"): the share of speed
++		// moves from where it is to the new wanted one along a smooth curve over RampIn (slower) / RampOut (faster) seconds
++		float g_rampIn = 2.f, g_rampOut = 2.f, g_from = 1.f, g_to = 1.f;
++		double g_rampT0 = 0.0;
++		// Dec 15q (user: weapons out should cost speed, "otherwise there's absolutely no downside to just keeping everything
++		// drawn"): while the weapon state is anything but sheathed (drawing, out, putting away), each hand's item takes its
++		// weight class's share of your speed, both hands added, at most WeaponSlow Max. Classes are built once from every
++		// playable item in the load order (see BuildWeaponSlow).
++		bool g_wsOn = false;
++		std::unordered_map<RE::TESForm*, float> g_wslow;
++		RE::TESForm* g_compassForm = nullptr;
++		float g_wsTorch = 0.04f, g_wsMax = 0.6f, g_wsCur = 0.f;
++		// Dec 15q: our speed buffs together stay at most 10 % (the Hunter Meals roof rest + accessories' prefixes)
++		RE::EffectSetting* g_roofFx = nullptr;
++		bool g_roofOn = false;
+ 		std::unordered_map<RE::FormID, bool> g_easMgef;
+ 
+ 		bool EasEffect(RE::EffectSetting* a_m) {
+@@ -4137,6 +4152,97 @@ namespace FlipSlow {
+ 			bool b = false;
+ 			return pc->GetGraphVariableBool("bAnimationDriven", b) && b;
+ 		}
++		bool HasFx(RE::PlayerCharacter* pc, RE::EffectSetting* a_fx) {
++			if (!a_fx) return false;
++			auto* list = pc->AsMagicTarget()->GetActiveEffectList();
++			if (!list) return false;
++			for (auto* ae : *list)
++				if (ae && ae->GetBaseObject() == a_fx && !ae->flags.any(RE::ActiveEffect::Flag::kInactive)) return true;
++			return false;
++		}
++		std::array<float, 3> Tiers(CSimpleIniA& a_ini, const char* a_key, const char* a_def) {   // "5,10,15" -> 0.05 0.10 0.15
++			std::array<float, 3> f{};
++			std::string v = a_ini.GetValue("WeaponSlow", a_key, a_def);
++			std::size_t i = 0, at = 0;
++			while (i < 3) {
++				const auto c = v.find(',', at);
++				f[i++] = std::clamp(static_cast<float>(std::atof(v.substr(at, c == std::string::npos ? std::string::npos : c - at).c_str())), 0.f, 90.f) / 100.f;
++				if (c == std::string::npos) break;
++				at = c + 1;
++			}
++			for (; i < 3; ++i) f[i] = f[i - 1];
++			return f;
++		}
++		using Items = std::vector<std::pair<RE::TESForm*, float>>;   // item, weight
++		void ByRank(Items& v, const std::array<float, 3>& f, float a_lo, float a_hi) {   // the lightest a_lo share light, the heaviest past a_hi heavy
++			if (v.empty()) return;
++			std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.second < b.second; });
++			const float w1 = v[std::min(v.size() - 1, static_cast<std::size_t>(v.size() * a_lo))].second;
++			const float w2 = v[std::min(v.size() - 1, static_cast<std::size_t>(v.size() * a_hi))].second;
++			for (auto& [x, w] : v) g_wslow[x] = w <= w1 ? f[0] : w <= w2 ? f[1] : f[2];
++		}
++		void ByBand(Items& v, const std::array<float, 3>& f) {   // three equal weight bands (5th .. 95th percentile weights)
++			if (v.empty()) return;
++			std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.second < b.second; });
++			const float lo = v[static_cast<std::size_t>(v.size() * 0.05)].second, hi = v[std::min(v.size() - 1, static_cast<std::size_t>(v.size() * 0.95))].second;
++			const float step = std::max(0.001f, (hi - lo) / 3.f);
++			for (auto& [x, w] : v) g_wslow[x] = w < lo + step ? f[0] : w < lo + 2.f * step ? f[1] : f[2];
++		}
++		void ByHalves(Items& v, const std::array<float, 3>& a_light, const std::array<float, 3>& a_heavy) {   // bows / crossbows: light half, heavy half
++			if (v.empty()) return;
++			std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.second < b.second; });
++			const float mid = v[v.size() / 2].second;
++			Items l, h;
++			for (auto& e : v) (e.second < mid ? l : h).push_back(e);
++			ByBand(l, a_light);
++			ByBand(h, a_heavy);
++		}
++		void BuildWeaponSlow(CSimpleIniA& a_ini) {
++			g_wsOn = a_ini.GetBoolValue("WeaponSlow", "Enabled", true);
++			if (!g_wsOn) return;
++			const auto one = Tiers(a_ini, "OneHanded", "5,10,15"), two = Tiers(a_ini, "TwoHanded", "15,20,30");
++			const auto bowL = Tiers(a_ini, "LightBow", "10,15,25"), bowH = Tiers(a_ini, "HeavyBow", "30,40,50");
++			const auto shL = Tiers(a_ini, "LightShield", "4,6,8"), shH = Tiers(a_ini, "HeavyShield", "9,12,15");
++			const float staff = static_cast<float>(a_ini.GetDoubleValue("WeaponSlow", "Staff", 5.0)) / 100.f;
++			g_wsTorch = static_cast<float>(a_ini.GetDoubleValue("WeaponSlow", "TorchCompass", 4.0)) / 100.f;
++			g_wsMax = static_cast<float>(a_ini.GetDoubleValue("WeaponSlow", "Max", 60.0)) / 100.f;
++			auto* dh = RE::TESDataHandler::GetSingleton();
++			Items c1, c2, bow, xbow, sl, sh;
++			for (auto* w : dh->GetFormArray<RE::TESObjectWEAP>()) {
++				if (!w || !w->GetPlayable() || !w->GetName() || !*w->GetName()) continue;
++				switch (w->GetWeaponType()) {
++				case RE::WEAPON_TYPE::kOneHandSword:
++				case RE::WEAPON_TYPE::kOneHandDagger:
++				case RE::WEAPON_TYPE::kOneHandAxe:
++				case RE::WEAPON_TYPE::kOneHandMace: c1.emplace_back(w, w->weight); break;
++				case RE::WEAPON_TYPE::kTwoHandSword:
++				case RE::WEAPON_TYPE::kTwoHandAxe: c2.emplace_back(w, w->weight); break;
++				case RE::WEAPON_TYPE::kBow: bow.emplace_back(w, w->weight); break;
++				case RE::WEAPON_TYPE::kCrossbow: xbow.emplace_back(w, w->weight); break;
++				case RE::WEAPON_TYPE::kStaff: g_wslow[w] = staff; break;
++				default: break;
++				}
++			}
++			for (auto* a : dh->GetFormArray<RE::TESObjectARMO>())
++				if (a && a->IsShield() && a->GetPlayable()) (a->IsHeavyArmor() ? sh : sl).emplace_back(a, a->weight);
++			const std::size_t n1 = c1.size(), n2 = c2.size(), nb = bow.size(), nx = xbow.size(), ns = sl.size() + sh.size();
++			ByRank(c1, one, 0.3f, 0.8f);   // user: most daggers / light ones in the first class, the bulk in the middle, the heaviest few last
++			ByRank(c2, two, 0.3f, 0.8f);
++			ByHalves(bow, bowL, bowH);
++			ByHalves(xbow, bowL, bowH);
++			ByBand(sl, shL);
++			ByBand(sh, shH);
++			g_compassForm = dh->LookupForm(0x801, "PlainCompass.esp");
++			logger::info("FlipSlow: weapons out - {} one-handed {:.0f}/{:.0f}/{:.0f}%, {} two-handed {:.0f}/{:.0f}/{:.0f}%, {} bows + {} crossbows light {:.0f}/{:.0f}/{:.0f}% heavy {:.0f}/{:.0f}/{:.0f}%, {} shields light {:.0f}/{:.0f}/{:.0f}% heavy {:.0f}/{:.0f}/{:.0f}%, staff {:.0f}%, torch / compass {:.0f}%, max {:.0f}%",
++				n1, one[0] * 100, one[1] * 100, one[2] * 100, n2, two[0] * 100, two[1] * 100, two[2] * 100, nb, nx, bowL[0] * 100, bowL[1] * 100, bowL[2] * 100,
++				bowH[0] * 100, bowH[1] * 100, bowH[2] * 100, ns, shL[0] * 100, shL[1] * 100, shL[2] * 100, shH[0] * 100, shH[1] * 100, shH[2] * 100, staff * 100, g_wsTorch * 100, g_wsMax * 100);
++		}
++		float ItemSlow(RE::TESForm* a_f) {
++			if (!a_f) return 0.f;
++			if (const auto it = g_wslow.find(a_f); it != g_wslow.end()) return it->second;
++			if (a_f->Is(RE::FormType::Light) || a_f == g_compassForm) return g_wsTorch;
++			return 0.f;
++		}
+ 		float Moving(RE::PlayerCharacter* pc) {
+ 			RE::NiPoint3 v{};
+ 			pc->GetLinearVelocity(v);
+@@ -4179,7 +4285,11 @@ namespace FlipSlow {
+ 			g_potSecs = static_cast<float>(ini.GetDoubleValue("Slow", "PotionSeconds", 2.5));
+ 			g_tauIn = static_cast<float>(ini.GetDoubleValue("Slow", "In", 0.35));
+ 			g_tauOut = static_cast<float>(ini.GetDoubleValue("Slow", "Out", 0.5));
++			g_rampIn = static_cast<float>(ini.GetDoubleValue("Slow", "RampIn", 2.0));
++			g_rampOut = static_cast<float>(ini.GetDoubleValue("Slow", "RampOut", 2.0));
+ 		}
++		BuildWeaponSlow(ini);
++		g_roofFx = Lookup<RE::EffectSetting>(0x815, "FLIP - Hunter Meals.esp");
+ 		ModSink::Get()->Add([](std::string_view a_name, RE::TESForm* a_sender, float a_num) {
+ 			if (a_name != "FLIP_SlowAct" || !a_sender || !a_sender->IsPlayerRef()) return;
+ 			g_act = std::clamp(a_num, 0.02f, 1.f);
+@@ -4196,12 +4306,14 @@ namespace FlipSlow {
+ 		auto* pc = PC();
+ 		if (!pc) return;
+ 		const double now = Now();
+-		float dt = float(now - g_last);
+ 		g_last = now;
+-		if (dt <= 0.f || dt > 0.25f) dt = 0.016f;   // first frame after a pause / load
+ 		if (now - g_scan > 0.1) {
+ 			g_scan = now;
+ 			g_eating = Eating(pc);
++			if (const bool roof = HasFx(pc, g_roofFx); roof != g_roofOn) {
++				g_roofOn = roof;
++				Prefix::Refresh();   // accessories' move speed shrinks so the two stay within 10 %
++			}
+ 		}
+ 		float tgt = 1.f;
+ 		const char* why = "";
+@@ -4214,6 +4326,21 @@ namespace FlipSlow {
+ 		if (ia >= 0.0 && ia < 6.0 && (ia < 1.2 || (g_iiBusy && g_iiBusy->value != 0.f)) && g_fIngr < tgt) { tgt = g_fIngr; why = "ingredient"; }
+ 		const double pa = now - g_potAt.load();
+ 		if (pa >= 0.0 && pa < g_potSecs && g_fPot < tgt) { tgt = g_fPot; why = "potion"; }
++		if (g_wsOn) {
++			float ws = 0.f;
++			if (pc->AsActorState()->GetWeaponState() != RE::WEAPON_STATE::kSheathed) {
++				auto* r = pc->GetEquippedObject(false);
++				auto* l = pc->GetEquippedObject(true);
++				ws = ItemSlow(r) + (l != r ? ItemSlow(l) : 0.f);
++				ws = std::min(ws, g_wsMax);
++			}
++			if (std::abs(ws - g_wsCur) > 0.001f) {
++				g_wsCur = ws;
++				static int s_n = 0;
++				if (s_n++ < 40) logger::info("FlipSlow: weapons {} - {:.0f}% slower", ws > 0.f ? "out" : "away", ws * 100.f);
++			}
++			if (ws > 0.f && 1.f - ws < tgt) { tgt = 1.f - ws; why = "weapons out"; }
++		}
+ 		if (tgt < 1.f && !g_slowed) {
+ 			g_slowed = true;
+ 			logger::info("FlipSlow: slow for {} to {:.0f}% (SpeedMult {:.1f}, moving {:.0f})", why, tgt * 100.f,
+@@ -4221,8 +4348,14 @@ namespace FlipSlow {
+ 		} else if (tgt >= 1.f && g_slowed && g_cur >= 1.f) {
+ 			g_slowed = false;
+ 		}
+-		const float tau = tgt < g_cur ? g_tauIn : g_tauOut;
+-		g_cur += (tgt - g_cur) * (1.f - std::exp(-dt / std::max(0.01f, tau)));
++		if (std::abs(tgt - g_to) > 0.0005f) {   // a new wanted share: a fresh curve from where we are
++			g_from = g_cur;
++			g_to = tgt;
++			g_rampT0 = now;
++		}
++		const double dur = g_to < g_from ? g_rampIn : g_rampOut;
++		const double u = dur > 0.0 ? std::clamp((now - g_rampT0) / dur, 0.0, 1.0) : 1.0;
++		g_cur = g_from + (g_to - g_from) * static_cast<float>(u * u * (3.0 - 2.0 * u));
+ 		if (std::abs(g_cur - 1.f) < 0.002f && tgt >= 1.f) g_cur = 1.f;
+ 		Apply(pc, g_cur, now);
+ 		const bool anim = AnimDriven(pc);
+@@ -4247,11 +4380,11 @@ namespace FlipSlow {
+ 	void Load(SKSE::SerializationInterface* a_intfc, std::uint32_t a_length) {
+ 		float v = 0.f;
+ 		if (a_length == sizeof(v) && a_intfc->ReadRecordData(v)) g_applied = v;
+-		g_cur = 1.f;   // eases back from where the save left the speed: Apply removes the rest
++		g_cur = g_from = g_to = 1.f;   // eases back from where the save left the speed: Apply removes the rest
+ 		g_act = 1.f;
+ 		g_settle1 = g_settle2 = 0.0;
+ 	}
+-	void Revert() { g_applied = 0.f; g_cur = 1.f; g_act = 1.f; g_pending = false; g_slowed = false; g_settle1 = g_settle2 = 0.0; }
++	void Revert() { g_applied = 0.f; g_cur = g_from = g_to = 1.f; g_wsCur = 0.f; g_act = 1.f; g_pending = false; g_slowed = false; g_settle1 = g_settle2 = 0.0; }
+ }
+ 
+ // =====================================================================================================================
+diff --git a/src/Prefix.cpp b/src/Prefix.cpp
+index 99148d6..e6d2064 100644
+--- a/src/Prefix.cpp
++++ b/src/Prefix.cpp
+@@ -520,6 +520,14 @@ namespace Prefix {
+ 			return t;
+ 		}
+ 
++		float RoofNow(RE::PlayerCharacter* pc) {   // Dec 15q: FLIP_RoofRestFx (FLIP - Hunter Meals.esp) on you -> its magnitude
++			static auto* fx = RE::TESDataHandler::GetSingleton()->LookupForm<RE::EffectSetting>(0x815, "FLIP - Hunter Meals.esp");
++			float m = 0.0f;
++			if (auto* list = fx ? pc->AsMagicTarget()->GetActiveEffectList() : nullptr)
++				for (auto* ae : *list)
++					if (ae && ae->GetBaseObject() == fx && !ae->flags.any(RE::ActiveEffect::Flag::kInactive)) m = std::max(m, ae->magnitude);
++			return m;
++		}
+ 		void Recalc() {
+ 			auto* pc = RE::PlayerCharacter::GetSingleton();
+ 			if (!pc) return;
+@@ -542,6 +550,9 @@ namespace Prefix {
+ 					}
+ 				});
+ 				g_accCrit *= 1.6f;
++				// Dec 15q (user: "the maximum speed buff [from our changes] to be 10%"): accessories' move speed at most what the
++				// Hunter Meals roof rest leaves of 10 % (FlipSlow calls Refresh when that rest starts / ends)
++				g_accMove = std::clamp(g_accMove, 0.0f, std::max(0.0f, 10.0f - RoofNow(pc)));
+ 			}
+ 			std::array<float, std::size(kSchoolAV)> school{};
+ 			if (g_enabled)
+@@ -1376,6 +1387,7 @@ namespace Prefix {
+ 	}
+ 
+ 	bool Enabled() { return g_enabled; }
++	void Refresh() { Recalc(); }   // Dec 15q: main thread (FlipSlow, when the roof rest starts / ends)
+ 
+ 	void RegisterSerialization() {
+ 		auto* s = SKSE::GetSerializationInterface();
+diff --git a/src/Prefix.h b/src/Prefix.h
+index bbf78c9..1086fcb 100644
+--- a/src/Prefix.h
++++ b/src/Prefix.h
+@@ -12,4 +12,5 @@ namespace Prefix {
+ 	void RollInventory(RE::TESObjectREFR* a_ref, RE::TESBoundObject* a_only = nullptr);  // splits plain stacks
+ 	bool SkipWear(RE::Actor* a_actor, RE::TESForm* a_base);       // carried-over shield care patch
+ 	void Tick();                                                   // main thread, each frame: sized weapon models
++	void Refresh();                                                // main thread: worn bonuses again (Dec 15q)
+ }

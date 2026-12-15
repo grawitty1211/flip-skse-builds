@@ -2147,8 +2147,17 @@ namespace FlipStatsHud {
 			// update gave every arm node this frame's GAME pose as its "previous" one - the motion vectors the upscaler and frame
 			// generation follow became (our pose - the game's pose): the arms stood still but their textures were dragged about
 			// every frame. Updates of ours now put the previous transforms back (what was really drawn last frame).
+			// Dec 15g (user: zz22 buzzed even more, the Tab hand too): which "previous" transforms our updates leave - 0 the body's
+			// own previous one times where the node sat against the body last frame (default), 1 as Update leaves them (zz21b),
+			// 2 put back to what they were before our update (zz22). '[' in game switches.
+			int g_motion = 0;
 			void UpdateKeepPrev(RE::NiAVObject* a_o) {
 				if (!a_o) return;
+				if (g_motion != 2) {  // 0 / 1: plain (only our own arm update differs in 0 - UpdateArm)
+					RE::NiUpdateData ud{};
+					a_o->Update(ud);
+					return;
+				}
 				static std::vector<std::pair<RE::NiAVObject*, RE::NiTransform>> s_prev;
 				static std::vector<RE::NiAVObject*> s_st;
 				s_prev.clear();
@@ -2337,6 +2346,13 @@ namespace FlipStatsHud {
 					r.T = MV(r.R, a_a.T * -1.0f) * r.S;
 					return r;
 				}
+				RE::NiTransform ToT(const Xf& a_x) {
+					RE::NiTransform t;
+					t.rotate = a_x.R;
+					t.translate = a_x.T;
+					t.scale = a_x.S;
+					return t;
+				}
 				struct Player {
 					// 0 the game's, 1 away (old item down), 2 draw (new item up), 3 blending back to the game, 4 held by us,
 					// 5 follows Tab's layer (left, older Tab), 6 Tab on our player (left)
@@ -2362,6 +2378,9 @@ namespace FlipStatsHud {
 					std::vector<Bone> hold, home, from, shown;  // held pose; pose before this swap (call-off); crossfade start; last written (ours)
 					double fadeT0 = 0.0, fadeDur = 0.0, fadeOffAt = -1.0;
 					std::vector<Bone> fadeOff;  // Dec 15e: the old pose's offset from the new motion, taken on the fade's first frame
+					bool tabPick = false, tabDown = false;  // Dec 15g: a left pick waits for Tab's hand to come down to the hip
+					const Piece* tabAway = nullptr;  // Tab with an empty left hand: the empty hand's way to the hip
+					std::unordered_map<RE::NiAVObject*, Xf> rel;  // Dec 15g: each node against the body, as drawn last frame
 					std::vector<RE::NiAVObject*> node, chain;  // chain: the clavicle's parent up to (not incl.) the root
 					RE::NiAVObject *root = nullptr, *cam = nullptr, *hand = nullptr;
 					RE::NiPoint3 hp, hv;  // the hand after our write, in the camera's frame (pop check)
@@ -2491,6 +2510,7 @@ namespace FlipStatsHud {
 					for (auto& p : g_p) {
 						Show(a_pc, p);
 						p.state = 0, p.obj = nullptr, p.sndObj = nullptr, p.have = false, p.follow = false;
+						p.rel.clear(), p.tabPick = false;
 					}
 					g_sess = false;
 					::FlipArmShared::g_busy = false;
@@ -2696,13 +2716,14 @@ namespace FlipStatsHud {
 					p.home.clear();
 					p.follow = false;
 					p.side = 0, p.state = 6, p.tab = a_tab, p.pos = 0.0, p.dir = 1, p.began = now;
+					p.tabPick = p.tabDown = false;
 					p.obj = nullptr, p.sndObj = nullptr, p.picks = 1;
 					Open(now);
 					return true;
 				}
 				void TabDir(int a_dir) {
 					std::scoped_lock l(g_lock);
-					if (g_p[0].state == 6) g_p[0].dir = a_dir;
+					if (g_p[0].state == 6) g_p[0].dir = a_dir, g_p[0].tabDown = a_dir < 0;
 				}
 				double TabPos() {
 					std::scoped_lock l(g_lock);
@@ -2720,6 +2741,7 @@ namespace FlipStatsHud {
 					if (a_root == a_p.root && a_p.bound == a_p.side && a_p.node.size() == names.size()) return;
 					a_p.root = a_root;
 					a_p.bound = a_p.side;
+					a_p.rel.clear();
 					a_p.node.assign(names.size(), nullptr);
 					a_p.cam = a_root ? a_root->GetObjectByName("Camera1st [Cam1]") : nullptr;
 					a_p.hand = a_root ? a_root->GetObjectByName(a_p.side ? "NPC R Hand [RHnd]" : "NPC L Hand [LHnd]") : nullptr;
@@ -2754,6 +2776,73 @@ namespace FlipStatsHud {
 					}
 				}
 				bool TabLeft() { return TabArm::Busy() && !TabArm::OnArm(); }  // the older Tab's layer works the left arm
+				// Dec 15g: our arm update, and the "previous" transforms the upscaler / frame generation take the motion from
+				void UpdateArm(Player& a_p, RE::NiAVObject* a_cl) {
+					if (g_motion != 0 || !a_p.root) {
+						UpdateKeepPrev(a_cl);
+						return;
+					}
+					static std::vector<std::pair<RE::NiAVObject*, RE::NiTransform>> s_prev;
+					static std::vector<RE::NiAVObject*> s_st;
+					s_prev.clear();
+					s_st.clear();
+					s_st.push_back(a_cl);
+					while (!s_st.empty() && s_prev.size() < 4096) {
+						auto* o = s_st.back();
+						s_st.pop_back();
+						if (!o) continue;
+						s_prev.emplace_back(o, o->previousWorld);
+						if (auto* nd = o->AsNode())
+							for (auto& c : nd->GetChildren()) s_st.push_back(c.get());
+					}
+					RE::NiUpdateData ud{};
+					a_cl->Update(ud);
+					const Xf bodyPrev = Of(a_p.root->previousWorld), bodyInv = Inv(Of(a_p.root->world));
+					std::unordered_map<RE::NiAVObject*, Xf> now;
+					now.reserve(s_prev.size());
+					for (auto& [o, t] : s_prev) {
+						if (const auto it = a_p.rel.find(o); it != a_p.rel.end()) o->previousWorld = ToT(Mul(bodyPrev, it->second));
+						else o->previousWorld = t;  // first frame of ours: what the game had
+						now[o] = Mul(bodyInv, Of(o->world));
+					}
+					a_p.rel.swap(now);
+				}
+				void NextMv() {  // '[' in game
+					g_motion = (g_motion + 1) % 3;
+					static const char* kName[3] = { "motion against the body", "motion as the game leaves it", "motion kept from before" };
+					RE::DebugNotification(std::format("FLIP arms: {} ({})", kName[g_motion], g_motion).c_str());
+					logger::info("FlipArm: motion mode {} - {}", g_motion, kName[g_motion]);
+				}
+				// Dec 15g (user: "when tab menu is being put away ... we should be able to mid swap after the tab is released as well,
+				// or while holding tab ... directly that item should be equipped instead of the last one"): a left pick / put-away
+				// during Tab waits on the Tab arm; when Tab's hand comes down to the hip (the item's away moment) the pick comes up
+				bool TabPick(RE::PlayerCharacter* a_pc, RE::TESBoundObject* a_obj, const RE::ObjectEquipParams* a_e, bool a_un) {  // under g_lock
+					auto& p = g_p[0];
+					if (p.state != 6 || !p.tab) return false;
+					const int nw = Hand::Kind(a_obj), r = Hand::Kind(a_pc->GetEquippedObject(false)), l = Hand::Kind(a_pc->GetEquippedObject(true));
+					const int rr = r == 0 ? 1 : r, st = Hand::Stance(a_pc);
+					if (rr < 1 || rr > 4) return false;
+					const Piece* dr = nullptr;
+					if (a_un) dr = Find(0, 0, rr, 0, st);  // empty left hand idle -> hip, played backwards
+					else {
+						if (nw < 1 || !Hand::V3(nw)) return false;
+						dr = Find(0, 1, rr, nw, st);
+						if (!dr) return false;
+					}
+					p.obj = a_obj, p.un = a_un, p.draw = dr, p.rev = a_un && dr;
+					p.xl = a_e ? a_e->extraDataList : nullptr;
+					p.slot = a_e ? a_e->equipSlot : Slot(true);
+					p.count = a_e && a_e->count > 0 ? a_e->count : 1;
+					p.snd = a_e ? a_e->playEquipSounds : true;
+					p.oldKind = l < 0 ? 0 : l;
+					p.code = 5000 + 100 * rr + 10 * p.oldKind + (a_un ? 0 : nw);
+					p.tabAway = Find(0, 0, rr, 0, st);
+					p.equipped = false, p.tabPick = true;
+					g_swapBusy = true;  // a new Tab waits for this swap (as for any left swap)
+					++p.picks;
+					g_lastAct = Now();
+					return true;
+				}
 				void Play(RE::PlayerCharacter* a_pc, Player& a_p, double a_now, double a_dt, RE::WEAPON_STATE a_ws) {
 					const std::size_t nb = a_p.node.size();
 					std::vector<Bone> ours(nb);
@@ -2819,12 +2908,34 @@ namespace FlipStatsHud {
 							Done(a_p, a_now);
 						}
 					} else if (a_p.state == 6) {  // Tab: forward = raise, backward = lower / cancel
-						const double D = Dur(a_p.tab);
+						const double D = Dur(a_p.tab), hide = a_p.tab->mark;  // hide: the left item's away moment (-1: none)
+						const bool pick = a_p.tabPick && a_p.tabDown;  // a left pick, Tab let go: the hand heads for the hip
+						if (pick && hide >= 0.0) a_p.dir = a_p.pos > hide ? -1 : 1;
+						const double before = a_p.pos;
 						a_p.pos = std::clamp(a_p.pos + a_p.dir * a_dt, 0.0, D);
+						if (pick && hide >= 0.0 && (before - hide) * (a_p.pos - hide) <= 0.0) a_p.pos = hide;
 						Sample(ours, *a_p.tab, a_p.pos);
-						if (a_p.dir < 0 && a_p.pos <= 0.0) {
-							a_p.hold = ours;
-							a_p.state = 4;  // Tab is over: held till the game has settled, then back to the game
+						if (pick && hide >= 0.0 && a_p.pos == hide) {  // at the hip: the pick comes up instead of the old item
+							DoEquip(a_pc, a_p, a_now, a_ws);
+							a_p.tabPick = false;
+							a_p.hidden = a_p.obj != nullptr;  // the new model till its draw shows it; a put-away: the old one stays out of sight
+							a_p.state = 2, a_p.cur = a_p.draw, a_p.curRev = a_p.rev, a_p.curUn = a_p.un, a_p.pos = 0.0, a_p.dir = 1, a_p.began = a_now;
+							a_p.from = ours, a_p.fadeT0 = a_now, a_p.fadeDur = 0.15;
+							if (!a_p.cur) {
+								a_p.hold = ours;
+								Done(a_p, a_now);
+							}
+						} else if (a_p.dir < 0 && a_p.pos <= 0.0) {
+							if (pick && a_p.tabAway) {  // Tab with an empty left hand: down to the hip first, then the pick
+								a_p.tabPick = false;
+								a_p.state = 1, a_p.away = a_p.tabAway, a_p.pos = 0.0, a_p.dir = 1, a_p.oldKind = 0, a_p.began = a_now;
+								a_p.home = ours;
+								a_p.equipAt = EquipPos(a_p);
+								a_p.from = ours, a_p.fadeT0 = a_now, a_p.fadeDur = 0.15;
+							} else {
+								a_p.hold = ours;
+								a_p.state = 4;  // Tab is over: held till the game has settled, then back to the game
+							}
 						}
 					} else if (a_p.follow) {  // 5 (or its blend back): what the older Tab's layer plays
 						GamePose(ours, a_p);
@@ -2879,7 +2990,7 @@ namespace FlipStatsHud {
 							ToNode(n, out);
 						}
 					}
-					UpdateKeepPrev(cl);  // Dec 15f: last frame's transforms stay the "previous" ones (the upscaler's motion vectors)
+					UpdateArm(a_p, cl);  // Dec 15g: the motion the upscaler / frame generation see
 					if (a_p.hand && a_p.cam) {  // what is drawn: any jump left?
 						const auto p = MV(MT(a_p.cam->world.rotate), a_p.hand->world.translate - a_p.cam->world.translate);
 						if (a_p.have) {
@@ -2958,6 +3069,15 @@ namespace FlipStatsHud {
 							}
 						}
 					}
+					static int s_pf = 0;  // Dec 15g probe: are the game's "previous" transforms what was drawn the frame before? (15 frames, moving)
+					static RE::NiPoint3 s_rootEnd{}, s_handEnd{};
+					static bool s_endOk = false;
+					if (auto* hd = g_p[0].hand; hd && s_endOk && s_pf < 15 && root->world.translate.GetDistance(s_rootEnd) > 1.0f) {
+						++s_pf;
+						const auto &rw = root->world.translate, &rp = root->previousWorld.translate, &hw = hd->world.translate, &hp = hd->previousWorld.translate;
+						logger::info("FlipArm: motion probe {} (mode {}) | body now {:.1f} {:.1f} {:.1f}, its previous {:.1f} {:.1f} {:.1f}, drawn last frame {:.1f} {:.1f} {:.1f} | left hand now {:.1f} {:.1f} {:.1f}, its previous {:.1f} {:.1f} {:.1f}, drawn last frame {:.1f} {:.1f} {:.1f}",
+							s_pf, g_motion, rw.x, rw.y, rw.z, rp.x, rp.y, rp.z, s_rootEnd.x, s_rootEnd.y, s_rootEnd.z, hw.x, hw.y, hw.z, hp.x, hp.y, hp.z, s_handEnd.x, s_handEnd.y, s_handEnd.z);
+					}
 					if (g_spineNew) {  // '[': the other spine mode from here on (taken as it is now - no jump)
 						g_spineNew = false;
 						Keep(0), Keep(1);
@@ -3025,6 +3145,7 @@ namespace FlipStatsHud {
 						g_lastAct = now;
 					for (auto& p : g_p)
 						if (p.state) Play(a_pc, p, now, dt, ws);
+					if (g_p[0].hand) s_rootEnd = root->world.translate, s_handEnd = g_p[0].hand->world.translate, s_endOk = true;
 					if (!Busy()) End(a_pc, now);
 					else if (!Hand::g_phase) g_swapBusy = g_p[0].state == 1 || g_p[0].state == 2;
 				}
@@ -3111,6 +3232,13 @@ namespace FlipStatsHud {
 				const int kNew = Swap::Hand::Kind(a_obj);
 				const bool tabRight = TabArm::Busy() && Arm::g_on && !ui->GameIsPaused() && kNew >= 1 && kNew <= 4 &&
 				                      !(a_p.equipSlot && a_p.equipSlot->GetFormID() == 0x13F43) && pc->AsActorState()->IsWeaponDrawn();
+				if (TabArm::OnArm() && Arm::g_on && !tabRight && !ui->GameIsPaused() && HandItem(a_obj) && pc->AsActorState()->IsWeaponDrawn()) {  // Dec 15g
+					std::scoped_lock l(g_lock);
+					if (Arm::TabPick(pc, a_obj, &a_p, false)) {
+						g_pend = {};  // the newest pick wins
+						return true;
+					}
+				}
 				if ((Tab::Active() || TabArm::Busy()) && !tabRight) {  // Dec 15d: a right weapon during Tab plays at once (below)
 					// Dec 14b (user: "a proper queuing system ... everything is queued"): a hand item picked while the Tab hand is
 					// up / going down waits - Step() plays it as a normal swap once Tab is over (the newest pick wins)
@@ -3185,6 +3313,13 @@ namespace FlipStatsHud {
 				}
 				const bool tabRight = TabArm::Busy() && Arm::g_on && !ui->GameIsPaused() && pc->AsActorState()->IsWeaponDrawn() &&
 				                      pc->GetEquippedObject(false) == a_obj && pc->GetEquippedObject(true) != a_obj;
+				if (TabArm::OnArm() && Arm::g_on && !ui->GameIsPaused() && pc->AsActorState()->IsWeaponDrawn() && pc->GetEquippedObject(true) == a_obj && pc->GetEquippedObject(false) != a_obj) {  // Dec 15g
+					std::scoped_lock lk(g_lock);
+					if (Arm::TabPick(pc, a_obj, nullptr, true)) {
+						g_pend = {};
+						return true;
+					}
+				}
 				if ((Tab::Active() || TabArm::Busy()) && !tabRight) {  // Dec 14b: a put-away pressed during Tab waits for Tab to end too (Dec 15d: not the right hand's)
 					if (!TabArm::Busy() || ui->GameIsPaused() || !pc->AsActorState()->IsWeaponDrawn()) return false;
 					const bool l = pc->GetEquippedObject(true) == a_obj;
@@ -4614,7 +4749,7 @@ namespace FlipStatsHud {
 						continue;
 					}
 					if (b && b->GetDevice() == RE::INPUT_DEVICE::kKeyboard && b->IsDown() && b->GetIDCode() == 0x1A && !InMenu())  // '[': Dec 15e spine test
-						SKSE::GetTaskInterface()->AddTask([] { Swap::Arm::NextSpine(); });
+						SKSE::GetTaskInterface()->AddTask([] { Swap::Arm::NextMv(); });
 					if (b && b->GetDevice() == RE::INPUT_DEVICE::kKeyboard && b->IsDown() && Swap::Arm::Busy()) {
 						static int s_k = 0;
 						if (s_k++ < 30) logger::info("FlipArm: key {} pressed while an arm plays", b->GetIDCode());

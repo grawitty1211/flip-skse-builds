@@ -1934,8 +1934,9 @@ namespace FlipStatsHud {
 				struct Piece;
 				bool On();
 				const Piece* TabPiece(int a_r, int a_l, int a_st);
-				bool TabStart(RE::PlayerCharacter* a_pc, const Piece* a_tab);
+				bool TabStart(RE::PlayerCharacter* a_pc, const Piece* a_tab, bool a_sheathed);
 				void TabDir(int a_dir);
+				double TabHide();
 				double TabPos();
 				double PieceMark(const Piece* a_p);
 				double PieceUp(const Piece* a_p);
@@ -1987,18 +1988,22 @@ namespace FlipStatsHud {
 					auto* cam = RE::PlayerCamera::GetSingleton();
 					if (!g_on || !Hand::g_glob || !pc || !cam || !cam->IsInFirstPerson() || g_swapBusy || g_phase != 0) return false;
 					g_arm = false;
-					if (Arm::On() && pc->AsActorState()->IsWeaponDrawn()) {  // Dec 15e: on our arm player
-						const int r0 = Hand::Kind(pc->GetEquippedObject(false)), r = r0 == 0 ? 1 : r0, l = Hand::Kind(pc->GetEquippedObject(true));
+					// Dec 15h (user: "pressing and holding down tab doesn't work when the weapon is sheathed"): sheathed too - the empty
+					// hand's raise (the item stays out of sight; Improved Camera's hidden first-person arm is shown while Tab is up)
+					const bool sh = !pc->AsActorState()->IsWeaponDrawn();  // away, or still coming out
+					if (Arm::On()) {  // Dec 15e: on our arm player
+						const int r0 = Hand::Kind(pc->GetEquippedObject(false)), l0 = Hand::Kind(pc->GetEquippedObject(true));
+						const int r = sh ? (r0 >= 1 && r0 <= 4 ? r0 : 1) : (r0 == 0 ? 1 : r0), l = sh ? 0 : l0;
 						const auto* t = r >= 1 && r <= 4 && l >= 0 && Hand::V3(l) ? Arm::TabPiece(r, l, Hand::Stance(pc)) : nullptr;
-						if (t && Arm::TabStart(pc, t)) {
+						if (t && Arm::TabStart(pc, t, sh)) {
 							g_arm = true;
 							g_up = g_down = 6000 + 100 * r + 10 * l;
-							g_raiseT = Arm::PieceUp(t), g_hideT = Arm::PieceMark(t);
+							g_raiseT = Arm::PieceUp(t), g_hideT = sh ? 0.0 : Arm::PieceMark(t);
 							g_back = 0;
 							g_phase = 1;
 							g_t0 = Now();
 							static int s_a = 0;
-							if (s_a++ < 5) logger::info("FlipStatsHud: Tab - left arm on our player (item away at {:.2f} s, hand up at {:.2f} s)", g_hideT, g_raiseT);
+							if (s_a++ < 8) logger::info("FlipStatsHud: Tab - left arm on our player ({}; item away at {:.2f} s, hand up at {:.2f} s)", sh ? "weapons sheathed" : "weapons out", g_hideT, g_raiseT);
 							return true;
 						}
 					}
@@ -2072,7 +2077,8 @@ namespace FlipStatsHud {
 							g_arm = false;
 							return;
 						}
-						if (g_hideT >= 0.0) HideLeft(p >= g_hideT);  // the left item: away from its put-away moment on, back below it
+						const double h = Arm::TabHide();  // Dec 15h: from the piece playing now (sheathed: hidden all along)
+						HideLeft(h >= 0.0 && p >= h);  // the left item: away from its put-away moment on, back below it
 						if (g_phase == 1 && p >= g_raiseT - 1e-3) g_phase = 2;
 						return;
 					}
@@ -2381,6 +2387,13 @@ namespace FlipStatsHud {
 					bool tabPick = false, tabDown = false;  // Dec 15g: a left pick waits for Tab's hand to come down to the hip
 					const Piece* tabAway = nullptr;  // Tab with an empty left hand: the empty hand's way to the hip
 					std::unordered_map<RE::NiAVObject*, Xf> rel;  // Dec 15g: each node against the body, as drawn last frame
+					// Dec 15h (user: holding Tab, then drawing the weapon "shouldn't change the left hand position or make it sway"): during
+					// Tab the left arm hangs on the camera as at its start (not on the body the draw / sheathe clips swing); tabSh: Tab began
+					// sheathed (the empty hand's raise); forced: first-person arm bones Improved Camera had shrunk, shown while Tab is up
+					bool tabVis = false, tabSh = false, anchored = false;
+					Xf camK;
+					RE::NiAVObject* uarm = nullptr;
+					std::vector<std::pair<RE::NiAVObject*, float>> forced;
 					std::vector<RE::NiAVObject*> node, chain;  // chain: the clavicle's parent up to (not incl.) the root
 					RE::NiAVObject *root = nullptr, *cam = nullptr, *hand = nullptr;
 					RE::NiPoint3 hp, hv;  // the hand after our write, in the camera's frame (pop check)
@@ -2395,6 +2408,8 @@ namespace FlipStatsHud {
 				// bones only (Improved Camera / the walk move the nodes above), 1 none (as the game has it), 2 up to the root (zz20).
 				// '[' switches in game (corner note), Native.ini [Swap] ArmSpine.
 				int g_spine = 0;
+				Xf g_camK;  // Dec 15h: the left clavicle's parent against the camera, last seen with the weapon out and no swap
+				bool g_camKOk = false;
 				double g_sessT0 = 0.0, g_lastEquip = -10.0, g_lastAct = 0.0;
 				float g_chainMove[32]{}, g_chainTurn[32]{};  // probe: biggest per-frame change of each spine node (left chain)
 				RE::NiTransform g_chainPrev[32]{};
@@ -2507,10 +2522,18 @@ namespace FlipStatsHud {
 							m += std::format("{}{} {:.2f}/{:.1f}", i ? ", " : "", c[i]->name.c_str(), g_chainMove[i], g_chainTurn[i]);
 						logger::info("FlipArm: spine nodes, biggest move / turn in one frame meanwhile (units / deg): {}", m);
 					}
+					const bool out = a_pc->AsActorState()->GetWeaponState() == RE::WEAPON_STATE::kDrawn;
 					for (auto& p : g_p) {
 						Show(a_pc, p);
 						p.state = 0, p.obj = nullptr, p.sndObj = nullptr, p.have = false, p.follow = false;
 						p.rel.clear(), p.tabPick = false;
+						if (!out)
+							for (auto& f : p.forced) {  // Dec 15h: the weapon is away - the shrunk arm goes back to Improved Camera
+								f.first->local.scale = f.second;
+								UpdateKeepPrev(f.first);
+							}
+						p.forced.clear();
+						p.tabVis = p.tabSh = p.anchored = false;
 					}
 					g_sess = false;
 					::FlipArmShared::g_busy = false;
@@ -2705,7 +2728,7 @@ namespace FlipStatsHud {
 				}
 				double PieceMark(const Piece* a_p) { return a_p ? a_p->mark : -1.0; }
 				double PieceUp(const Piece* a_p) { return a_p && a_p->mark2 > 0.0f ? a_p->mark2 : Dur(a_p); }
-				bool TabStart(RE::PlayerCharacter*, const Piece* a_tab) {
+				bool TabStart(RE::PlayerCharacter*, const Piece* a_tab, bool a_sheathed) {
 					std::scoped_lock l(g_lock);
 					auto& p = g_p[0];
 					if (!a_tab || p.state == 1 || p.state == 2 || p.state == 6) return false;
@@ -2717,6 +2740,7 @@ namespace FlipStatsHud {
 					p.follow = false;
 					p.side = 0, p.state = 6, p.tab = a_tab, p.pos = 0.0, p.dir = 1, p.began = now;
 					p.tabPick = p.tabDown = false;
+					p.tabVis = true, p.tabSh = a_sheathed, p.anchored = false;
 					p.obj = nullptr, p.sndObj = nullptr, p.picks = 1;
 					Open(now);
 					return true;
@@ -2728,6 +2752,12 @@ namespace FlipStatsHud {
 				double TabPos() {
 					std::scoped_lock l(g_lock);
 					return g_p[0].state == 6 ? g_p[0].pos : -1.0;
+				}
+				double TabHide() {  // the left item's away moment in the Tab piece playing now (-1: none; Tab begun sheathed: 0)
+					std::scoped_lock l(g_lock);
+					const auto& p = g_p[0];
+					if (p.state != 6 || !p.tab) return -1.0;
+					return p.tabSh ? 0.0 : p.tab->mark;
 				}
 				void NextSpine() {  // '[' in game
 					g_spine = (g_spine + 1) % 3;
@@ -2742,6 +2772,8 @@ namespace FlipStatsHud {
 					a_p.root = a_root;
 					a_p.bound = a_p.side;
 					a_p.rel.clear();
+					a_p.forced.clear(), a_p.anchored = false;
+					a_p.uarm = a_root ? a_root->GetObjectByName(a_p.side ? "NPC R UpperArm [RUar]" : "NPC L UpperArm [LUar]") : nullptr;
 					a_p.node.assign(names.size(), nullptr);
 					a_p.cam = a_root ? a_root->GetObjectByName("Camera1st [Cam1]") : nullptr;
 					a_p.hand = a_root ? a_root->GetObjectByName(a_p.side ? "NPC R Hand [RHnd]" : "NPC L Hand [LHnd]") : nullptr;
@@ -2908,6 +2940,15 @@ namespace FlipStatsHud {
 							Done(a_p, a_now);
 						}
 					} else if (a_p.state == 6) {  // Tab: forward = raise, backward = lower / cancel
+						if (a_p.tabSh && a_p.tabDown && a_ws == RE::WEAPON_STATE::kDrawn) {  // Dec 15h: begun sheathed, drawn meanwhile, let go
+							a_p.tabSh = false;
+							const int r0 = Hand::Kind(a_pc->GetEquippedObject(false)), l = Hand::Kind(a_pc->GetEquippedObject(true));
+							const int r = r0 >= 1 && r0 <= 4 ? r0 : 1;
+							if (const auto* t = l >= 1 && Hand::V3(l) ? Find(0, 2, r, l, Hand::Stance(a_pc)) : nullptr) {  // the drawn item's own Tab piece, from its hand-up
+								a_p.from = a_p.shown, a_p.fadeT0 = a_now, a_p.fadeDur = 0.25;
+								a_p.tab = t, a_p.pos = PieceUp(t);
+							}
+						}
 						const double D = Dur(a_p.tab), hide = a_p.tab->mark;  // hide: the left item's away moment (-1: none)
 						const bool pick = a_p.tabPick && a_p.tabDown;  // a left pick, Tab let go: the hand heads for the hip
 						if (pick && hide >= 0.0) a_p.dir = a_p.pos > hide ? -1 : 1;
@@ -2918,6 +2959,7 @@ namespace FlipStatsHud {
 						if (pick && hide >= 0.0 && a_p.pos == hide) {  // at the hip: the pick comes up instead of the old item
 							DoEquip(a_pc, a_p, a_now, a_ws);
 							a_p.tabPick = false;
+							g_cap = true;  // the game's equip clip moves the other arm too: it is held from here on
 							a_p.hidden = a_p.obj != nullptr;  // the new model till its draw shows it; a put-away: the old one stays out of sight
 							a_p.state = 2, a_p.cur = a_p.draw, a_p.curRev = a_p.rev, a_p.curUn = a_p.un, a_p.pos = 0.0, a_p.dir = 1, a_p.began = a_now;
 							a_p.from = ours, a_p.fadeT0 = a_now, a_p.fadeDur = 0.15;
@@ -2928,12 +2970,14 @@ namespace FlipStatsHud {
 						} else if (a_p.dir < 0 && a_p.pos <= 0.0) {
 							if (pick && a_p.tabAway) {  // Tab with an empty left hand: down to the hip first, then the pick
 								a_p.tabPick = false;
+								g_cap = true;
 								a_p.state = 1, a_p.away = a_p.tabAway, a_p.pos = 0.0, a_p.dir = 1, a_p.oldKind = 0, a_p.began = a_now;
 								a_p.home = ours;
 								a_p.equipAt = EquipPos(a_p);
 								a_p.from = ours, a_p.fadeT0 = a_now, a_p.fadeDur = 0.15;
 							} else {
 								a_p.hold = ours;
+								if (a_p.tabSh) a_p.hidden = true;  // sheathed: a torch stays out of sight while the arm goes back
 								a_p.state = 4;  // Tab is over: held till the game has settled, then back to the game
 							}
 						}
@@ -2979,6 +3023,24 @@ namespace FlipStatsHud {
 						MToQ(loc.R, ours[0].q);
 						ours[0].p = loc.T;
 					}
+					if (a_p.tabVis && a_p.cam && cl && cl->parent) {  // Dec 15h: Tab's arm hangs on the camera, not on the swaying body
+						const Xf camW = Of(a_p.cam->world), parW = Of(cl->parent->world), kNow = Mul(Inv(camW), parW);
+						if (!a_p.anchored) {
+							a_p.anchored = true;
+							a_p.camK = a_p.tabSh && g_camKOk ? g_camK : kNow;  // sheathed: where the arm hangs with the weapon out
+							static int s_k = 0;
+							if (s_k++ < 12) {
+								const Xf d = Mul(Inv(g_camKOk ? g_camK : kNow), kNow);
+								float q[4];
+								MToQ(d.R, q);
+								logger::info("FlipArm: Tab arm held on the camera (weapons {}; the body's shoulder vs where it is with the weapon out: {:.1f} units, {:.0f} deg{})", a_p.tabSh ? "sheathed" : "out",
+									d.T.Length(), 2.0f * std::acos(std::min(1.0f, std::abs(q[3]))) * 57.2958f, g_camKOk ? "" : ", not seen yet");
+							}
+						}
+						const Xf loc = Mul(Inv(parW), Mul(Mul(camW, a_p.camK), Xf{ QToM(ours[0].q), ours[0].p, cl->local.scale }));
+						MToQ(loc.R, ours[0].q);
+						ours[0].p = loc.T;
+					}
 					for (std::size_t i = 0; i < (a_p.follow ? 1 : nb); ++i) {  // the older Tab's arm: the clavicle only
 						auto* n = a_p.node[i];
 						if (!n) continue;
@@ -2989,6 +3051,17 @@ namespace FlipStatsHud {
 							Mix(out, game, ours[i], a_p.w);
 							ToNode(n, out);
 						}
+					}
+					if (a_p.tabVis) {  // Dec 15h: Improved Camera shrinks the first-person arms while the weapon is not out (it shows the body's)
+						auto force = [&](RE::NiAVObject* n) {
+							if (!n || n->local.scale >= 0.01f) return;
+							bool seen = false;
+							for (auto& f : a_p.forced) seen |= f.first == n;
+							if (!seen) a_p.forced.emplace_back(n, n->local.scale);
+							n->local.scale = 1.0f;
+						};
+						for (auto* n : a_p.node) force(n);
+						force(a_p.uarm);
 					}
 					UpdateArm(a_p, cl);  // Dec 15g: the motion the upscaler / frame generation see
 					if (a_p.hand && a_p.cam) {  // what is drawn: any jump left?
@@ -3023,6 +3096,12 @@ namespace FlipStatsHud {
 					}
 					if (!Busy()) {
 						g_last = now;
+						if (ws == RE::WEAPON_STATE::kDrawn && Hand::FirstPerson()) {  // Dec 15h: where the left shoulder hangs against the camera, weapon out
+							auto& L = g_p[0];
+							L.side = 0;
+							Bind(L, a_pc->Get3D(true));
+							if (L.cam && !L.node.empty() && L.node[0] && L.node[0]->parent) g_camK = Mul(Inv(Of(L.cam->world)), Of(L.node[0]->parent->world)), g_camKOk = true;
+						}
 						return;
 					}
 					if (!ui || ui->GameIsPaused()) return;
@@ -3056,7 +3135,7 @@ namespace FlipStatsHud {
 							if (p.state == 0 && p.side == 0 && TabLeft()) {
 								p.follow = true, p.w = 1.0f, p.fadeDur = 0.0;
 								p.state = 5;
-							} else if (p.state == 0) {
+							} else if (p.state == 0 && !(p.side == 1 && g_p[0].state == 6)) {  // Dec 15h: Tab alone equips nothing - the right arm stays the game's (draw / sheathe play)
 								GamePose(p.hold, p);
 								p.shown = p.hold;
 								p.w = 1.0f, p.fadeDur = 0.0, p.follow = false;
@@ -3108,6 +3187,7 @@ namespace FlipStatsHud {
 					}
 					if (sheathe) {  // weapons going away: finish what was asked at once, the game's sheathe plays
 						for (auto& p : g_p) {
+							if (p.state == 6) continue;  // Dec 15h: Tab's hand stays up (weapons away or not)
 							if ((p.state == 1 || p.state == 2) && !p.equipped) DoEquip(a_pc, p, now, ws);
 							Show(a_pc, p);
 							if (p.state && p.state != 3) {

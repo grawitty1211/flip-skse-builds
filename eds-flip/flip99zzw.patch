@@ -1,0 +1,127 @@
+diff --git a/src/FlipFauna.cpp b/src/FlipFauna.cpp
+index f3370e3..03a9e06 100644
+--- a/src/FlipFauna.cpp
++++ b/src/FlipFauna.cpp
+@@ -89,7 +89,15 @@ namespace FlipFauna {
+ 			if (!a || a->IsDead() || a->IsPlayerTeammate() || !IsHare(a)) return;
+ 			auto* av = a->AsActorValueOwner();
+ 			if (!av) return;
+-			if (g_hareHealth > 0.0f && av->GetBaseActorValue(RE::ActorValue::kHealth) > g_hareHealth) av->SetBaseActorValue(RE::ActorValue::kHealth, g_hareHealth);
++			// Dec 15w (user: rabbits now have 125 health): aim the whole (permanent) value, not only the base
++			if (const float perm = av->GetPermanentActorValue(RE::ActorValue::kHealth); g_hareHealth > 0.0f && perm > g_hareHealth + 0.5f) {
++				const float base = av->GetBaseActorValue(RE::ActorValue::kHealth);
++				av->SetBaseActorValue(RE::ActorValue::kHealth, base - (perm - g_hareHealth));
++				static int s_logs = 0;
++				if (s_logs++ < 5)
++					logger::info("FlipFauna: {} {:08X} health base {:.0f} / whole {:.0f} -> whole {:.0f} (now {:.0f})", a->GetName(), a->GetFormID(), base, perm,
++						av->GetPermanentActorValue(RE::ActorValue::kHealth), av->GetActorValue(RE::ActorValue::kHealth));
++			}
+ 			if (g_hareSpeedMult > 0.0f && av->GetBaseActorValue(RE::ActorValue::kSpeedMult) > g_hareSpeedMult) {
+ 				av->SetBaseActorValue(RE::ActorValue::kSpeedMult, g_hareSpeedMult);
+ 				av->ModActorValue(RE::ActorValue::kCarryWeight, 0.01f);  // makes the game read the new speed
+@@ -262,6 +270,16 @@ namespace FlipFauna {
+ 				for (int k = 0; k < RE::Movement::MaxSpeeds::kTotal; ++k) sp[d][k] *= a_speed / a_scale;
+ 			}
+ 		}
++		// Dec 15w (user: rabbits are fur-only again): Real Rabbits HD's colour skins (ARMA FSSkinHare*AA) swap in textures made
++		// for the vanilla rabbit mesh; on Fluffy Rabbits' mesh the body then turns see-through. Rabbits that got such a skin
++		// (in the save) now show the mesh's own textures.
++		int swaps = 0;
++		for (RE::FormID local = 0xD67; local <= 0xD6B; ++local)
++			if (auto* f = dh->LookupForm(local, "RealRabbitsHD.esp"); f)
++				if (auto* aa = f->As<RE::TESObjectARMA>())
++					for (auto* m : { &aa->bipedModels[0], &aa->bipedModels[1], &aa->bipedModel1stPersons[0], &aa->bipedModel1stPersons[1] })
++						if (m->numAlternateTextures) m->numAlternateTextures = 0, ++swaps;
++		logger::info("FlipFauna: Real Rabbits HD skins - {} texture swaps off", swaps);
+ 		g_hareAnim = a_speed;
+ 		if (!g_hareRaces.empty() && a_speed < 0.999f) AnimHook::func = REL::Relocation<std::uintptr_t>{ RE::VTABLE_Character[0] }.write_vfunc(0x7D, AnimHook::thunk);
+ 		logger::info("FlipFauna: {} hare races x{:.2f} size, animations x{:.2f}, no running, movement x{:.2f} (forward run now {:.0f})", g_hareRaces.size(), a_scale, a_speed,
+@@ -476,6 +494,10 @@ namespace FlipBodies {
+ 		// Now BTPS asks "is script FLIP_NothingLeft attached?" (our BtpsFix answers from this set); no more renaming.
+ 		std::mutex g_hiddenLock;
+ 		std::unordered_set<RE::FormID> g_hidden;
++		// Dec 15w: BTPS's IsScriptAttached asks about the body's BASE (a leveled body has its own one); base -> hidden body,
++		// and the bases of dead bodies that are still lootable (a shared base stays selectable then)
++		std::unordered_map<RE::FormID, RE::FormID> g_hiddenBase;
++		std::unordered_set<RE::FormID> g_shownBase;
+ 		std::atomic<bool> g_shift{ false };
+ 		std::atomic<double> g_shiftAct{ -100.0 };  // Dec 15r: when Activate was pressed with Shift held
+ 		double Secs() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+@@ -540,21 +562,31 @@ namespace FlipBodies {
+ 		}
+ 		bool Hide(RE::Actor* a, bool a_hide) {  // true = newly hidden
+ 			bool added = false;
++			const auto* b = a->GetBaseObject();
++			const RE::FormID bid = b ? b->GetFormID() : 0;
+ 			{
+ 				std::lock_guard l(g_hiddenLock);
+-				if (a_hide) added = g_hidden.insert(a->GetFormID()).second;
+-				else g_hidden.erase(a->GetFormID());
++				if (a_hide) {
++					added = g_hidden.insert(a->GetFormID()).second;
++					if (bid) g_hiddenBase[bid] = a->GetFormID();
++				} else {
++					g_hidden.erase(a->GetFormID());
++					if (const auto it = g_hiddenBase.find(bid); it != g_hiddenBase.end() && it->second == a->GetFormID()) g_hiddenBase.erase(it);
++				}
+ 			}
+ 			if (g_marked.contains(a->GetFormID()) || Renamed(a)) Restore(a);  // names from older builds / saves back
+ 			return added;
+ 		}
+-		void Apply(RE::Actor* a, State a_s) {
++		bool Apply(RE::Actor* a, State a_s) {  // true = hidden
+ 			if (a_s == State::kPelts) g_pelts.insert(a->GetFormID());
+ 			else g_pelts.erase(a->GetFormID());
+-			if (Hide(a, a_s == State::kEmpty || (a_s == State::kPelts && !g_shift)) && g_logged < 30) {
++			const bool hide = a_s == State::kEmpty || (a_s == State::kPelts && !g_shift);
++			if (Hide(a, hide) && g_logged < 30) {
+ 				++g_logged;
+-				logger::info("FlipBodies: {} {:08X} - {}", a->GetName(), a->GetFormID(), a_s == State::kEmpty ? "nothing left, not selectable" : "only pelts left, Shift + F skins it");
++				logger::info("FlipBodies: {} {:08X} (base {:08X}) - {}", a->GetName(), a->GetFormID(), a->GetBaseObject() ? a->GetBaseObject()->GetFormID() : 0,
++					a_s == State::kEmpty ? "nothing left, not selectable" : "only pelts left, Shift + F skins it");
+ 			}
++			return hide;
+ 		}
+ 		void Tick() {
+ 			auto* pc = RE::PlayerCharacter::GetSingleton();
+@@ -566,14 +598,18 @@ namespace FlipBodies {
+ 				if (auto* a = r ? r->As<RE::Actor>() : nullptr; a && a != pc) seen.push_back(a);
+ 				return RE::BSContainer::ForEachResult::kContinue;
+ 			});
++			std::unordered_set<RE::FormID> shown;
+ 			for (auto* a : seen) {
+ 				if (!a->IsDead()) {
+ 					Hide(a, false);  // got up again
+ 					g_pelts.erase(a->GetFormID());
+ 					continue;
+ 				}
+-				Apply(a, Check(a));
++				if (!Apply(a, Check(a)))
++					if (const auto* b = a->GetBaseObject()) shown.insert(b->GetFormID());
+ 			}
++			std::lock_guard l(g_hiddenLock);
++			g_shownBase.swap(shown);
+ 		}
+ 		void ShiftChanged() {
+ 			for (auto id : std::vector<RE::FormID>(g_pelts.begin(), g_pelts.end()))
+@@ -592,7 +628,7 @@ namespace FlipBodies {
+ 			// pressed in the last 10 s counts as held, once
+ 			const bool shift = g_shift || Secs() - g_shiftAct < 10.0;
+ 			const auto st = Check(a);
+-			bool ok = st == State::kPelts;
++			bool ok = shift && st == State::kPelts;  // Dec 15w (user): plain F never skins - Shift first
+ 			if (!ok && shift && st == State::kNormal) {
+ 				auto* race = a->GetRace();
+ 				auto* base = a->GetActorBase();
+@@ -653,9 +689,9 @@ namespace FlipBodies {
+ 		};
+ 	}
+ 
+-	bool NothingLeft(RE::FormID a_id) {
++	bool NothingLeft(RE::FormID a_id) {  // a_id: the body, or (what BTPS asks about) its base
+ 		std::lock_guard l(g_hiddenLock);
+-		return g_hidden.contains(a_id);
++		return g_hidden.contains(a_id) || (g_hiddenBase.contains(a_id) && !g_shownBase.contains(a_id));
+ 	}
+ 
+ 	void Init() {

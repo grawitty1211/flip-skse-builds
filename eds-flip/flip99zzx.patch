@@ -1,0 +1,32 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index 6e39cbc..70c49fc 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -3174,12 +3174,15 @@ namespace FlipTools {
+ 			}
+ 			return out;
+ 		}
+-		// the one you keep: worn first, then one that was already there, then the higher level
++		// the one you keep: the HIGHEST level; worn, then one that was already there only break ties.
++		// Dec 15x (user: stuck at 1.2): it was worn > already there > level, and "already there" is guessed from the list
++		// order - the upgraded rod could be taken for the newcomer and melted into the new 1.0 one (log: +1 -> 1.2 twice)
+ 		Copy* Best(std::vector<Copy>& a_copies, RE::TESBoundObject* a_only = nullptr) {
+ 			Copy* best = nullptr;
++			const auto key = [](const Copy& c) { return std::tuple(std::lround(c.h * 20.0f), c.worn, !c.fresh); };
+ 			for (auto& c : a_copies) {
+ 				if (c.quest || (a_only && c.obj != a_only)) continue;
+-				if (!best || std::tuple(c.worn, !c.fresh, c.h) > std::tuple(best->worn, !best->fresh, best->h)) best = &c;
++				if (!best || key(c) > key(*best)) best = &c;
+ 			}
+ 			return best;
+ 		}
+@@ -3323,7 +3326,8 @@ namespace FlipTools {
+ 				if (k < 0) return Ctl::kContinue;
+ 				{
+ 					std::lock_guard l(g_lock);
+-					g_came[k].push_back({ e->baseObj, e->uniqueID, e->oldContainer });
++					for (std::int32_t i = 0; i < (std::min)(e->itemCount, 20); ++i)  // Dec 15x: a stack of 5 = 5 newcomers
++						g_came[k].push_back({ e->baseObj, e->uniqueID, e->oldContainer });
+ 				}
+ 				Queue(k);
+ 				return Ctl::kContinue;

@@ -1647,6 +1647,198 @@ namespace FlipStatsHud {
 			}
 		}
 
+		// Dec 15m (user: at the laggy spots the GPU drops to 5-20 % busy at 2625 MHz, CPU 6 %, 6-13 fps; fine looking away
+		// or at the back of a wall): something on the game's main thread holds every frame. A sampler thread stops the main
+		// thread 200 times a second for a few microseconds, notes where it is (and the calls on its stack), lets it go, and
+		// every 10 s logs the top places ("FlipProf"). Nothing is allocated or locked while the main thread is stopped.
+		namespace Prof {
+			struct MI { void* base; unsigned long size; void* entry; };
+			struct RF { unsigned long b, e, u; };
+			using OpenT = void* (*)(unsigned long, int, unsigned long);
+			using DwH = unsigned long (*)(void*);
+			using Gtc = int (*)(void*, void*);
+			using Rpm = int (*)(void*, const void*, void*, size_t, size_t*);
+			using Tid = unsigned long (*)();
+			using Epm = int (*)(void*, void**, unsigned long, unsigned long*);
+			using Gmi = int (*)(void*, void*, MI*, unsigned long);
+			using Gmn = unsigned long (*)(void*, void*, char*, unsigned long);
+			using Lfe = RF* (*)(std::uint64_t, std::uint64_t*, void*);
+			std::atomic<unsigned long> g_main{ 0 };
+			std::atomic<int> g_frames{ 0 };
+			struct Mod { std::uintptr_t b, e; std::string n; };
+
+			void Run() {
+				auto* k = REX::W32::GetModuleHandleA("kernel32.dll");
+				auto* nt = REX::W32::GetModuleHandleA("ntdll.dll");
+				if (!k || !nt) return;
+				auto K = [&](const char* s) { return reinterpret_cast<void*>(REX::W32::GetProcAddress(k, s)); };
+				auto openT = reinterpret_cast<OpenT>(K("OpenThread"));
+				auto susp = reinterpret_cast<DwH>(K("SuspendThread"));
+				auto resu = reinterpret_cast<DwH>(K("ResumeThread"));
+				auto gtc = reinterpret_cast<Gtc>(K("GetThreadContext"));
+				auto rpm = reinterpret_cast<Rpm>(K("ReadProcessMemory"));
+				auto epm = reinterpret_cast<Epm>(K("K32EnumProcessModules"));
+				auto gmi = reinterpret_cast<Gmi>(K("K32GetModuleInformation"));
+				auto gmn = reinterpret_cast<Gmn>(K("K32GetModuleBaseNameA"));
+				auto lfe = reinterpret_cast<Lfe>(REX::W32::GetProcAddress(nt, "RtlLookupFunctionEntry"));
+				if (!openT || !susp || !resu || !gtc || !rpm || !epm || !gmi || !gmn || !lfe) {
+					logger::info("FlipProf: Windows functions missing - off");
+					return;
+				}
+				std::vector<std::pair<std::uintptr_t, std::string>> waits;  // ntdll wait calls by name
+				for (const char* w : { "NtWaitForSingleObject", "NtWaitForMultipleObjects", "NtDelayExecution", "NtWaitForAlertByThreadId",
+						 "NtYieldExecution", "NtSignalAndWaitForSingleObject", "NtRemoveIoCompletion", "NtWaitForWorkViaWorkerFactory" })
+					if (auto* a = reinterpret_cast<void*>(REX::W32::GetProcAddress(nt, w))) waits.emplace_back(reinterpret_cast<std::uintptr_t>(a), w);
+				void* me = reinterpret_cast<void*>(static_cast<std::intptr_t>(-1));
+				std::vector<Mod> mods;
+				auto load = [&] {
+					static void* hm[2048];
+					unsigned long need = 0;
+					if (!epm(me, hm, sizeof(hm), &need)) return;
+					mods.clear();
+					for (unsigned i = 0; i < need / sizeof(void*) && i < 2048; ++i) {
+						MI mi{};
+						char nm[128]{};
+						if (gmi(me, hm[i], &mi, sizeof(mi)) && gmn(me, hm[i], nm, 127))
+							mods.push_back({ reinterpret_cast<std::uintptr_t>(mi.base), reinterpret_cast<std::uintptr_t>(mi.base) + mi.size, nm });
+					}
+					std::sort(mods.begin(), mods.end(), [](const Mod& a, const Mod& b) { return a.b < b.b; });
+				};
+				auto find = [&](std::uintptr_t a) -> int {
+					auto it = std::upper_bound(mods.begin(), mods.end(), a, [](std::uintptr_t v, const Mod& m) { return v < m.b; });
+					if (it == mods.begin()) return -1;
+					--it;
+					return a < it->e ? static_cast<int>(it - mods.begin()) : -1;
+				};
+				// a function's start inside its module (0 = no unwind entry)
+				auto fstart = [&](std::uintptr_t a, std::uintptr_t& base) -> std::uint64_t {
+					std::uint64_t ib = 0;
+					auto* f = lfe(a, &ib, nullptr);
+					base = static_cast<std::uintptr_t>(ib);
+					return f && ib ? f->b : 0;
+				};
+				// a stack value that a call left behind (the code just before it is a call)
+				auto isRet = [&](std::uintptr_t a, std::uint64_t& fb, int& mi) -> bool {
+					mi = find(a);
+					if (mi < 0) return false;
+					std::uintptr_t base = 0;
+					fb = fstart(a, base);
+					if (!fb || a < base + fb + 6) return false;
+					const auto* p = reinterpret_cast<const std::uint8_t*>(a);
+					if (p[-5] == 0xE8) return true;                                                    // call rel32
+					if (p[-6] == 0xFF && ((p[-5] & 0x38) == 0x10) && ((p[-5] & 0xC7) == 0x05 || (p[-5] & 0xC0) == 0x80)) return true;  // call [rip+d32] / [r+d32]
+					if (p[-3] == 0xFF && (p[-2] & 0x38) == 0x10 && (p[-2] & 0xC0) == 0x40) return true;  // call [r+d8]
+					if (p[-2] == 0xFF && (p[-1] & 0x38) == 0x10 && ((p[-1] & 0xC0) == 0xC0 || (p[-1] & 0xC0) == 0x00)) return true;  // call r / [r]
+					return false;
+				};
+				load();
+				void* h = nullptr;
+				unsigned long hid = 0;
+				alignas(16) static unsigned char ctx[1232];
+				static std::uint64_t stk[1024];  // 8 KB of the stopped stack
+				std::unordered_map<std::uint64_t, int> self, incl;
+				std::unordered_map<int, int> mself, mincl;
+				std::unordered_map<std::string, int> wself;
+				int n = 0, frames0 = g_frames.load(), logs = 0;
+				auto t0 = std::chrono::steady_clock::now(), tload = t0;
+				std::vector<std::uint64_t> seen;
+				std::vector<int> seenM;
+				seen.reserve(256);
+				seenM.reserve(64);
+				for (;;) {
+					std::this_thread::sleep_for(std::chrono::milliseconds(5));
+					const auto id = g_main.load();
+					if (!id) continue;
+					if (id != hid) {
+						h = openT(0x0002 | 0x0008 | 0x0040, 0, id);  // suspend/resume, get context, query
+						hid = id;
+					}
+					if (!h) continue;
+					std::memset(ctx, 0, sizeof(ctx));
+					*reinterpret_cast<unsigned long*>(ctx + 0x30) = 0x100001;  // CONTEXT_CONTROL
+					std::uintptr_t rip = 0, rsp = 0;
+					size_t got = 0;
+					if (susp(h) == static_cast<unsigned long>(-1)) continue;
+					if (gtc(h, ctx)) {
+						rip = static_cast<std::uintptr_t>(*reinterpret_cast<std::uint64_t*>(ctx + 0xF8));
+						rsp = static_cast<std::uintptr_t>(*reinterpret_cast<std::uint64_t*>(ctx + 0x98));
+						if (!rpm(me, reinterpret_cast<const void*>(rsp), stk, sizeof(stk), &got)) {
+							got = 0;
+							if (rpm(me, reinterpret_cast<const void*>(rsp), stk, 2048, &got)) got = 2048;
+						}
+					}
+					resu(h);
+					if (!rip) continue;
+					++n;
+					// where it is now
+					std::string wname;
+					for (auto& w : waits)
+						if (rip >= w.first && rip < w.first + 0x20) wname = w.second;
+					const int m0 = find(rip);
+					std::uintptr_t b0 = 0;
+					const std::uint64_t f0 = m0 >= 0 ? fstart(rip, b0) : 0;
+					const std::uint64_t key0 = m0 < 0 ? 0xFFFFFFFFull : (static_cast<std::uint64_t>(m0) << 32) | (f0 ? f0 : ((rip - mods[m0].b) & ~0xFFull) | 0x80000000ull);
+					++self[key0];
+					if (m0 >= 0) ++mself[m0];
+					if (!wname.empty()) ++wself[wname];
+					// the calls under way (each function / module once per sample)
+					seen.clear();
+					seenM.clear();
+					if (m0 >= 0) seenM.push_back(m0);
+					for (size_t i = 0; i < got / 8; ++i) {
+						std::uint64_t fb = 0;
+						int mi = -1;
+						if (!isRet(static_cast<std::uintptr_t>(stk[i]), fb, mi)) continue;
+						const std::uint64_t key = (static_cast<std::uint64_t>(mi) << 32) | fb;
+						if (std::find(seen.begin(), seen.end(), key) == seen.end() && seen.size() < 256) seen.push_back(key);
+						if (std::find(seenM.begin(), seenM.end(), mi) == seenM.end() && seenM.size() < 64) seenM.push_back(mi);
+					}
+					for (auto kk : seen) ++incl[kk];
+					for (auto mm : seenM) ++mincl[mm];
+					const auto now = std::chrono::steady_clock::now();
+					if (now - t0 < std::chrono::seconds(10) || n < 50) continue;
+					const double secs = std::chrono::duration<double>(now - t0).count();
+					const int fr = g_frames.load();
+					auto nm = [&](std::uint64_t kk) {
+						if (kk == 0xFFFFFFFFull) return std::string("?");
+						const auto mi = static_cast<size_t>(kk >> 32);
+						const auto off = kk & 0x7FFFFFFFull;
+						return mi < mods.size() ? std::format("{}+{:X}{}", mods[mi].n, off, (kk & 0x80000000ull) ? "~" : "") : std::string("?");
+					};
+					auto top = [&](auto& mp, int cnt, auto namer) {
+						std::vector<std::pair<int, std::remove_cvref_t<decltype(mp.begin()->first)>>> v;
+						for (auto& kv : mp) v.emplace_back(kv.second, kv.first);
+						std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.first > b.first; });
+						std::string s;
+						for (int i = 0; i < cnt && i < static_cast<int>(v.size()); ++i)
+							s += std::format("{}{} {}%", i ? ", " : "", namer(v[i].second), v[i].first * 100 / n);
+						return s;
+					};
+					auto mname = [&](int mi) { return mi >= 0 && mi < static_cast<int>(mods.size()) ? mods[mi].n : std::string("?"); };
+					logger::info("FlipProf: {:.0f} s, {} samples, {:.1f} fps | waiting: {}", secs, n, (fr - frames0) / secs, wself.empty() ? std::string("-") : top(wself, 4, [](const std::string& s) { return s; }));
+					logger::info("FlipProf: modules now: {}", top(mself, 8, mname));
+					logger::info("FlipProf: modules on the stack: {}", top(mincl, 14, mname));
+					logger::info("FlipProf: functions now: {}", top(self, 12, nm));
+					logger::info("FlipProf: functions on the stack: {}", top(incl, 24, nm));
+					self.clear(), incl.clear(), mself.clear(), mincl.clear(), wself.clear();
+					n = 0, frames0 = fr, t0 = now;
+					if (++logs % 6 == 0 && now - tload > std::chrono::seconds(55)) load(), tload = now;
+				}
+			}
+			void Tick() {
+				++g_frames;
+				static bool s_started = false;
+				if (s_started) return;
+				s_started = true;
+				auto* k = REX::W32::GetModuleHandleA("kernel32.dll");
+				auto tid = k ? reinterpret_cast<Tid>(REX::W32::GetProcAddress(k, "GetCurrentThreadId")) : nullptr;
+				if (!tid) return;
+				g_main = tid();
+				std::thread(Run).detach();
+				logger::info("FlipProf: sampling the main thread (id {})", g_main.load());
+			}
+		}
+
 		// ---- low health ----------------------------------------------------------------------------------------------
 		namespace Edge {
 			float g_low = 0.0f;     // Dec 13 (user: no red around the screen at low health): 0..1 how badly hurt
@@ -4909,6 +5101,7 @@ namespace FlipStatsHud {
 						if (H3::g_on) H3::Tick();  // Dec 12t: hand HUD v2 (thick rings + level on the healing hand, big time on the compass)
 						Swap::PrevFix::Pass(PC());  // Dec 15j: last - every first-person node's previous place = where it was drawn
 						LightDiag::Tick();  // Dec 15k: what hangs on the player (FPS near walls)
+						Prof::Tick();  // Dec 15m: where the main thread spends its time (GPU idle near walls)
 					});
 				const Proj pj = MakeProj(mv);
 				Rings(pj, rings && g_draw2D);                    // Dec 12q: the drawn / 3D sigil HUDs are off; the game's own

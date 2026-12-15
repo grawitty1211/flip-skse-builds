@@ -1610,7 +1610,6 @@ namespace FlipStatsHud {
 						return RE::BSContainer::ForEachResult::kContinue;
 					});
 					logger::info("FlipLightDiag: {} copies of art {:08X} ('{}') were stuck on you - taken off", off, art->GetFormID(), art->GetModel() ? art->GetModel() : "");
-					RE::DebugNotification(std::format("FLIP: removed {} stuck effects from you", off).c_str());
 				}
 				{  // which magic effects are on you, most first (first 4 different lists)
 					static int s_ae = 0;

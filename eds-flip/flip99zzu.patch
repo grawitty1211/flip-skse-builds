@@ -1,0 +1,45 @@
+diff --git a/src/FlipFauna.cpp b/src/FlipFauna.cpp
+index 3087dc5..4e336dd 100644
+--- a/src/FlipFauna.cpp
++++ b/src/FlipFauna.cpp
+@@ -540,6 +540,19 @@ namespace FlipBodies {
+ 		struct ActHook {
+ 			static bool thunk(RE::TESNPC* a_this, RE::TESObjectREFR* a_target, RE::TESObjectREFR* a_by, std::uint8_t a_3, RE::TESBoundObject* a_obj, std::int32_t a_n) {
+ 				if (Skin(a_target, a_by)) return true;
++				// Dec 15u: a body on the nothing-left list never opens (a selection BTPS made before the list caught up)
++				if (auto* a = a_target ? a_target->As<RE::Actor>() : nullptr; a && a->IsDead() && a_by == RE::PlayerCharacter::GetSingleton()) {
++					bool hidden = false;
++					{
++						std::lock_guard l(g_hiddenLock);
++						hidden = g_hidden.contains(a->GetFormID());
++					}
++					if (hidden) {
++						static int s_blocked = 0;
++						if (s_blocked++ < 10) logger::info("FlipBodies: {} {:08X} has nothing left - not opened", a->GetName(), a->GetFormID());
++						return true;
++					}
++				}
+ 				static int s_opened = 0;
+ 				if (auto* a = a_target ? a_target->As<RE::Actor>() : nullptr; a && a->IsDead() && a_by == RE::PlayerCharacter::GetSingleton() && s_opened < 30) {
+ 					++s_opened;
+diff --git a/src/FlipStatsHud.cpp b/src/FlipStatsHud.cpp
+index df0fe74..12ae370 100644
+--- a/src/FlipStatsHud.cpp
++++ b/src/FlipStatsHud.cpp
+@@ -1660,7 +1660,15 @@ namespace FlipStatsHud {
+ 			bool HasScript(RE::BSScript::Internal::VirtualMachine* a_vm, RE::VMHandle a_h, const RE::BSFixedString* a_name) {
+ 				if (!a_vm || !a_name) return false;
+ 				static const RE::BSFixedString s_nothingLeft("FLIP_NothingLeft");  // Dec 15t: BTPS filter "Nothing Left to Loot"
+-				if (*a_name == s_nothingLeft) return FlipBodies::NothingLeft(static_cast<RE::FormID>(a_h & 0xFFFFFFFF));
++				if (*a_name == s_nothingLeft) {
++					const bool r = FlipBodies::NothingLeft(static_cast<RE::FormID>(a_h & 0xFFFFFFFF));
++					static int s_asked = 0, s_yes = 0;  // Dec 15u: proof BTPS runs the filter (first 3 asks, first 3 hidden answers)
++					if (s_asked < 3 || (r && s_yes < 3)) {
++						++s_asked, s_yes += r;
++						logger::info("FlipBtps: BTPS asked about {:08X} - {}", static_cast<std::uint32_t>(a_h & 0xFFFFFFFF), r ? "nothing left, hidden" : "lootable");
++					}
++					return r;
++				}
+ 				RE::BSSpinLockGuard g(a_vm->attachedScriptsLock);
+ 				const auto it = a_vm->attachedScripts.find(a_h);
+ 				if (it == a_vm->attachedScripts.end()) return false;

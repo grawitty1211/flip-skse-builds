@@ -2157,30 +2157,85 @@ namespace FlipStatsHud {
 			// Dec 15g (user: zz22 buzzed even more, the Tab hand too): which "previous" transforms our updates leave - 0 the body's
 			// own previous one times where the node sat against the body last frame (default), 1 as Update leaves them (zz21b),
 			// 2 put back to what they were before our update (zz22). '[' in game switches.
+			// Dec 15j: 0 = the arms as zz23 + PrevFix over the whole first-person model (default), 1 = the arms only (zz23-26),
+			// 2 = plain updates (zz21b).
 			int g_motion = 0;
-			void UpdateKeepPrev(RE::NiAVObject* a_o) {
+			void UpdateKeepPrev(RE::NiAVObject* a_o) {  // Dec 15j: a plain update - PrevFix sets every previous transform at the frame's end
 				if (!a_o) return;
-				if (g_motion != 2) {  // 0 / 1: plain (only our own arm update differs in 0 - UpdateArm)
-					RE::NiUpdateData ud{};
-					a_o->Update(ud);
-					return;
-				}
-				static std::vector<std::pair<RE::NiAVObject*, RE::NiTransform>> s_prev;
-				static std::vector<RE::NiAVObject*> s_st;
-				s_prev.clear();
-				s_st.clear();
-				s_st.push_back(a_o);
-				while (!s_st.empty() && s_prev.size() < 4096) {
-					auto* o = s_st.back();
-					s_st.pop_back();
-					if (!o) continue;
-					s_prev.emplace_back(o, o->previousWorld);
-					if (auto* nd = o->AsNode())
-						for (auto& c : nd->GetChildren()) s_st.push_back(c.get());
-				}
 				RE::NiUpdateData ud{};
 				a_o->Update(ud);
-				for (auto& [o, t] : s_prev) o->previousWorld = t;
+			}
+			// Dec 15j (user: with frame generation "the equipment is sort of jumping and buzzing ... other things ... don't ever have
+			// these"): the game's own nodes end each frame with previous = where they were drawn the frame before. Ours did not
+			// always: item models shown again after a hide (Hand::Cull shrinks them to 0.001 and culls them - shown, they "grew" in
+			// one frame), models attached mid-swap, Improved Camera's arm shrink undone by Guard with a plain update. So after all
+			// of ours ran, every node of the first-person model gets previous = its world as drawn last frame - like the game's -
+			// and a node new, hidden, or grown / shrunk in one frame gets none (no motion). '[' mode 0 (1: arms only, 2: plain)
+			namespace PrevFix {
+				struct Last {
+					RE::NiTransform w;
+					const char* name = nullptr;
+					bool hid = false;
+				};
+				std::unordered_map<RE::NiAVObject*, Last> g_last, g_now;
+				RE::NiAVObject* g_root = nullptr;
+				double g_logAt = 0.0;
+				int g_fixed = 0, g_fresh = 0, g_lines = 0;
+				float g_big = 0.0f;
+				std::string g_bigName;
+				void Pass(RE::PlayerCharacter* a_pc) {  // main thread, the frame's last thing of ours
+					auto* cam = RE::PlayerCamera::GetSingleton();
+					auto* root = g_motion == 0 && a_pc && cam && cam->IsInFirstPerson() ? a_pc->Get3D(true) : nullptr;
+					if (root != g_root) {
+						g_last.clear();
+						g_root = root;
+					}
+					if (!root) return;
+					g_now.clear();
+					g_now.reserve(g_last.size() + 64);
+					static std::vector<std::pair<RE::NiAVObject*, bool>> st;
+					st.clear();
+					st.emplace_back(root, false);
+					while (!st.empty() && g_now.size() < 8192) {
+						auto* o = st.back().first;
+						const bool up = st.back().second;
+						st.pop_back();
+						if (!o) continue;
+						const bool hid = up || o->GetAppCulled();
+						const char* nm = o->name.c_str();
+						const auto it = g_last.find(o);
+						const bool known = it != g_last.end() && it->second.name == nm;
+						bool fresh = !known || hid || it->second.hid;
+						if (!fresh) {
+							const float s0 = it->second.w.scale, s1 = o->world.scale;
+							if (s0 < 0.5f * s1 || s1 < 0.5f * s0) fresh = true;  // grown / shrunk in one frame (a hide undone, Improved Camera's arm switch)
+						}
+						if (fresh) {
+							o->previousWorld = o->world;
+							if (known && !hid) ++g_fresh;
+						} else {
+							const float d = o->previousWorld.translate.GetDistance(it->second.w.translate);
+							if (d > 0.01f) {
+								++g_fixed;
+								if (d > g_big) g_big = d, g_bigName = nm ? nm : "";
+							}
+							o->previousWorld = it->second.w;
+						}
+						g_now[o] = Last{ o->world, nm, hid };
+						if (auto* nd = o->AsNode())
+							for (auto& c : nd->GetChildren()) st.emplace_back(c.get(), hid);
+					}
+					g_last.swap(g_now);
+					const double now = Now();
+					if (now >= g_logAt) {
+						if ((g_fixed || g_fresh) && g_lines < 80) {
+							++g_lines;
+							logger::info("FlipPrev: last 2 s - {} node-frames had a wrong previous place (biggest {:.1f} units, '{}'), {} shown / grown / attached given no motion", g_fixed, g_big, g_bigName, g_fresh);
+						}
+						g_logAt = now + 2.0, g_fixed = g_fresh = 0, g_big = 0.0f;
+						g_bigName.clear();
+					}
+				}
 			}
 			namespace Guard {
 				struct Kept {
@@ -2816,7 +2871,7 @@ namespace FlipStatsHud {
 				bool TabLeft() { return TabArm::Busy() && !TabArm::OnArm(); }  // the older Tab's layer works the left arm
 				// Dec 15g: our arm update, and the "previous" transforms the upscaler / frame generation take the motion from
 				void UpdateArm(Player& a_p, RE::NiAVObject* a_cl) {
-					if (g_motion != 0 || !a_p.root) {
+					if (g_motion == 2 || !a_p.root) {
 						UpdateKeepPrev(a_cl);
 						return;
 					}
@@ -2847,7 +2902,7 @@ namespace FlipStatsHud {
 				}
 				void NextMv() {  // '[' in game
 					g_motion = (g_motion + 1) % 3;
-					static const char* kName[3] = { "motion against the body", "motion as the game leaves it", "motion kept from before" };
+					static const char* kName[3] = { "motion fixed for the whole first-person model", "motion fixed for the arms only (zz26)", "motion as the game leaves it" };
 					RE::DebugNotification(std::format("FLIP arms: {} ({})", kName[g_motion], g_motion).c_str());
 					logger::info("FlipArm: motion mode {} - {}", g_motion, kName[g_motion]);
 				}
@@ -4737,6 +4792,7 @@ namespace FlipStatsHud {
 						SigilTick();
 						Swap::Step();  // (off unless Native.ini [Swap] Animated=true)
 						if (H3::g_on) H3::Tick();  // Dec 12t: hand HUD v2 (thick rings + level on the healing hand, big time on the compass)
+						Swap::PrevFix::Pass(PC());  // Dec 15j: last - every first-person node's previous place = where it was drawn
 					});
 				const Proj pj = MakeProj(mv);
 				Rings(pj, rings && g_draw2D);                    // Dec 12q: the drawn / 3D sigil HUDs are off; the game's own

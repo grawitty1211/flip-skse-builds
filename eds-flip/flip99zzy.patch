@@ -1,0 +1,153 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index 70c49fc..c1e0859 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -3468,6 +3468,10 @@ namespace FlipTrophy {
+ 		std::unordered_map<RE::FormID, std::int32_t> g_price;   // runtime form id -> septims each
+ 		std::vector<RE::FormID> g_pool;                          // the priced ones, in ini order
+ 		std::unordered_map<RE::FormID, std::int32_t> g_bought;  // bought and not yet sold back / used
++		// Dec 16 (user): a lesser item that sells as a trophy at a fraction of its price (Cracked Mammoth Tusk = a Mammoth
++		// Tusk at 1/5). Native.ini [TrophyParts] "0xID~Plugin = 0xMainID~Plugin, fraction"
++		std::unordered_map<RE::FormID, std::vector<std::pair<RE::FormID, float>>> g_parts;   // main -> (part, fraction)
++		std::unordered_set<RE::FormID> g_partIds;
+ 		RE::TESGlobal* g_have = nullptr;
+ 		RE::TESFaction* g_job = nullptr;
+ 		RE::ActorHandle g_last;
+@@ -3494,10 +3498,33 @@ namespace FlipTrophy {
+ 			for (auto& [o, cnt] : a_pc->GetInventoryCounts([&](RE::TESBoundObject& x) { return &x == obj; })) n += cnt;
+ 			return n;
+ 		}
+-		std::int32_t Sellable(RE::PlayerCharacter* a_pc, RE::FormID a_id) {
++		std::int32_t SellableOwn(RE::PlayerCharacter* a_pc, RE::FormID a_id) {
+ 			const auto it = g_bought.find(a_id);
+ 			return (std::max)(0, Carried(a_pc, a_id) - (it == g_bought.end() ? 0 : it->second));
+ 		}
++		std::int32_t Sellable(RE::PlayerCharacter* a_pc, RE::FormID a_id) {   // the trophy itself and its lesser parts
++			std::int32_t n = SellableOwn(a_pc, a_id);
++			if (const auto p = g_parts.find(a_id); p != g_parts.end())
++				for (auto& [part, frac] : p->second) n += SellableOwn(a_pc, part);
++			return n;
++		}
++		// all you carry (not bought) of a trophy and its parts goes; returns the gold, a_count = how many
++		std::int32_t SellAll(RE::PlayerCharacter* a_pc, RE::FormID a_id, float a_mult, std::int32_t& a_count) {
++			float gold = 0.f;
++			a_count = 0;
++			auto take = [&](RE::FormID id, float frac) {
++				const auto n = SellableOwn(a_pc, id);
++				auto* obj = RE::TESForm::LookupByID<RE::TESBoundObject>(id);
++				if (n <= 0 || !obj) return;
++				a_pc->RemoveItem(obj, n, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
++				gold += static_cast<float>(g_price[a_id]) * frac * a_mult * static_cast<float>(n);
++				a_count += n;
++			};
++			take(a_id, 1.f);
++			if (const auto p = g_parts.find(a_id); p != g_parts.end())
++				for (auto& [part, frac] : p->second) take(part, frac);
++			return static_cast<std::int32_t>(std::lround(gold));
++		}
+ 		std::string Name(RE::FormID a_id) {
+ 			auto* f = RE::TESForm::LookupByID(a_id);
+ 			return f && f->GetName() ? f->GetName() : "";
+@@ -3546,7 +3573,7 @@ namespace FlipTrophy {
+ 		public:
+ 			static Sink* Get() { static Sink s; return &s; }
+ 			Ctl ProcessEvent(const RE::TESContainerChangedEvent* e, RE::BSTEventSource<RE::TESContainerChangedEvent>*) override {
+-				if (!e || (e->newContainer != 0x14 && e->oldContainer != 0x14) || !g_price.contains(e->baseObj)) return Ctl::kContinue;
++				if (!e || (e->newContainer != 0x14 && e->oldContainer != 0x14) || (!g_price.contains(e->baseObj) && !g_partIds.contains(e->baseObj))) return Ctl::kContinue;
+ 				if (RE::UI::GetSingleton()->IsMenuOpen(RE::BarterMenu::MENU_NAME)) {
+ 					auto& b = g_bought[e->baseObj];
+ 					if (e->newContainer == 0x14) b += e->itemCount;          // bought
+@@ -3584,12 +3611,8 @@ namespace FlipTrophy {
+ 		const auto w = Wanted(npc);
+ 		std::int32_t gold = 0, total = 0, bonusN = 0;
+ 		for (std::size_t i = 0; i < w.size(); ++i) {
+-			const auto n = Sellable(pc, w[i]);
+-			auto* obj = RE::TESForm::LookupByID<RE::TESBoundObject>(w[i]);
+-			if (n <= 0 || !obj) continue;
+-			pc->RemoveItem(obj, n, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
+-			const float each = static_cast<float>(g_price[w[i]]) * (i == 0 ? g_bonus : 1.f);
+-			gold += static_cast<std::int32_t>(std::lround(each * n));
++			std::int32_t n = 0;
++			gold += SellAll(pc, w[i], i == 0 ? g_bonus : 1.f, n);
+ 			total += n;
+ 			if (i == 0) bonusN = n;
+ 		}
+@@ -3612,11 +3635,9 @@ namespace FlipTrophy {
+ 		const auto w = Wanted(npc);
+ 		if (a_slot < 0 || a_slot >= static_cast<std::int32_t>(w.size())) return 0;
+ 		const auto id = w[a_slot];
+-		const auto n = Sellable(pc, id);
+-		auto* obj = RE::TESForm::LookupByID<RE::TESBoundObject>(id);
+-		if (n <= 0 || !obj) return 0;   // the reply already said you have none
+-		pc->RemoveItem(obj, n, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
+-		const auto gold = static_cast<std::int32_t>(std::lround(static_cast<float>(g_price[id]) * n * (a_slot == 0 ? g_bonus : 1.f)));
++		if (Sellable(pc, id) <= 0) return 0;   // the reply already said you have none
++		std::int32_t n = 0;
++		const auto gold = SellAll(pc, id, a_slot == 0 ? g_bonus : 1.f, n);
+ 		RE::DebugNotification(std::format("Sold {} {}", n, Name(id)).c_str());
+ 		logger::info("FlipTrophy: sold {} {} to {} for {}", n, Name(id), npc->GetName(), gold);
+ 		SetHave(npc);
+@@ -3669,6 +3690,27 @@ namespace FlipTrophy {
+ 				g_pool.push_back(f->GetFormID());
+ 			}
+ 		}
++		CSimpleIniA::TNamesDepend parts;
++		ini.GetAllKeys("TrophyParts", parts);
++		auto form = [](std::string a_s) -> RE::TESForm* {
++			while (!a_s.empty() && (a_s.back() == ' ' || a_s.back() == '\t')) a_s.pop_back();
++			while (!a_s.empty() && (a_s.front() == ' ' || a_s.front() == '\t')) a_s.erase(a_s.begin());
++			const auto t = a_s.find('~');
++			if (t == std::string::npos) return nullptr;
++			return RE::TESDataHandler::GetSingleton()->LookupForm(static_cast<RE::FormID>(std::strtoul(a_s.substr(0, t).c_str(), nullptr, 16)), a_s.substr(t + 1));
++		};
++		for (auto& k : parts) {
++			const std::string val = ini.GetValue("TrophyParts", k.pItem, "");
++			const auto comma = val.find(',');
++			auto* part = form(k.pItem);
++			auto* main = form(val.substr(0, comma));
++			const float frac = comma == std::string::npos ? 1.f : static_cast<float>(std::atof(val.c_str() + comma + 1));
++			if (part && main && g_price.contains(main->GetFormID()) && frac > 0.f) {
++				g_parts[main->GetFormID()].emplace_back(part->GetFormID(), frac);
++				g_partIds.insert(part->GetFormID());
++			} else
++				logger::info("FlipTrophy: part '{}' = '{}' not used (part {}, main {})", k.pItem, val, part != nullptr, main != nullptr);
++		}
+ 		g_have = Lookup<RE::TESGlobal>(0x830, "FLIP - Hunting Permits.esp");
+ 		g_job = Lookup<RE::TESFaction>(0x5091D, "Skyrim.esm");
+ 		for (std::size_t i = 0; i < g_topics.size(); ++i) g_topics[i] = Lookup<RE::TESTopic>(static_cast<RE::FormID>(0x852 + i), "FLIP - Hunting Permits.esp");
+@@ -3676,7 +3718,7 @@ namespace FlipTrophy {
+ 		RE::ScriptEventSourceHolder::GetSingleton()->AddEventSink<RE::TESContainerChangedEvent>(Sink::Get());
+ 		SKSE::GetCrosshairRefEventSource()->AddEventSink(Sink::Get());
+ 		RE::UI::GetSingleton()->AddEventSink<RE::MenuOpenCloseEvent>(Sink::Get());
+-		logger::info("FlipTrophy: {} trophies priced, {} a smith, bonus x{}, list lines {}, have-global {}", g_pool.size(), g_kinds, g_bonus,
++		logger::info("FlipTrophy: {} trophies priced ({} lesser parts), {} a smith, bonus x{}, list lines {}, have-global {}", g_pool.size(), g_partIds.size(), g_kinds, g_bonus,
+ 			std::count_if(g_topics.begin(), g_topics.end(), [](auto* t) { return t != nullptr; }), g_have != nullptr);
+ 	}
+ }
+@@ -4062,6 +4104,18 @@ namespace FlipNatives {
+ 		std::int32_t SellTrophySlot(RE::StaticFunctionTag*, std::int32_t a_slot) { return FlipTrophy::SellSlot(a_slot); }
+ 		std::int32_t SellFishSlot(RE::StaticFunctionTag*, std::int32_t a_slot) { return FlipFish::SellSlot(a_slot); }
+ 		void RefreshPerkTree(RE::StaticFunctionTag*) { FlipPerkTree::RefreshStars(); }
++		// Dec 16 (user): Ore Maps - a mined-out spot stays on the world map as a faint outline; the map.swf knows it by a
++		// trailing space on the marker's name (names are not saved: WF_OreMaps sets them again on every load)
++		void OreSpent(RE::StaticFunctionTag*, RE::TESObjectREFR* a_marker, bool a_spent) {
++			auto* x = a_marker ? a_marker->extraList.GetByType<RE::ExtraMapMarker>() : nullptr;
++			auto* d = x ? x->mapData : nullptr;
++			if (!d) return;
++			std::string n = d->locationName.fullName.c_str() ? d->locationName.fullName.c_str() : "";
++			while (!n.empty() && n.back() == ' ') n.pop_back();
++			if (n.empty()) return;
++			if (a_spent) n += ' ';
++			d->locationName.fullName = n.c_str();
++		}
+ 	}
+ 	bool Register(RE::BSScript::IVirtualMachine* a_vm) {
+ 		a_vm->RegisterFunction("ToolLevel", "FLIP_Native", ToolLevel);
+@@ -4071,6 +4125,7 @@ namespace FlipNatives {
+ 		a_vm->RegisterFunction("SellTrophySlot", "FLIP_Native", SellTrophySlot);
+ 		a_vm->RegisterFunction("SellFishSlot", "FLIP_Native", SellFishSlot);
+ 		a_vm->RegisterFunction("RefreshPerkTree", "FLIP_Native", RefreshPerkTree);
++		a_vm->RegisterFunction("OreSpent", "FLIP_Native", OreSpent);
+ 		return true;
+ 	}
+ }

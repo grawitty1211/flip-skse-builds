@@ -2884,6 +2884,8 @@ namespace FlipStatsHud {
 					std::vector<Bone> fadeOff;  // Dec 15e: the old pose's offset from the new motion, taken on the fade's first frame
 					bool tabPick = false, tabDown = false;  // Dec 15g: a left pick waits for Tab's hand to come down to the hip
 					const Piece* tabAway = nullptr;  // Tab with an empty left hand: the empty hand's way to the hip
+					const Piece* holdP = nullptr;    // Dec 15o: Tab's healing hold loop while Tab stays up (kind 3)
+					double holdT = 0.0;
 					std::unordered_map<RE::NiAVObject*, Xf> rel;  // Dec 15g: each node against the body, as drawn last frame
 					// Dec 15h (user: holding Tab, then drawing the weapon "shouldn't change the left hand position or make it sway"): during
 					// Tab the left arm hangs on the camera as at its start (not on the body the draw / sheathe clips swing); tabSh: Tab began
@@ -3238,6 +3240,7 @@ namespace FlipStatsHud {
 					p.follow = false;
 					p.side = 0, p.state = 6, p.tab = a_tab, p.pos = 0.0, p.dir = 1, p.began = now;
 					p.tabPick = p.tabDown = false;
+					p.holdP = nullptr, p.holdT = 0.0;
 					p.tabVis = true, p.tabSh = a_sheathed, p.anchored = false;
 					p.obj = nullptr, p.sndObj = nullptr, p.picks = 1;
 					Open(now);
@@ -3453,7 +3456,26 @@ namespace FlipStatsHud {
 						const double before = a_p.pos;
 						a_p.pos = std::clamp(a_p.pos + a_p.dir * a_dt, 0.0, D);
 						if (pick && hide >= 0.0 && (before - hide) * (a_p.pos - hide) <= 0.0) a_p.pos = hide;
+						// Dec 15o (user: Tab held, "just a stiff hand" - it used to move like the spell): the raise ends on 24 frames of
+						// its last pose; from there, while Tab stays up, the healing hold loop (kind 3 = the old OAR 292 layer, its
+						// first frame = the raise's last) plays on, looped. Let go / a pick: back onto the raise where its last pose
+						// begins (no more 0.8 s of standing still before the hand comes down), faded from the loop's pose.
+						const double holdAt = std::max(0.0, D - 0.8);
+						const bool holding = a_p.dir > 0 && !pick;
+						if (a_p.holdP && !holding) {
+							a_p.holdP = nullptr;
+							a_p.pos = std::min(a_p.pos, holdAt);
+							a_p.from = a_p.shown, a_p.fadeT0 = a_now, a_p.fadeDur = 0.2;
+						}
 						Sample(ours, *a_p.tab, a_p.pos);
+						if (holding && a_p.pos >= holdAt) {
+							if (!a_p.holdP) a_p.holdP = Find(0, 3, 1, 0, 0), a_p.holdT = 0.0;  // one loop for every Tab (the item is away by then)
+							if (a_p.holdP) {
+								const double L = Dur(a_p.holdP);
+								a_p.holdT = L > 0.0 ? std::fmod(a_p.holdT + a_dt, L) : 0.0;
+								Sample(ours, *a_p.holdP, a_p.holdT);
+							}
+						}
 						if (pick && hide >= 0.0 && a_p.pos == hide) {  // at the hip: the pick comes up instead of the old item
 							DoEquip(a_pc, a_p, a_now, a_ws);
 							a_p.tabPick = false;

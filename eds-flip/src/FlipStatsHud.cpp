@@ -1568,11 +1568,13 @@ namespace FlipStatsHud {
 				const auto me = pc->CreateRefHandle();
 				int artMe = 0, ours = 0, artAll = 0, shMe = 0, shAll = 0, temp = 0, high = 0;
 				std::map<std::string, int> arts;
+				std::map<RE::BGSArtObject*, int> perArt;
 				pl->ForEachModelEffect([&](RE::ModelReferenceEffect* e) {
 					if (!e) return RE::BSContainer::ForEachResult::kContinue;
 					++artAll;
 					if (e->target == me && !e->finished) {
 						++artMe;
+						++perArt[e->artObject];
 						if (e->artObject == g_handArt) ++ours;
 						++arts[e->artObject ? std::format("{:08X}", e->artObject->GetFormID()) : std::string("none")];
 					}
@@ -1597,6 +1599,38 @@ namespace FlipStatsHud {
 					if (auto* l = mt->GetActiveEffectList())
 						for (auto* ae : *l)
 							if (ae) ++active;
+				// Dec 15k: the zz28 log found 47 copies of Underwater Bubbles' puff art (UnderwaterBubbles.esp ARTO 0x82A) on the player,
+				// out of the water - they never ended and came back with every save. Any art piled up 8+ times on you is taken off.
+				for (auto& kv : perArt) {
+					auto* art = kv.first;
+					if (!art || art == g_handArt || kv.second < 8) continue;
+					int off = 0;
+					pl->ForEachModelEffect([&](RE::ModelReferenceEffect* e) {
+						if (e && e->target == me && e->artObject == art && !e->finished) e->finished = true, ++off;
+						return RE::BSContainer::ForEachResult::kContinue;
+					});
+					logger::info("FlipLightDiag: {} copies of art {:08X} ('{}') were stuck on you - taken off", off, art->GetFormID(), art->GetModel() ? art->GetModel() : "");
+					RE::DebugNotification(std::format("FLIP: removed {} stuck effects from you", off).c_str());
+				}
+				{  // which magic effects are on you, most first (first 4 different lists)
+					static int s_ae = 0;
+					std::map<std::string, int> by;
+					if (auto* mt = pc->AsMagicTarget())
+						if (auto* l = mt->GetActiveEffectList())
+							for (auto* ae : *l)
+								if (auto* mg = ae ? ae->GetBaseObject() : nullptr) ++by[std::format("{:08X} {}", mg->GetFormID(), mg->GetFullName())];
+					std::vector<std::pair<int, std::string>> top;
+					for (auto& [k, v] : by) top.emplace_back(v, k);
+					std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+					std::string t;
+					for (std::size_t i = 0; i < top.size() && i < 15; ++i) t += std::format("{}{} x{}", t.empty() ? "" : ", ", top[i].second, top[i].first);
+					static std::string s_lastTop;
+					if (t != s_lastTop && s_ae < 4) {
+						++s_ae;
+						s_lastTop = t;
+						logger::info("FlipLightDiag: {} kinds of magic effect on you; most: {}", by.size(), t);
+					}
+				}
 				if (ours > 1 || (ours > 0 && !g_mine)) {  // ours left on with Tab down, or piled up
 					HandArt(false);
 					logger::info("FlipLightDiag: took {} copies of the Tab hand art off the player", ours);

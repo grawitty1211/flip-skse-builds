@@ -1,0 +1,41 @@
+diff --git a/src/FlipFauna.cpp b/src/FlipFauna.cpp
+index 8c082d4..f3c472c 100644
+--- a/src/FlipFauna.cpp
++++ b/src/FlipFauna.cpp
+@@ -24,6 +24,7 @@
+ #include <cstring>
+ #include <string>
+ #include <chrono>
++#include <format>
+ #include <string_view>
+ #include <thread>
+ #include <unordered_map>
+@@ -423,6 +424,16 @@ namespace FlipBodies {
+ 			if (auto* kf = a_o->As<RE::BGSKeywordForm>(); kf && g_knife && kf->HasKeyword(g_knife)) return true;
+ 			return false;
+ 		}
++		// Dec 15s (user: NPC bodies that show nothing can still be opened): what we count as lootable on a body
++		std::string Shown(RE::Actor* a_body) {
++			std::string s;
++			int n = 0;
++			for (auto& [obj, data] : a_body->GetInventory()) {
++				if (data.first <= 0 || Hidden(obj, data.second.get())) continue;
++				if (n++ < 10) s += std::format("{}'{}' x{} ({:08X}, type {})", s.empty() ? "" : ", ", obj->GetName(), data.first, obj->GetFormID(), static_cast<int>(obj->GetFormType()));
++			}
++			return n ? s : std::string("nothing");
++		}
+ 		enum class State { kNormal, kEmpty, kPelts };
+ 		State Check(RE::Actor* a_body) {
+ 			int shown = 0, pelts = 0;
+@@ -527,6 +538,11 @@ namespace FlipBodies {
+ 		struct ActHook {
+ 			static bool thunk(RE::TESNPC* a_this, RE::TESObjectREFR* a_target, RE::TESObjectREFR* a_by, std::uint8_t a_3, RE::TESBoundObject* a_obj, std::int32_t a_n) {
+ 				if (Skin(a_target, a_by)) return true;
++				static int s_opened = 0;
++				if (auto* a = a_target ? a_target->As<RE::Actor>() : nullptr; a && a->IsDead() && a_by == RE::PlayerCharacter::GetSingleton() && s_opened < 30) {
++					++s_opened;
++					logger::info("FlipBodies: you opened {} {:08X} (shown as '{}') - lootable by our count: {}", a->GetName(), a->GetFormID(), a->GetDisplayFullName() ? a->GetDisplayFullName() : "", Shown(a));
++				}
+ 				return func(a_this, a_target, a_by, a_3, a_obj, a_n);
+ 			}
+ 			static inline REL::Relocation<decltype(thunk)> func;

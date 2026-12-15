@@ -1,0 +1,72 @@
+diff --git a/src/FlipFauna.cpp b/src/FlipFauna.cpp
+index e947b5b..8c082d4 100644
+--- a/src/FlipFauna.cpp
++++ b/src/FlipFauna.cpp
+@@ -399,6 +399,8 @@ namespace FlipBodies {
+ 		std::unordered_map<RE::FormID, Mark> g_marked;  // bodies we renamed -> their old display name
+ 		std::unordered_set<RE::FormID> g_pelts;         // bodies whose only shown loot is pelts
+ 		std::atomic<bool> g_shift{ false };
++		std::atomic<double> g_shiftAct{ -100.0 };  // Dec 15r: when Activate was pressed with Shift held
++		double Secs() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+ 		RE::BGSListForm* g_lists[3]{};
+ 		RE::TESForm* g_meat = nullptr;
+ 		RE::BGSKeyword *g_npc = nullptr, *g_jewelry = nullptr, *g_vendorJewelry = nullptr, *g_knife = nullptr;
+@@ -501,9 +503,12 @@ namespace FlipBodies {
+ 			if (!pc || a_by != pc || !a || !a->IsDead()) return false;
+ 			// Dec 15q (user: SHO's "Pick Up Carcass" on Shift is gone - Shift now shows "Skin" on any dead animal): with Shift held
+ 			// a dead animal (not an NPC race, not unique) gives its pelts even when other loot is left on it (that stays lootable)
++			// Dec 15r: Immersive Interactions now kneels first and activates ~2 s later (Shift may be up by then): Shift + Activate
++			// pressed in the last 10 s counts as held, once
++			const bool shift = g_shift || Secs() - g_shiftAct < 10.0;
+ 			const auto st = Check(a);
+ 			bool ok = st == State::kPelts;
+-			if (!ok && g_shift && st == State::kNormal) {
++			if (!ok && shift && st == State::kNormal) {
+ 				auto* race = a->GetRace();
+ 				auto* base = a->GetActorBase();
+ 				ok = !((race && g_npc && race->HasKeyword(g_npc)) || (base && base->IsUnique()));
+@@ -513,6 +518,7 @@ namespace FlipBodies {
+ 			for (auto& [obj, data] : a->GetInventory())
+ 				if (data.first > 0 && !Hidden(obj, data.second.get()) && Pelt(obj)) take.emplace_back(obj, data.first);
+ 			if (take.empty()) return false;
++			g_shiftAct = -100.0;
+ 			for (auto& [obj, n] : take) a->RemoveItem(obj, n, RE::ITEM_REMOVE_REASON::kStoreInContainer, nullptr, pc);  // SHO hears it: fade, time, carcass
+ 			SKSE::GetTaskInterface()->AddTask([id = a->GetFormID()] { g_pelts.erase(id); });
+ 			logger::info("FlipBodies: skinned {} ({} kind(s) of pelt) without the inventory", a->GetName(), take.size());
+@@ -532,7 +538,10 @@ namespace FlipBodies {
+ 				if (!a_ev) return RE::BSEventNotifyControl::kContinue;
+ 				for (auto* ev = *a_ev; ev; ev = ev->next) {
+ 					auto* b = ev->AsButtonEvent();
+-					if (!b || b->GetDevice() != RE::INPUT_DEVICE::kKeyboard || (b->GetIDCode() != 42 && b->GetIDCode() != 54)) continue;
++					if (!b) continue;
++					if (b->IsDown() && g_shift)
++						if (auto* ue = RE::UserEvents::GetSingleton(); ue && b->QUserEvent() == ue->activate) g_shiftAct = Secs();
++					if (b->GetDevice() != RE::INPUT_DEVICE::kKeyboard || (b->GetIDCode() != 42 && b->GetIDCode() != 54)) continue;
+ 					const bool on = b->IsPressed();
+ 					if (on != g_shift.exchange(on)) SKSE::GetTaskInterface()->AddTask([] { ShiftChanged(); });
+ 				}
+diff --git a/src/FlipStatsHud.cpp b/src/FlipStatsHud.cpp
+index c86420e..451b4f5 100644
+--- a/src/FlipStatsHud.cpp
++++ b/src/FlipStatsHud.cpp
+@@ -2017,19 +2017,11 @@ namespace FlipStatsHud {
+ 				for (size_t i = 0; i < vt.size() && i < 8; ++i) st += std::format("{}type {} x{}", i ? ", " : "", vt[i].second, vt[i].first);
+ 				logger::info("FlipProf: {} references within 28 m ({} drawn, {} disabled) | kinds: {} | most: {}", n, with3D, disabled, st, s);
+ 			}
+-			void Tick() {
+-				++g_frames;
+-				Refs();
++			void Tick() {  // Dec 15r: FPS found (BTPS) - the sampler and the refs count are off, the census stays (one line)
+ 				static bool s_started = false;
+ 				if (s_started) return;
+ 				s_started = true;
+ 				BtpsFix::Census();
+-				auto* k = REX::W32::GetModuleHandleA("kernel32.dll");
+-				auto tid = k ? reinterpret_cast<Tid>(REX::W32::GetProcAddress(k, "GetCurrentThreadId")) : nullptr;
+-				if (!tid) return;
+-				g_main = tid();
+-				std::thread(Run).detach();
+-				logger::info("FlipProf: sampling the main thread (id {})", g_main.load());
+ 			}
+ 		}
+ 

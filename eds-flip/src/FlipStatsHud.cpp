@@ -1647,6 +1647,69 @@ namespace FlipStatsHud {
 			}
 		}
 
+		// Dec 15p (user: 6-30 fps near walls / shelves since Dec 14, GPU idle, fine while talking; zz32: the game's 6 job threads
+		// all inside BetterThirdPersonSelection.dll+734F0): for every object it weighs, every frame, BTPS asks "does this object
+		// carry script X?" and answers by walking the Papyrus VM's WHOLE table of attached scripts (attachedScripts: one slot
+		// per scripted object in the game) instead of looking the object up - so its cost grows with the save. Its function
+		// (BTPS +0x74E10: vm, handle, name -> bool) is sent to ours: the same answer by a hash lookup. Only this exact BTPS
+		// build (its first bytes are checked); Native.ini [Fix] BtpsScriptLookup (default 1). Census(): what fills the table.
+		namespace BtpsFix {
+			bool HasScript(RE::BSScript::Internal::VirtualMachine* a_vm, RE::VMHandle a_h, const RE::BSFixedString* a_name) {
+				if (!a_vm || !a_name) return false;
+				RE::BSSpinLockGuard g(a_vm->attachedScriptsLock);
+				const auto it = a_vm->attachedScripts.find(a_h);
+				if (it == a_vm->attachedScripts.end()) return false;
+				const auto& arr = it->second;
+				for (std::uint32_t i = 0; i < arr.size(); ++i) {
+					const auto* o = arr[i].get();
+					const auto* t = o ? o->type.get() : nullptr;
+					if (t && t->name == *a_name) return true;
+				}
+				return false;
+			}
+			bool g_on = false;
+			void Install() {
+				auto* m = REX::W32::GetModuleHandleA("BetterThirdPersonSelection.dll");
+				if (!m) return;
+				const auto at = reinterpret_cast<std::uintptr_t>(m) + 0x74E10;
+				static constexpr std::uint8_t want[] = { 0x48, 0x89, 0x54, 0x24, 0x10, 0x48, 0x83, 0xEC, 0x38, 0x48, 0x8D, 0x44, 0x24, 0x48,
+					0x4C, 0x89, 0x44, 0x24, 0x28, 0x48, 0x8D, 0x91, 0xA8, 0x93, 0x00, 0x00 };
+				if (std::memcmp(reinterpret_cast<const void*>(at), want, sizeof(want)) != 0) {
+					logger::info("FlipBtps: BetterThirdPersonSelection.dll is another build - left alone");
+					return;
+				}
+				std::uint8_t jmp[14] = { 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00 };  // jmp [rip+0] -> our HasScript
+				const auto dst = reinterpret_cast<std::uint64_t>(&HasScript);
+				std::memcpy(jmp + 6, &dst, sizeof(dst));
+				REL::safe_write(at, jmp, sizeof(jmp));
+				g_on = true;
+				logger::info("FlipBtps: BTPS's \"has script\" check now looks the object up instead of walking every attached script");
+			}
+			void Census() {  // once in game: how big the table BTPS walked is, and what fills it
+				auto* svm = RE::SkyrimVM::GetSingleton();
+				auto* vm = svm ? static_cast<RE::BSScript::Internal::VirtualMachine*>(svm->impl.get()) : nullptr;
+				if (!vm) return;
+				std::unordered_map<std::string, int> byType;
+				int n = 0, missing = 0;
+				{
+					RE::BSSpinLockGuard g(vm->attachedScriptsLock);
+					for (auto& kv : vm->attachedScripts) {
+						++n;
+						if (!RE::TESForm::LookupByID(static_cast<RE::FormID>(kv.first & 0xFFFFFFFFull))) ++missing;
+						for (std::uint32_t i = 0; i < kv.second.size(); ++i)
+							if (const auto* o = kv.second[i].get(); o && o->type) ++byType[o->type->name.c_str()];
+					}
+				}
+				std::vector<std::pair<int, std::string>> v;
+				for (auto& kv : byType) v.emplace_back(kv.second, kv.first);
+				std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.first > b.first; });
+				std::string s;
+				for (std::size_t i = 0; i < v.size() && i < 20; ++i) s += std::format("{}{} x{}", i ? ", " : "", v[i].second, v[i].first);
+				logger::info("FlipBtps: Papyrus has {} scripted objects ({} not found as forms: aliases / effects / gone){} | most attached scripts: {}", n, missing,
+					g_on ? "" : " - BTPS walks all of them for each object it weighs", s);
+			}
+		}
+
 		// Dec 15m (user: at the laggy spots the GPU drops to 5-20 % busy at 2625 MHz, CPU 6 %, 6-13 fps; fine looking away
 		// or at the back of a wall): something on the game's main thread holds every frame. A sampler thread stops the main
 		// thread 200 times a second for a few microseconds, notes where it is (and the calls on its stack), lets it go, and
@@ -1960,6 +2023,7 @@ namespace FlipStatsHud {
 				static bool s_started = false;
 				if (s_started) return;
 				s_started = true;
+				BtpsFix::Census();
 				auto* k = REX::W32::GetModuleHandleA("kernel32.dll");
 				auto tid = k ? reinterpret_cast<Tid>(REX::W32::GetProcAddress(k, "GetCurrentThreadId")) : nullptr;
 				if (!tid) return;
@@ -5417,6 +5481,7 @@ namespace FlipStatsHud {
 			Swap::Arm::g_on = ini.GetBoolValue("Swap", "ArmPlayer", true);  // Dec 14h: our own arm player
 			Swap::Arm::g_spine = std::clamp(static_cast<int>(ini.GetLongValue("Swap", "ArmSpine", 0)), 0, 2);  // Dec 15e
 		}
+		if (ini.GetBoolValue("Fix", "BtpsScriptLookup", true)) BtpsFix::Install();  // Dec 15p
 		if (!on) return;
 		auto* dh = RE::TESDataHandler::GetSingleton();
 		g_compass = dh->LookupForm(0x801, "PlainCompass.esp");

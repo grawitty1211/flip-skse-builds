@@ -1,0 +1,153 @@
+diff --git a/src/FlipFauna.cpp b/src/FlipFauna.cpp
+index 03a9e06..3182e28 100644
+--- a/src/FlipFauna.cpp
++++ b/src/FlipFauna.cpp
+@@ -19,6 +19,8 @@
+ // Also (user: rabbits can't be caught): hare / rabbit races [Fauna] HareScale (default 2) times bigger and their movement
+ // type slowed so they end at HareSpeed (default 0.4) of their old speed (an actor's scale also scales its speed).
+ #include "SimpleIni.h"
++#include <cctype>
++#include <cstdlib>
+ #include <algorithm>
+ #include <atomic>
+ #include <cstring>
+@@ -723,4 +725,138 @@ namespace FlipBodies {
+ 	}
+ }
+ 
+-void FlipFaunaInit() { FlipHunt::Init(); FlipFauna::Init(); FlipBodies::Init(); }
++// Dec 16 (user): fixed meat per kill, not random - elk 6 venison, deer 4, white-tailed deer 3, rabbits 4 legs, wolves / dogs
++// 4 canine meat, dire wolf 6, giant dire wolf 12, mammoth 72 raw meat + 6 snouts, calf 20 + 3, mudcrab 8 legs + 6 crab meat,
++// snow bear 20, bear 14, troll 12 meat + 8 troll fat, sabre cat 10, the rest by size (Native.ini [Meat]).
++// How: 1.5 s after an animal / creature (not an NPC race, not your teammate / summon) is dead, the rule whose pattern is in
++// "<base name>|<race editor id>" (lower case; the longest matching pattern wins) sets each listed item on the body to its
++// exact count (an item with alternatives "a|b": the one already on the body, else the first); every other raw food
++// (VendorItemFoodRaw) on that body is taken away. Value "skip" = leave that kind alone. Once per death (the event).
++namespace FlipMeat {
++	namespace {
++		struct Item { std::vector<RE::TESBoundObject*> alts; std::int32_t count = 0; };
++		struct Rule { std::string pat; std::vector<Item> items; };
++		std::vector<Rule> g_rules;
++		RE::BGSKeyword* g_raw = nullptr;  // VendorItemFoodRaw
++		RE::BGSKeyword* g_npc = nullptr;  // ActorTypeNPC
++		int g_logged = 0;
++
++		std::string Lower(std::string a) {
++			for (auto& c : a) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
++			return a;
++		}
++		std::string Trim(std::string a) {
++			while (!a.empty() && std::isspace(static_cast<unsigned char>(a.back()))) a.pop_back();
++			std::size_t i = 0;
++			while (i < a.size() && std::isspace(static_cast<unsigned char>(a[i]))) ++i;
++			return a.substr(i);
++		}
++		RE::TESBoundObject* ParseItem(const std::string& v) {  // 0xID~Plugin
++			const auto t = v.find('~');
++			if (t == std::string::npos) return nullptr;
++			const auto id = static_cast<RE::FormID>(std::strtoul(Trim(v.substr(0, t)).c_str(), nullptr, 16));
++			auto* f = RE::TESDataHandler::GetSingleton()->LookupForm(id, Trim(v.substr(t + 1)));
++			return f ? f->As<RE::TESBoundObject>() : nullptr;
++		}
++
++		void Apply(RE::Actor* a) {
++			if (!a || !a->IsDead() || a->IsPlayerTeammate() || a->IsCommandedActor()) return;
++			auto* race = a->GetRace();
++			if (!race || (g_npc && race->HasKeyword(g_npc))) return;
++			auto* base = a->GetActorBase();
++			const std::string name = base && base->GetName() ? base->GetName() : "";
++			const std::string key = Lower(name + "|" + (race->GetFormEditorID() ? race->GetFormEditorID() : ""));
++			const Rule* rule = nullptr;
++			for (auto& r : g_rules)
++				if (key.find(r.pat) != std::string::npos) { rule = &r; break; }
++			if (!rule || rule->items.empty()) return;
++			auto inv = a->GetInventoryCounts();
++			std::unordered_set<RE::TESBoundObject*> keep;
++			std::string said;
++			for (auto& it : rule->items) {
++				RE::TESBoundObject* pick = nullptr;
++				for (auto* o : it.alts)
++					if (auto f = inv.find(o); f != inv.end() && f->second > 0) { pick = o; break; }
++				if (!pick) pick = it.alts.front();
++				keep.insert(pick);
++				const auto f = inv.find(pick);
++				const std::int32_t have = f != inv.end() ? f->second : 0;
++				if (have < it.count) a->AddObjectToContainer(pick, nullptr, it.count - have, nullptr);
++				else if (have > it.count) a->RemoveItem(pick, have - it.count, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
++				said += std::format("{}{} {} (had {})", said.empty() ? "" : ", ", pick->GetName(), it.count, have);
++			}
++			for (auto& [o, n] : inv)
++				if (n > 0 && !keep.contains(o) && o->Is(RE::FormType::AlchemyItem))
++					if (auto* kw = o->As<RE::BGSKeywordForm>(); kw && g_raw && kw->HasKeyword(g_raw)) {
++						a->RemoveItem(o, n, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
++						said += std::format(", {} taken ({})", o->GetName(), n);
++					}
++			if (g_logged++ < 300) logger::info("FlipMeat: {} [{}] -> {}", name, rule->pat, said);
++		}
++
++		struct Sink : RE::BSTEventSink<RE::TESDeathEvent> {
++			static Sink* Get() { static Sink x; return &x; }
++			RE::BSEventNotifyControl ProcessEvent(const RE::TESDeathEvent* e, RE::BSTEventSource<RE::TESDeathEvent>*) override {
++				if (!e || !e->dead || !e->actorDying) return RE::BSEventNotifyControl::kContinue;
++				auto* a = e->actorDying->As<RE::Actor>();
++				if (!a || a->IsPlayerRef()) return RE::BSEventNotifyControl::kContinue;
++				const RE::ActorHandle h = a->GetHandle();
++				std::thread([h] {
++					std::this_thread::sleep_for(std::chrono::milliseconds(1500));  // death items in, other mods done
++					SKSE::GetTaskInterface()->AddTask([h] { if (auto p = h.get()) Apply(p.get()); });
++				}).detach();
++				return RE::BSEventNotifyControl::kContinue;
++			}
++		};
++	}
++
++	void Init() {
++		CSimpleIniA ini;
++		ini.SetUnicode();
++		ini.LoadFile("Data/SKSE/Plugins/EquipmentDurability/Native.ini");
++		CSimpleIniA::TNamesDepend keys;
++		if (!ini.GetAllKeys("Meat", keys) || !ini.GetBoolValue("Meat", "Enabled", true)) {
++			logger::info("FlipMeat: off");
++			return;
++		}
++		int bad = 0;
++		for (auto& k : keys) {
++			const std::string pat = Lower(Trim(k.pItem));
++			if (pat.empty() || pat == "enabled") continue;
++			Rule r{ pat, {} };
++			const std::string v = ini.GetValue("Meat", k.pItem, "");
++			if (Lower(Trim(v)) != "skip") {
++				std::size_t i = 0;
++				while (i <= v.size()) {
++					auto j = v.find(',', i);
++					if (j == std::string::npos) j = v.size();
++					const std::string part = Trim(v.substr(i, j - i));
++					i = j + 1;
++					if (part.empty()) continue;
++					const auto c = part.rfind(':');
++					Item it;
++					it.count = c == std::string::npos ? 1 : std::atoi(part.substr(c + 1).c_str());
++					const std::string forms = part.substr(0, c);
++					std::size_t m = 0;
++					while (m <= forms.size()) {
++						auto n = forms.find('|', m);
++						if (n == std::string::npos) n = forms.size();
++						if (auto* f = ParseItem(forms.substr(m, n - m))) it.alts.push_back(f);
++						m = n + 1;
++					}
++					if (it.alts.empty() || it.count < 0) { ++bad; continue; }
++					r.items.push_back(std::move(it));
++				}
++				if (r.items.empty()) { ++bad; continue; }
++			}
++			g_rules.push_back(std::move(r));
++		}
++		std::stable_sort(g_rules.begin(), g_rules.end(), [](const Rule& x, const Rule& y) { return x.pat.size() > y.pat.size(); });
++		g_raw = RE::TESForm::LookupByID<RE::BGSKeyword>(0xA0E56);
++		g_npc = RE::TESForm::LookupByID<RE::BGSKeyword>(0x13794);
++		RE::ScriptEventSourceHolder::GetSingleton()->AddEventSink<RE::TESDeathEvent>(Sink::Get());
++		logger::info("FlipMeat: {} kinds of animal give fixed meat ({} rules skipped: item not found)", g_rules.size(), bad);
++	}
++}
++
++void FlipFaunaInit() { FlipHunt::Init(); FlipFauna::Init(); FlipBodies::Init(); FlipMeat::Init(); }

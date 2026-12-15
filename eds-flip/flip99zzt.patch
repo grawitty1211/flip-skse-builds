@@ -1,0 +1,135 @@
+diff --git a/src/FlipFauna.cpp b/src/FlipFauna.cpp
+index f3c472c..3087dc5 100644
+--- a/src/FlipFauna.cpp
++++ b/src/FlipFauna.cpp
+@@ -25,6 +25,7 @@
+ #include <string>
+ #include <chrono>
+ #include <format>
++#include <mutex>
+ #include <string_view>
+ #include <thread>
+ #include <unordered_map>
+@@ -399,6 +400,10 @@ namespace FlipBodies {
+ 		struct Mark { bool had = false; std::string name; };
+ 		std::unordered_map<RE::FormID, Mark> g_marked;  // bodies we renamed -> their old display name
+ 		std::unordered_set<RE::FormID> g_pelts;         // bodies whose only shown loot is pelts
++		// Dec 15t: NPCs Names Distributor shows its own names, so the "FLIP Nothing Left" rename never reached BTPS on NPCs.
++		// Now BTPS asks "is script FLIP_NothingLeft attached?" (our BtpsFix answers from this set); no more renaming.
++		std::mutex g_hiddenLock;
++		std::unordered_set<RE::FormID> g_hidden;
+ 		std::atomic<bool> g_shift{ false };
+ 		std::atomic<double> g_shiftAct{ -100.0 };  // Dec 15r: when Activate was pressed with Shift held
+ 		double Secs() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+@@ -449,20 +454,11 @@ namespace FlipBodies {
+ 			if ((race && g_npc && race->HasKeyword(g_npc)) || (base && base->IsUnique())) return State::kNormal;
+ 			return State::kPelts;
+ 		}
+-		bool Renamed(RE::Actor* a) {
+-			const char* n = a->GetDisplayFullName();
++		bool Renamed(RE::Actor* a) {  // Dec 15t: our old rename itself (the display name can be NND's)
++			const auto* x = a->extraList.GetByType<RE::ExtraTextDisplayData>();
++			const char* n = x ? x->displayName.c_str() : nullptr;
+ 			return n && std::strcmp(n, kName) == 0;
+ 		}
+-		void Rename(RE::Actor* a) {
+-			if (Renamed(a)) return;
+-			Mark m;
+-			if (a->extraList.HasType(RE::ExtraDataType::kTextDisplayData)) {
+-				m.had = true;
+-				if (const char* n = a->GetDisplayFullName()) m.name = n;
+-			}
+-			g_marked[a->GetFormID()] = m;
+-			a->SetDisplayName(RE::BSFixedString(kName), true);
+-		}
+ 		void Restore(RE::Actor* a) {
+ 			if (!Renamed(a)) { g_marked.erase(a->GetFormID()); return; }
+ 			auto it = g_marked.find(a->GetFormID());
+@@ -470,11 +466,23 @@ namespace FlipBodies {
+ 			else a->extraList.RemoveByType(RE::ExtraDataType::kTextDisplayData);  // saved renamed (we don't know more): its own name
+ 			if (it != g_marked.end()) g_marked.erase(it);
+ 		}
++		bool Hide(RE::Actor* a, bool a_hide) {  // true = newly hidden
++			bool added = false;
++			{
++				std::lock_guard l(g_hiddenLock);
++				if (a_hide) added = g_hidden.insert(a->GetFormID()).second;
++				else g_hidden.erase(a->GetFormID());
++			}
++			if (g_marked.contains(a->GetFormID()) || Renamed(a)) Restore(a);  // names from older builds / saves back
++			return added;
++		}
+ 		void Apply(RE::Actor* a, State a_s) {
+ 			if (a_s == State::kPelts) g_pelts.insert(a->GetFormID());
+ 			else g_pelts.erase(a->GetFormID());
+-			if (a_s == State::kEmpty || (a_s == State::kPelts && !g_shift)) Rename(a);
+-			else Restore(a);
++			if (Hide(a, a_s == State::kEmpty || (a_s == State::kPelts && !g_shift)) && g_logged < 30) {
++				++g_logged;
++				logger::info("FlipBodies: {} {:08X} - {}", a->GetName(), a->GetFormID(), a_s == State::kEmpty ? "nothing left, not selectable" : "only pelts left, Shift + F skins it");
++			}
+ 		}
+ 		void Tick() {
+ 			auto* pc = RE::PlayerCharacter::GetSingleton();
+@@ -488,23 +496,17 @@ namespace FlipBodies {
+ 			});
+ 			for (auto* a : seen) {
+ 				if (!a->IsDead()) {
+-					if (g_marked.contains(a->GetFormID()) || Renamed(a)) Restore(a);  // got up again
++					Hide(a, false);  // got up again
+ 					g_pelts.erase(a->GetFormID());
+ 					continue;
+ 				}
+-				const auto s = Check(a);
+-				if (s != State::kNormal && g_logged < 8) {
+-					++g_logged;
+-					logger::info("FlipBodies: {} {:08X} - {}", a->GetName(), a->GetFormID(), s == State::kEmpty ? "nothing left, not selectable" : "only pelts left, Shift + F skins it");
+-				}
+-				Apply(a, s);
++				Apply(a, Check(a));
+ 			}
+ 		}
+ 		void ShiftChanged() {
+ 			for (auto id : std::vector<RE::FormID>(g_pelts.begin(), g_pelts.end()))
+ 				if (auto* a = RE::TESForm::LookupByID<RE::Actor>(id); a && a->IsDead()) {
+-					if (g_shift) Restore(a);
+-					else Rename(a);
++					Hide(a, !g_shift);
+ 				}
+ 		}
+ 		// the default activation of a body (after Immersive Interactions' kneel): pelts-only + yours -> skin instead of the menu
+@@ -566,6 +568,11 @@ namespace FlipBodies {
+ 		};
+ 	}
+ 
++	bool NothingLeft(RE::FormID a_id) {
++		std::lock_guard l(g_hiddenLock);
++		return g_hidden.contains(a_id);
++	}
++
+ 	void Init() {
+ 		CSimpleIniA ini;
+ 		ini.SetUnicode();
+diff --git a/src/FlipStatsHud.cpp b/src/FlipStatsHud.cpp
+index 451b4f5..df0fe74 100644
+--- a/src/FlipStatsHud.cpp
++++ b/src/FlipStatsHud.cpp
+@@ -67,6 +67,9 @@ void FlipAudioMuffle(float a_cutoffHz, float a_gain);
+ void FlipAudioRing(float a_level);  // FlipAudio.cpp (Dec 13: ear ringing)
+ std::vector<std::tuple<std::string, float, float, float>> FlipDiseaseBuild();  // FlipNative.cpp (Dec 13): disease build-ups - name, points, threshold, fade a game hour
+ 
++namespace FlipBodies {
++	bool NothingLeft(RE::FormID a_id);  // FlipFauna.cpp (Dec 15t): a dead body with nothing left to take
++}
+ // Dec 15: FlipNative's weapon lock lets the hotkeys through while this is set (our arm player is swapping a hand item)
+ namespace FlipArmShared {
+ 	std::atomic<bool> g_busy{ false };
+@@ -1656,6 +1659,8 @@ namespace FlipStatsHud {
+ 		namespace BtpsFix {
+ 			bool HasScript(RE::BSScript::Internal::VirtualMachine* a_vm, RE::VMHandle a_h, const RE::BSFixedString* a_name) {
+ 				if (!a_vm || !a_name) return false;
++				static const RE::BSFixedString s_nothingLeft("FLIP_NothingLeft");  // Dec 15t: BTPS filter "Nothing Left to Loot"
++				if (*a_name == s_nothingLeft) return FlipBodies::NothingLeft(static_cast<RE::FormID>(a_h & 0xFFFFFFFF));
+ 				RE::BSSpinLockGuard g(a_vm->attachedScriptsLock);
+ 				const auto it = a_vm->attachedScripts.find(a_h);
+ 				if (it == a_vm->attachedScripts.end()) return false;

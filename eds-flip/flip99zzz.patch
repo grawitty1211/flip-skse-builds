@@ -1,0 +1,81 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index c1e0859..e5c3853 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -4471,6 +4471,7 @@ namespace FlipDisease {
+ 		double g_hours = -1.0;
+ 		std::unordered_set<RE::SpellItem*> g_had;   // your diseases, a moment ago
+ 		double g_snap = 0.0;
++		bool g_ready = false;   // a snapshot taken since the last load (effects re-applied while loading aren't new)
+ 
+ 		std::string Lower(std::string s) {
+ 			for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+@@ -4529,8 +4530,8 @@ namespace FlipDisease {
+ 				const float cap = Cap(d), before = g_build[d->GetFormID()], now = before + v;
+ 				if (now >= cap) {
+ 					g_build.erase(d->GetFormID());
++					g_had.insert(d);   // first: the apply event below must see it as ours (indoor catches stay)
+ 					pc->AddSpell(d);
+-					g_had.insert(d);
+ 					RE::DebugNotification(("You've caught " + Name(d) + ".").c_str());
+ 					logger::info("FlipDisease: {} from {} ({:.0f} / {:.0f})", Name(d), race->GetFormEditorID(), now, cap);
+ 					continue;
+@@ -4556,20 +4557,33 @@ namespace FlipDisease {
+ 				SKSE::GetTaskInterface()->AddTask([h, power] { if (auto p = h.get()) OnHit(p.get(), power); });
+ 				return Ctl::kContinue;
+ 			}
++			// Dec 16 (user: Witbane after sleeping at an inn): a new disease with no attacker behind it (a script's AddSpell:
++			// sleep, water, any mod) while you're indoors is taken back too. Every new disease is logged with its source.
+ 			Ctl ProcessEvent(const RE::TESMagicEffectApplyEvent* e, RE::BSTEventSource<RE::TESMagicEffectApplyEvent>*) override {
+-				if (!e || !e->target || !e->target->IsPlayerRef() || !e->caster || e->caster->IsPlayerRef() || !e->caster->As<RE::Actor>())
+-					return Ctl::kContinue;
++				if (!e || !e->target || !e->target->IsPlayerRef()) return Ctl::kContinue;
+ 				auto it = g_byEffect.find(e->magicEffect);
+ 				if (it == g_byEffect.end()) return Ctl::kContinue;
+-				auto spells = it->second;
+-				const std::string who = e->caster->GetName() ? e->caster->GetName() : "";
+-				SKSE::GetTaskInterface()->AddTask([spells, who] {
++				const bool attacker = e->caster && !e->caster->IsPlayerRef() && e->caster->As<RE::Actor>();
++				if (!attacker && !g_ready) return Ctl::kContinue;
++				std::vector<RE::SpellItem*> spells;   // not yours at the last snapshot (checked now: the 0.5 s snapshot can't slip in)
++				for (auto* s : it->second)
++					if (!g_had.contains(s)) spells.push_back(s);
++				if (spells.empty()) return Ctl::kContinue;
++				const std::string who = attacker ? (e->caster->GetName() ? e->caster->GetName() : "?") : "no attacker";
++				SKSE::GetTaskInterface()->AddTask([spells, who, attacker] {
+ 					auto* pc = PC();
+ 					if (!pc) return;
++					auto* cell = pc->GetParentCell();
++					const bool inside = cell && cell->IsInteriorCell();
+ 					for (auto* s : spells)
+-						if (pc->HasSpell(s) && !g_had.contains(s)) {
+-							pc->RemoveSpell(s);
+-							logger::info("FlipDisease: random {} from {} taken back", Name(s), who);
++						if (pc->HasSpell(s)) {
++							if (attacker || inside) {
++								pc->RemoveSpell(s);
++								logger::info("FlipDisease: {} {} from {} taken back", attacker ? "random" : "indoor", Name(s), who);
++							} else {
++								g_had.insert(s);
++								logger::info("FlipDisease: {} came from {} (outdoors, kept)", Name(s), who);
++							}
+ 						}
+ 				});
+ 				return Ctl::kContinue;
+@@ -4638,6 +4652,7 @@ namespace FlipDisease {
+ 		g_had.clear();
+ 		for (auto* s : pc->GetActorRuntimeData().addedSpells)
+ 			if (IsDisease(s)) g_had.insert(s);
++		g_ready = true;
+ 	}
+ 
+ 	void Save(SKSE::SerializationInterface* a_intfc) {
+@@ -4659,7 +4674,7 @@ namespace FlipDisease {
+ 		}
+ 		g_hours = -1.0;   // fading counts from the moment you're back in the game
+ 	}
+-	void Revert() { g_build.clear(); g_hours = -1.0; g_had.clear(); }
++	void Revert() { g_build.clear(); g_hours = -1.0; g_had.clear(); g_ready = false; }
+ }
+ 
+ // Dec 13 (Tab page 2, FlipStatsHud.cpp): the build-ups for the HUD's disease card - name, points now (faded to this hour),

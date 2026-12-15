@@ -1995,7 +1995,7 @@ namespace FlipStatsHud {
 						const int r0 = Hand::Kind(pc->GetEquippedObject(false)), l0 = Hand::Kind(pc->GetEquippedObject(true));
 						// Dec 15i (user: sheathed, the torch / compass Tab was "pretty fast"): those stay in the hand sheathed - their own raise
 						const int r = sh ? (r0 >= 1 && r0 <= 4 ? r0 : 1) : (r0 == 0 ? 1 : r0), l = sh && l0 != 6 && l0 != 7 ? 0 : l0;
-						const auto* t = r >= 1 && r <= 4 && l >= 0 && Hand::V3(l) ? Arm::TabPiece(r, l, Hand::Stance(pc)) : nullptr;
+						const auto* t = r >= 1 && r <= 4 && l >= 0 && (Hand::V3(l) || l == 2 || l == 3) ? Arm::TabPiece(r, l, Hand::Stance(pc)) : nullptr;  // Dec 15i: left dagger / axe too
 						if (t && Arm::TabStart(pc, t, sh)) {
 							g_arm = true;
 							g_up = g_down = 6000 + 100 * r + 10 * l;
@@ -2304,7 +2304,12 @@ namespace FlipStatsHud {
 					for (const auto& kv : g_key) tabs += ((kv.first >> 1) & 7) == 2 ? 1 : 0;
 					logger::info("FlipArm: {} pieces, {} keys ({} Tab raises), {} + {} bones - each arm plays on its own", np, nk, tabs, nb[0], nb[1]);
 				}
+				// Dec 15i (user: "do the rest of the one-handed items as well"): a left dagger / war axe moves like a left sword - every
+				// left weapon's away / draw / Tab is the LEFT arm of the right weapon's dual-wield clip (handsplit_v3: only the right
+				// kind and the left group pick it), so they play the sword's pieces
+				bool LV(int k) { return Hand::V3(k) || k == 2 || k == 3; }
 				const Piece* Find(int a_side, int a_kind, int a_a, int a_item, int a_st) {
+					if (a_side == 0 && (a_item == 2 || a_item == 3)) a_item = 1;
 					const auto it = g_key.find(Key(a_side, a_kind, a_a, a_item, a_st));
 					return it != g_key.end() && it->second < static_cast<int>(g_piece.size()) && g_piece[it->second].n > 0 ? &g_piece[it->second] : nullptr;
 				}
@@ -2670,14 +2675,14 @@ namespace FlipStatsHud {
 						auto& p = g_p[0];
 						if (p.state == 6) return false;  // Tab has the left arm
 						const int rr = r == 0 ? 1 : r;  // right hand empty: the sword set's left arm
-						if (nw < 1 || !Hand::V3(nw) || rr < 1 || rr > 4) return false;
+						if (nw < 1 || !LV(nw) || rr < 1 || rr > 4) return false;
 						const auto* dr = Find(0, 1, rr, nw, st);
 						if (!dr) return false;
 						if (p.state == 1 || p.state == 2) {
 							Again(a_pc, p, dr, false, a_obj, a_e.extraDataList, a_e.equipSlot, cnt, a_e.playEquipSounds, false, 5000 + 100 * rr + 10 * p.oldKind + nw);
 							return true;
 						}
-						const auto* aw = Hand::V3(l) ? Find(0, 0, rr, l, st) : nullptr;
+						const auto* aw = LV(l) ? Find(0, 0, rr, l, st) : nullptr;
 						if (!aw) return false;
 						Start(a_pc, p, 0, aw, dr, false, a_obj, a_e.extraDataList, a_e.equipSlot, cnt, a_e.playEquipSounds, false, l, 5000 + 100 * rr + 10 * l + nw);
 						return true;
@@ -2711,7 +2716,7 @@ namespace FlipStatsHud {
 						return true;
 					}
 					const Piece* aw = nullptr;
-					if (a_left && l >= 1 && Hand::V3(l) && rr >= 1 && rr <= 4) aw = Find(0, 0, rr, l, st);
+					if (a_left && l >= 1 && LV(l) && rr >= 1 && rr <= 4) aw = Find(0, 0, rr, l, st);
 					else if (!a_left && r >= 1 && r <= 4 && l >= 0) aw = Find(1, 0, g, r, st);
 					if (!aw) return false;
 					Start(a_pc, p, a_left ? 0 : 1, aw, up, up != nullptr, a_obj, nullptr, Slot(a_left), 1, true, true, a_left ? l : r, a_left ? 5000 + 100 * rr + 10 * l : 4000 + 100 * g + 10 * r);
@@ -2858,7 +2863,7 @@ namespace FlipStatsHud {
 					const Piece* dr = nullptr;
 					if (a_un) dr = Find(0, 0, rr, 0, st);  // empty left hand idle -> hip, played backwards
 					else {
-						if (nw < 1 || !Hand::V3(nw)) return false;
+						if (nw < 1 || !LV(nw)) return false;
 						dr = Find(0, 1, rr, nw, st);
 						if (!dr) return false;
 					}
@@ -2945,7 +2950,7 @@ namespace FlipStatsHud {
 							a_p.tabSh = false;
 							const int r0 = Hand::Kind(a_pc->GetEquippedObject(false)), l = Hand::Kind(a_pc->GetEquippedObject(true));
 							const int r = r0 >= 1 && r0 <= 4 ? r0 : 1;
-							if (const auto* t = l >= 1 && Hand::V3(l) ? Find(0, 2, r, l, Hand::Stance(a_pc)) : nullptr; t && t != a_p.tab) {  // the drawn item's own Tab piece, from its hand-up
+							if (const auto* t = l >= 1 && LV(l) ? Find(0, 2, r, l, Hand::Stance(a_pc)) : nullptr; t && t != a_p.tab) {  // the drawn item's own Tab piece, from its hand-up
 								a_p.from = a_p.shown, a_p.fadeT0 = a_now, a_p.fadeDur = 0.25;
 								a_p.tab = t, a_p.pos = PieceUp(t);
 							}

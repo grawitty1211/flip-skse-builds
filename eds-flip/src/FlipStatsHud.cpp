@@ -2780,7 +2780,7 @@ namespace FlipStatsHud {
 					if (a_root)
 						for (std::size_t i = 0; i < names.size(); ++i) a_p.node[i] = a_root->GetObjectByName(names[i]);
 					a_p.chain.clear();
-					if (a_root && a_p.node[0])
+					if (a_root && !a_p.node.empty() && a_p.node[0])  // Dec 15i: no pose file read yet = no bones (zz24 crashed here on load)
 						for (RE::NiAVObject* n = a_p.node[0]->parent; n && n != a_root && a_p.chain.size() < 32; n = n->parent) a_p.chain.push_back(n);
 				}
 				int SpineN(const Player& a_p) {  // how many nodes above the clavicle the kept spine covers
@@ -3096,7 +3096,7 @@ namespace FlipStatsHud {
 					}
 					if (!Busy()) {
 						g_last = now;
-						if (ws == RE::WEAPON_STATE::kDrawn && Hand::FirstPerson()) {  // Dec 15h: where the left shoulder hangs against the camera, weapon out
+						if (ws == RE::WEAPON_STATE::kDrawn && Hand::FirstPerson() && g_loaded && !g_bone[0].empty()) {  // Dec 15h: where the left shoulder hangs against the camera, weapon out
 							auto& L = g_p[0];
 							L.side = 0;
 							Bind(L, a_pc->Get3D(true));
@@ -3121,7 +3121,7 @@ namespace FlipStatsHud {
 					const bool sheathe = ws == RE::WEAPON_STATE::kWantToSheathe || ws == RE::WEAPON_STATE::kSheathing || ws == RE::WEAPON_STATE::kSheathed;
 					bool stuck = false;
 					for (auto& p : g_p) stuck |= (p.state == 1 || p.state == 2) && now - p.began > 12.0;
-					if (!root || !g_p[0].node[0] || !g_p[1].node[0] || !g_p[0].cam || !Hand::FirstPerson() || stuck) {  // no arms to move (view changed) / stuck: do what was asked, stop
+					if (!root || g_p[0].node.empty() || g_p[1].node.empty() || !g_p[0].node[0] || !g_p[1].node[0] || !g_p[0].cam || !Hand::FirstPerson() || stuck) {  // no arms to move (view changed) / stuck: do what was asked, stop
 						for (auto& p : g_p)
 							if ((p.state == 1 || p.state == 2) && !p.equipped) DoEquip(a_pc, p, now, ws);
 						End(a_pc, now);

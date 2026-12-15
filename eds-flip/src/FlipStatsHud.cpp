@@ -1650,10 +1650,14 @@ namespace FlipStatsHud {
 		// Dec 15m (user: at the laggy spots the GPU drops to 5-20 % busy at 2625 MHz, CPU 6 %, 6-13 fps; fine looking away
 		// or at the back of a wall): something on the game's main thread holds every frame. A sampler thread stops the main
 		// thread 200 times a second for a few microseconds, notes where it is (and the calls on its stack), lets it go, and
-		// every 10 s logs the top places ("FlipProf"). Nothing is allocated or locked while the main thread is stopped.
+		// every 10 s logs the top places ("FlipProf"). Nothing is allocated or locked while a thread is stopped.
+		// Dec 15n (zz31: the game thread waits 85 % of each frame, also when fast; talking to a guard there = full speed):
+		// every 10 s also each thread's CPU time (which thread works while the game thread waits), the 3 busiest threads are
+		// sampled the same way, and the references within 28 m of you are counted by kind.
 		namespace Prof {
 			struct MI { void* base; unsigned long size; void* entry; };
 			struct RF { unsigned long b, e, u; };
+			struct TE { unsigned long size, usage, tid, pid; long base, delta; unsigned long flags; };
 			using OpenT = void* (*)(unsigned long, int, unsigned long);
 			using DwH = unsigned long (*)(void*);
 			using Gtc = int (*)(void*, void*);
@@ -1663,9 +1667,22 @@ namespace FlipStatsHud {
 			using Gmi = int (*)(void*, void*, MI*, unsigned long);
 			using Gmn = unsigned long (*)(void*, void*, char*, unsigned long);
 			using Lfe = RF* (*)(std::uint64_t, std::uint64_t*, void*);
+			using Snap = void* (*)(unsigned long, unsigned long);
+			using T32 = int (*)(void*, TE*);
+			using Close = int (*)(void*);
+			using Gtt = int (*)(void*, std::uint64_t*, std::uint64_t*, std::uint64_t*, std::uint64_t*);
+			using Nqit = long (*)(void*, int, void*, unsigned long, unsigned long*);
 			std::atomic<unsigned long> g_main{ 0 };
 			std::atomic<int> g_frames{ 0 };
 			struct Mod { std::uintptr_t b, e; std::string n; };
+			struct Stats {
+				std::unordered_map<std::uint64_t, int> self, incl;
+				std::unordered_map<int, int> mself, mincl;
+				std::unordered_map<std::string, int> wself;
+				int n = 0;
+				void clear() { self.clear(), incl.clear(), mself.clear(), mincl.clear(), wself.clear(), n = 0; }
+			};
+			struct Thr { void* h = nullptr; std::uintptr_t start = 0; std::uint64_t cpu = 0; double pct = 0; bool alive = false; };
 
 			void Run() {
 				auto* k = REX::W32::GetModuleHandleA("kernel32.dll");
@@ -1680,11 +1697,20 @@ namespace FlipStatsHud {
 				auto epm = reinterpret_cast<Epm>(K("K32EnumProcessModules"));
 				auto gmi = reinterpret_cast<Gmi>(K("K32GetModuleInformation"));
 				auto gmn = reinterpret_cast<Gmn>(K("K32GetModuleBaseNameA"));
+				auto snap = reinterpret_cast<Snap>(K("CreateToolhelp32Snapshot"));
+				auto t32f = reinterpret_cast<T32>(K("Thread32First"));
+				auto t32n = reinterpret_cast<T32>(K("Thread32Next"));
+				auto closeH = reinterpret_cast<Close>(K("CloseHandle"));
+				auto gtt = reinterpret_cast<Gtt>(K("GetThreadTimes"));
+				auto pidF = reinterpret_cast<Tid>(K("GetCurrentProcessId"));
+				auto tidF = reinterpret_cast<Tid>(K("GetCurrentThreadId"));
 				auto lfe = reinterpret_cast<Lfe>(REX::W32::GetProcAddress(nt, "RtlLookupFunctionEntry"));
-				if (!openT || !susp || !resu || !gtc || !rpm || !epm || !gmi || !gmn || !lfe) {
+				auto nqit = reinterpret_cast<Nqit>(REX::W32::GetProcAddress(nt, "NtQueryInformationThread"));
+				if (!openT || !susp || !resu || !gtc || !rpm || !epm || !gmi || !gmn || !lfe || !snap || !t32f || !t32n || !closeH || !gtt || !pidF || !tidF || !nqit) {
 					logger::info("FlipProf: Windows functions missing - off");
 					return;
 				}
+				const unsigned long myPid = pidF(), myTid = tidF();
 				std::vector<std::pair<std::uintptr_t, std::string>> waits;  // ntdll wait calls by name
 				for (const char* w : { "NtWaitForSingleObject", "NtWaitForMultipleObjects", "NtDelayExecution", "NtWaitForAlertByThreadId",
 						 "NtYieldExecution", "NtSignalAndWaitForSingleObject", "NtRemoveIoCompletion", "NtWaitForWorkViaWorkerFactory" })
@@ -1710,6 +1736,10 @@ namespace FlipStatsHud {
 					--it;
 					return a < it->e ? static_cast<int>(it - mods.begin()) : -1;
 				};
+				auto where = [&](std::uintptr_t a) {
+					const int m = find(a);
+					return m < 0 ? std::format("{:X}", a) : std::format("{}+{:X}", mods[m].n, a - mods[m].b);
+				};
 				// a function's start inside its module (0 = no unwind entry)
 				auto fstart = [&](std::uintptr_t a, std::uintptr_t& base) -> std::uint64_t {
 					std::uint64_t ib = 0;
@@ -1732,33 +1762,19 @@ namespace FlipStatsHud {
 					return false;
 				};
 				load();
-				void* h = nullptr;
-				unsigned long hid = 0;
 				alignas(16) static unsigned char ctx[1232];
 				static std::uint64_t stk[1024];  // 8 KB of the stopped stack
-				std::unordered_map<std::uint64_t, int> self, incl;
-				std::unordered_map<int, int> mself, mincl;
-				std::unordered_map<std::string, int> wself;
-				int n = 0, frames0 = g_frames.load(), logs = 0;
-				auto t0 = std::chrono::steady_clock::now(), tload = t0;
 				std::vector<std::uint64_t> seen;
 				std::vector<int> seenM;
 				seen.reserve(256);
 				seenM.reserve(64);
-				for (;;) {
-					std::this_thread::sleep_for(std::chrono::milliseconds(5));
-					const auto id = g_main.load();
-					if (!id) continue;
-					if (id != hid) {
-						h = openT(0x0002 | 0x0008 | 0x0040, 0, id);  // suspend/resume, get context, query
-						hid = id;
-					}
-					if (!h) continue;
+				// stop one thread, note where it is, let it go, count it
+				auto sample = [&](void* h, Stats& st) {
 					std::memset(ctx, 0, sizeof(ctx));
 					*reinterpret_cast<unsigned long*>(ctx + 0x30) = 0x100001;  // CONTEXT_CONTROL
 					std::uintptr_t rip = 0, rsp = 0;
 					size_t got = 0;
-					if (susp(h) == static_cast<unsigned long>(-1)) continue;
+					if (susp(h) == static_cast<unsigned long>(-1)) return;
 					if (gtc(h, ctx)) {
 						rip = static_cast<std::uintptr_t>(*reinterpret_cast<std::uint64_t*>(ctx + 0xF8));
 						rsp = static_cast<std::uintptr_t>(*reinterpret_cast<std::uint64_t*>(ctx + 0x98));
@@ -1768,9 +1784,8 @@ namespace FlipStatsHud {
 						}
 					}
 					resu(h);
-					if (!rip) continue;
-					++n;
-					// where it is now
+					if (!rip) return;
+					++st.n;
 					std::string wname;
 					for (auto& w : waits)
 						if (rip >= w.first && rip < w.first + 0x20) wname = w.second;
@@ -1778,10 +1793,9 @@ namespace FlipStatsHud {
 					std::uintptr_t b0 = 0;
 					const std::uint64_t f0 = m0 >= 0 ? fstart(rip, b0) : 0;
 					const std::uint64_t key0 = m0 < 0 ? 0xFFFFFFFFull : (static_cast<std::uint64_t>(m0) << 32) | (f0 ? f0 : ((rip - mods[m0].b) & ~0xFFull) | 0x80000000ull);
-					++self[key0];
-					if (m0 >= 0) ++mself[m0];
-					if (!wname.empty()) ++wself[wname];
-					// the calls under way (each function / module once per sample)
+					++st.self[key0];
+					if (m0 >= 0) ++st.mself[m0];
+					if (!wname.empty()) ++st.wself[wname];
 					seen.clear();
 					seenM.clear();
 					if (m0 >= 0) seenM.push_back(m0);
@@ -1793,40 +1807,156 @@ namespace FlipStatsHud {
 						if (std::find(seen.begin(), seen.end(), key) == seen.end() && seen.size() < 256) seen.push_back(key);
 						if (std::find(seenM.begin(), seenM.end(), mi) == seenM.end() && seenM.size() < 64) seenM.push_back(mi);
 					}
-					for (auto kk : seen) ++incl[kk];
-					for (auto mm : seenM) ++mincl[mm];
+					for (auto kk : seen) ++st.incl[kk];
+					for (auto mm : seenM) ++st.mincl[mm];
+				};
+				auto nm = [&](std::uint64_t kk) {
+					if (kk == 0xFFFFFFFFull) return std::string("?");
+					const auto mi = static_cast<size_t>(kk >> 32);
+					const auto off = kk & 0x7FFFFFFFull;
+					return mi < mods.size() ? std::format("{}+{:X}{}", mods[mi].n, off, (kk & 0x80000000ull) ? "~" : "") : std::string("?");
+				};
+				auto top = [&](auto& mp, int cnt, int n, auto namer) {
+					std::vector<std::pair<int, std::remove_cvref_t<decltype(mp.begin()->first)>>> v;
+					for (auto& kv : mp) v.emplace_back(kv.second, kv.first);
+					std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.first > b.first; });
+					std::string s;
+					for (int i = 0; i < cnt && i < static_cast<int>(v.size()); ++i)
+						s += std::format("{}{} {}%", i ? ", " : "", namer(v[i].second), v[i].first * 100 / std::max(n, 1));
+					return s;
+				};
+				auto mname = [&](int mi) { return mi >= 0 && mi < static_cast<int>(mods.size()) ? mods[mi].n : std::string("?"); };
+				auto wn = [](const std::string& s) { return s; };
+				// every thread of the game: handle, start address, CPU time
+				std::unordered_map<unsigned long, Thr> thr;
+				auto scan = [&] {
+					for (auto& kv : thr) kv.second.alive = false;
+					void* s = snap(0x4, 0);  // TH32CS_SNAPTHREAD
+					if (!s || s == reinterpret_cast<void*>(static_cast<std::intptr_t>(-1))) return;
+					TE te{};
+					te.size = sizeof(TE);
+					for (int ok = t32f(s, &te); ok; ok = t32n(s, &te)) {
+						if (te.pid != myPid || te.tid == myTid) continue;
+						auto& t = thr[te.tid];
+						t.alive = true;
+						if (!t.h) {
+							t.h = openT(0x0002 | 0x0008 | 0x0040 | 0x0800, 0, te.tid);
+							std::uint64_t sa = 0;
+							if (t.h && nqit(t.h, 9, &sa, sizeof(sa), nullptr) == 0) t.start = static_cast<std::uintptr_t>(sa);  // ThreadQuerySetWin32StartAddress
+						}
+						te.size = sizeof(TE);
+					}
+					closeH(s);
+					std::erase_if(thr, [&](auto& kv) {
+						if (kv.second.alive) return false;
+						if (kv.second.h) closeH(kv.second.h);
+						return true;
+					});
+				};
+				auto cpuOf = [&](Thr& t) -> std::uint64_t {
+					std::uint64_t c = 0, x = 0, kt = 0, ut = 0;
+					return t.h && gtt(t.h, &c, &x, &kt, &ut) ? kt + ut : t.cpu;
+				};
+				scan();
+				for (auto& kv : thr) kv.second.cpu = cpuOf(kv.second);
+				void* hMain = nullptr;
+				unsigned long hid = 0;
+				Stats mainSt;
+				std::vector<std::pair<unsigned long, Stats>> hot;  // the busiest threads of the last 10 s, sampled now
+				int frames0 = g_frames.load(), logs = 0, tick = 0;
+				auto t0 = std::chrono::steady_clock::now(), tload = t0;
+				for (;;) {
+					std::this_thread::sleep_for(std::chrono::milliseconds(5));
+					const auto id = g_main.load();
+					if (!id) continue;
+					if (id != hid) {
+						hMain = openT(0x0002 | 0x0008 | 0x0040, 0, id);  // suspend/resume, get context, query
+						hid = id;
+					}
+					if (hMain) sample(hMain, mainSt);
+					if (!hot.empty()) {
+						auto& hs = hot[static_cast<size_t>(tick++) % hot.size()];
+						if (auto it = thr.find(hs.first); it != thr.end() && it->second.h) sample(it->second.h, hs.second);
+					}
 					const auto now = std::chrono::steady_clock::now();
-					if (now - t0 < std::chrono::seconds(10) || n < 50) continue;
+					if (now - t0 < std::chrono::seconds(10) || mainSt.n < 50) continue;
 					const double secs = std::chrono::duration<double>(now - t0).count();
 					const int fr = g_frames.load();
-					auto nm = [&](std::uint64_t kk) {
-						if (kk == 0xFFFFFFFFull) return std::string("?");
-						const auto mi = static_cast<size_t>(kk >> 32);
-						const auto off = kk & 0x7FFFFFFFull;
-						return mi < mods.size() ? std::format("{}+{:X}{}", mods[mi].n, off, (kk & 0x80000000ull) ? "~" : "") : std::string("?");
+					auto tname = [&](unsigned long tid) {
+						auto it = thr.find(tid);
+						return std::format("{}{}({})", tid == id ? "GAME " : "", tid, it != thr.end() ? where(it->second.start) : std::string("?"));
 					};
-					auto top = [&](auto& mp, int cnt, auto namer) {
-						std::vector<std::pair<int, std::remove_cvref_t<decltype(mp.begin()->first)>>> v;
-						for (auto& kv : mp) v.emplace_back(kv.second, kv.first);
-						std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.first > b.first; });
-						std::string s;
-						for (int i = 0; i < cnt && i < static_cast<int>(v.size()); ++i)
-							s += std::format("{}{} {}%", i ? ", " : "", namer(v[i].second), v[i].first * 100 / n);
-						return s;
-					};
-					auto mname = [&](int mi) { return mi >= 0 && mi < static_cast<int>(mods.size()) ? mods[mi].n : std::string("?"); };
-					logger::info("FlipProf: {:.0f} s, {} samples, {:.1f} fps | waiting: {}", secs, n, (fr - frames0) / secs, wself.empty() ? std::string("-") : top(wself, 4, [](const std::string& s) { return s; }));
-					logger::info("FlipProf: modules now: {}", top(mself, 8, mname));
-					logger::info("FlipProf: modules on the stack: {}", top(mincl, 14, mname));
-					logger::info("FlipProf: functions now: {}", top(self, 12, nm));
-					logger::info("FlipProf: functions on the stack: {}", top(incl, 24, nm));
-					self.clear(), incl.clear(), mself.clear(), mincl.clear(), wself.clear();
-					n = 0, frames0 = fr, t0 = now;
+					// CPU per thread over the window
+					scan();
+					std::vector<std::pair<double, unsigned long>> busy;
+					for (auto& kv : thr) {
+						const auto c = cpuOf(kv.second);
+						kv.second.pct = (c >= kv.second.cpu ? static_cast<double>(c - kv.second.cpu) : 0.0) / (secs * 1e7) * 100.0;
+						kv.second.cpu = c;
+						busy.emplace_back(kv.second.pct, kv.first);
+					}
+					std::sort(busy.begin(), busy.end(), [](auto& a, auto& b) { return a.first > b.first; });
+					std::string bs;
+					double all = 0;
+					for (auto& b : busy) all += b.first;
+					for (size_t i = 0; i < busy.size() && i < 12; ++i) bs += std::format("{}{} {:.0f}%", i ? ", " : "", tname(busy[i].second), busy[i].first);
+					logger::info("FlipProf: {:.0f} s, {:.1f} fps, {} threads, all CPU {:.0f}% of one core | busiest: {}", secs, (fr - frames0) / secs, thr.size(), all, bs);
+					logger::info("FlipProf: GAME thread {} samples, waiting: {} | now: {} | on the stack: {}", mainSt.n, mainSt.wself.empty() ? std::string("-") : top(mainSt.wself, 3, mainSt.n, wn), top(mainSt.self, 6, mainSt.n, nm), top(mainSt.incl, 14, mainSt.n, nm));
+					for (auto& hs : hot)
+						if (hs.second.n >= 10)
+							logger::info("FlipProf: thread {} {} samples, waiting: {} | modules now: {} | now: {} | modules on the stack: {} | on the stack: {}", tname(hs.first), hs.second.n,
+								hs.second.wself.empty() ? std::string("-") : top(hs.second.wself, 3, hs.second.n, wn), top(hs.second.mself, 5, hs.second.n, mname), top(hs.second.self, 8, hs.second.n, nm),
+								top(hs.second.mincl, 10, hs.second.n, mname), top(hs.second.incl, 16, hs.second.n, nm));
+					// next window: the 3 busiest other threads
+					hot.clear();
+					for (auto& b : busy) {
+						if (b.second == id || b.first < 5.0) continue;
+						hot.emplace_back(b.second, Stats{});
+						if (hot.size() >= 3) break;
+					}
+					mainSt.clear();
+					frames0 = fr, t0 = now;
 					if (++logs % 6 == 0 && now - tload > std::chrono::seconds(55)) load(), tload = now;
 				}
 			}
+			// references within 28 m of you by kind, every 10 s (main thread)
+			void Refs() {
+				static double s_next = 0.0;
+				const double t = Now();
+				if (t < s_next) return;
+				s_next = t + 10.0;
+				auto* pc = RE::PlayerCharacter::GetSingleton();
+				auto* tes = RE::TES::GetSingleton();
+				if (!pc || !tes || !pc->Is3DLoaded()) return;
+				int n = 0, with3D = 0, disabled = 0;
+				std::unordered_map<RE::FormID, int> byBase;
+				std::unordered_map<int, int> byType;
+				tes->ForEachReferenceInRange(pc, 2000.f, [&](RE::TESObjectREFR* r) {
+					if (!r) return RE::BSContainer::ForEachResult::kContinue;
+					++n;
+					if (r->Get3D()) ++with3D;
+					if (r->IsDisabled()) ++disabled;
+					if (auto* b = r->GetBaseObject()) ++byBase[b->GetFormID()], ++byType[static_cast<int>(b->GetFormType())];
+					return RE::BSContainer::ForEachResult::kContinue;
+				});
+				std::vector<std::pair<int, RE::FormID>> v;
+				for (auto& kv : byBase) v.emplace_back(kv.second, kv.first);
+				std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.first > b.first; });
+				std::string s;
+				for (size_t i = 0; i < v.size() && i < 10; ++i) {
+					auto* f = RE::TESForm::LookupByID(v[i].second);
+					s += std::format("{}{:08X} '{}' x{}", i ? ", " : "", v[i].second, f ? f->GetName() : "", v[i].first);
+				}
+				std::vector<std::pair<int, int>> vt;
+				for (auto& kv : byType) vt.emplace_back(kv.second, kv.first);
+				std::sort(vt.begin(), vt.end(), [](auto& a, auto& b) { return a.first > b.first; });
+				std::string st;
+				for (size_t i = 0; i < vt.size() && i < 8; ++i) st += std::format("{}type {} x{}", i ? ", " : "", vt[i].second, vt[i].first);
+				logger::info("FlipProf: {} references within 28 m ({} drawn, {} disabled) | kinds: {} | most: {}", n, with3D, disabled, st, s);
+			}
 			void Tick() {
 				++g_frames;
+				Refs();
 				static bool s_started = false;
 				if (s_started) return;
 				s_started = true;

@@ -55,6 +55,7 @@
 #include <unordered_map>
 #include <numbers>
 #include <string>
+#include <map>
 #include <thread>
 #include <tuple>
 #include <utility>
@@ -1530,6 +1531,87 @@ namespace FlipStatsHud {
 			double Open() { return g_mine && !g_closing && g_eqAt >= 0.0 ? Now() - g_eqAt - kDrawDone : -1.0; }  // seconds since the HUD began opening
 			double Closing() { return g_closing ? Now() - g_closeAt : -1.0; }
 			bool Shown() { return (g_mine && g_eqAt >= 0.0 && Now() - g_eqAt >= kDrawDone && (Swap::TabArm::Active() || PC()->GetEquippedObject(true) == RingItem())) || g_closing; }
+		}
+		// Dec 15k (user: FPS falls to ~10 only near walls / floors, fine when flying high above with tcl, any save; none of the
+		// plugin's Dec 12-15 changes): every 5 s - lights hanging on the player (1st / 3rd person), art / shader effects on the
+		// player and in the world, active magic effects, actors in high process. Our own Tab hand art (Restore Health's
+		// casting art, applied with no end time) is taken off when Tab is not up, and when more than one copy is on.
+		namespace LightDiag {
+			double g_next = 0.0;
+			int g_lines = 0;
+			std::string g_last;
+			void Tick() {
+				const double now = Now();
+				if (now < g_next) return;
+				g_next = now + 5.0;
+				auto* pc = PC();
+				auto* pl = RE::ProcessLists::GetSingleton();
+				if (!pc || !pl || !pc->Is3DLoaded()) return;
+				int lights[2]{}, nodes[2]{};
+				std::map<std::string, int> lnames;
+				for (int fp = 0; fp < 2; ++fp) {
+					std::vector<RE::NiAVObject*> st;
+					if (auto* r = pc->Get3D(fp == 0)) st.push_back(r);
+					while (!st.empty() && nodes[fp] < 30000) {
+						auto* o = st.back();
+						st.pop_back();
+						if (!o) continue;
+						++nodes[fp];
+						if (const auto* rt = o->GetRTTI(); rt && rt->name && std::strstr(rt->name, "Light")) {
+							++lights[fp];
+							++lnames[std::string(rt->name) + " '" + (o->name.empty() ? "" : o->name.c_str()) + "'"];
+						}
+						if (auto* nd = o->AsNode())
+							for (auto& c : nd->GetChildren()) st.push_back(c.get());
+					}
+				}
+				const auto me = pc->CreateRefHandle();
+				int artMe = 0, ours = 0, artAll = 0, shMe = 0, shAll = 0, temp = 0, high = 0;
+				std::map<std::string, int> arts;
+				pl->ForEachModelEffect([&](RE::ModelReferenceEffect* e) {
+					if (!e) return RE::BSContainer::ForEachResult::kContinue;
+					++artAll;
+					if (e->target == me && !e->finished) {
+						++artMe;
+						if (e->artObject == g_handArt) ++ours;
+						++arts[e->artObject ? std::format("{:08X}", e->artObject->GetFormID()) : std::string("none")];
+					}
+					return RE::BSContainer::ForEachResult::kContinue;
+				});
+				pl->ForEachShaderEffect([&](RE::ShaderReferenceEffect* e) {
+					if (!e) return RE::BSContainer::ForEachResult::kContinue;
+					++shAll;
+					if (e->target == me && !e->finished) ++shMe;
+					return RE::BSContainer::ForEachResult::kContinue;
+				});
+				pl->ForEachMagicTempEffect([&](RE::BSTempEffect*) {
+					++temp;
+					return RE::BSContainer::ForEachResult::kContinue;
+				});
+				pl->ForEachHighActor([&](RE::Actor*) {
+					++high;
+					return RE::BSContainer::ForEachResult::kContinue;
+				});
+				int active = 0;
+				if (auto* mt = pc->AsMagicTarget())
+					if (auto* l = mt->GetActiveEffectList())
+						for (auto* ae : *l)
+							if (ae) ++active;
+				if (ours > 1 || (ours > 0 && !g_mine)) {  // ours left on with Tab down, or piled up
+					HandArt(false);
+					logger::info("FlipLightDiag: took {} copies of the Tab hand art off the player", ours);
+				}
+				std::string ln, ar;
+				for (auto& [k, v] : lnames) ln += std::format("{}{} x{}", ln.empty() ? "" : ", ", k, v);
+				for (auto& [k, v] : arts) ar += std::format("{}{} x{}", ar.empty() ? "" : ", ", k, v);
+				const std::string line = std::format("lights on you: 1st person {} / 3rd person {} ({} / {} nodes) [{}] | art on you {} (Tab art {}) [{}] of {} | shader effects on you {} of {} | temp effects {} | active magic effects on you {} | actors in high process {}",
+					lights[0], lights[1], nodes[0], nodes[1], ln, artMe, ours, ar, artAll, shMe, shAll, temp, active, high);
+				if (line != g_last && g_lines < 80) {
+					++g_lines;
+					g_last = line;
+					logger::info("FlipLightDiag: {}", line);
+				}
+			}
 		}
 
 		// ---- low health ----------------------------------------------------------------------------------------------
@@ -4793,6 +4875,7 @@ namespace FlipStatsHud {
 						Swap::Step();  // (off unless Native.ini [Swap] Animated=true)
 						if (H3::g_on) H3::Tick();  // Dec 12t: hand HUD v2 (thick rings + level on the healing hand, big time on the compass)
 						Swap::PrevFix::Pass(PC());  // Dec 15j: last - every first-person node's previous place = where it was drawn
+						LightDiag::Tick();  // Dec 15k: what hangs on the player (FPS near walls)
 					});
 				const Proj pj = MakeProj(mv);
 				Rings(pj, rings && g_draw2D);                    // Dec 12q: the drawn / 3D sigil HUDs are off; the game's own

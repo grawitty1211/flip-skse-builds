@@ -2141,6 +2141,31 @@ namespace FlipStatsHud {
 			// compass) and shows the 3rd-person arms instead - so for those ~10 frames our one-arm animation was invisible and the
 			// body's arms popped in. The bone sizes of both skeletons are noted right before the equip; while the state is
 			// 'drawing' they are put back every frame (Improved Camera writes before this runs, the world update comes after).
+			// Dec 15f (user: "the model's position wasn't moving as much, but the textures on the model were", much less with
+			// DLSS / frame generation off): NiAVObject::Update moves world into previousWorld before it works out the new world.
+			// The game's own update this frame had already done that (previous = what was drawn last frame), so our second
+			// update gave every arm node this frame's GAME pose as its "previous" one - the motion vectors the upscaler and frame
+			// generation follow became (our pose - the game's pose): the arms stood still but their textures were dragged about
+			// every frame. Updates of ours now put the previous transforms back (what was really drawn last frame).
+			void UpdateKeepPrev(RE::NiAVObject* a_o) {
+				if (!a_o) return;
+				static std::vector<std::pair<RE::NiAVObject*, RE::NiTransform>> s_prev;
+				static std::vector<RE::NiAVObject*> s_st;
+				s_prev.clear();
+				s_st.clear();
+				s_st.push_back(a_o);
+				while (!s_st.empty() && s_prev.size() < 4096) {
+					auto* o = s_st.back();
+					s_st.pop_back();
+					if (!o) continue;
+					s_prev.emplace_back(o, o->previousWorld);
+					if (auto* nd = o->AsNode())
+						for (auto& c : nd->GetChildren()) s_st.push_back(c.get());
+				}
+				RE::NiUpdateData ud{};
+				a_o->Update(ud);
+				for (auto& [o, t] : s_prev) o->previousWorld = t;
+			}
 			namespace Guard {
 				struct Kept {
 					RE::NiPointer<RE::NiAVObject> o;
@@ -2173,8 +2198,7 @@ namespace FlipStatsHud {
 					for (auto& k : g_keep)
 						if (k.o->local.scale != k.s) {
 							k.o->local.scale = k.s;
-							RE::NiUpdateData ud{};
-							k.o->Update(ud);
+							UpdateKeepPrev(k.o.get());  // Dec 15f
 							++n;
 						}
 					if (n) ++g_frames, g_bones = std::max(g_bones, n);
@@ -2855,8 +2879,7 @@ namespace FlipStatsHud {
 							ToNode(n, out);
 						}
 					}
-					RE::NiUpdateData ud{};
-					cl->Update(ud);
+					UpdateKeepPrev(cl);  // Dec 15f: last frame's transforms stay the "previous" ones (the upscaler's motion vectors)
 					if (a_p.hand && a_p.cam) {  // what is drawn: any jump left?
 						const auto p = MV(MT(a_p.cam->world.rotate), a_p.hand->world.translate - a_p.cam->world.translate);
 						if (a_p.have) {
@@ -3414,8 +3437,7 @@ namespace FlipStatsHud {
 				if (s_held >= 30 && s_bad < 3) {
 					++s_bad;
 					root->local.scale = s_ok;
-					RE::NiUpdateData ud{};
-					root->Update(ud);
+					UpdateKeepPrev(root);  // Dec 15f
 					if (s_n++ < 12) logger::info("FlipSwap: the first-person model's size was {:.3f} for a frame (normally {:.3f}) - put back", sc, s_ok);
 					return;
 				}

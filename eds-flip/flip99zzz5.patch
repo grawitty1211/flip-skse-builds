@@ -1,0 +1,329 @@
+diff --git a/src/FlipFauna.cpp b/src/FlipFauna.cpp
+index 3182e28..602b4b7 100644
+--- a/src/FlipFauna.cpp
++++ b/src/FlipFauna.cpp
+@@ -20,6 +20,7 @@
+ // type slowed so they end at HareSpeed (default 0.4) of their old speed (an actor's scale also scales its speed).
+ #include "SimpleIni.h"
+ #include <cctype>
++#include <cmath>
+ #include <cstdlib>
+ #include <algorithm>
+ #include <atomic>
+@@ -859,4 +860,256 @@ namespace FlipMeat {
+ 	}
+ }
+ 
+-void FlipFaunaInit() { FlipHunt::Init(); FlipFauna::Init(); FlipBodies::Init(); FlipMeat::Init(); }
++// =====================================================================================================================
++// Dec 17 (user): animal lures. FLIP - Hunting Permits' 5 lures (ALCH 0x8B8-0x8BC, war horn model) are horns you keep:
++// using one gives it straight back, plays the civil war horn blow (IdleBlowHornStormcloak - its clip has the horn sound)
++// and for Seconds (60) every animal of that kind within Radius (6000) gets FLIP_LureFollow (0x8BF: follow the player,
++// ignore combat) through PapyrusUtil's ActorUtil package overrides - they stop running, come to you and follow you, and
++// stay calm even when hit. Animals that come in range during the minute join. Ready again after CooldownHours (1 game
++// hour), kept in the cosave ('LURE'). Fletchers (JobFletcherFaction) and wandering hunters (WEServicesHunterFaction)
++// stock the lures you don't own yet when you talk to them. Native.ini [Lure]: Enabled, Radius, Seconds, CooldownHours and
++// "0xID~Plugin = 0xRace~Plugin, ..." per lure (reindeer are skipped by name).
++namespace FlipLure {
++	namespace {
++		struct Kind {
++			RE::AlchemyItem* item = nullptr;
++			std::unordered_set<RE::FormID> races;
++			float last = -1000.f;  // game hours of the last blow
++		};
++		std::vector<Kind> g_kinds;
++		RE::TESPackage* g_pkg = nullptr;
++		RE::TESFaction* g_fletcher = nullptr;
++		RE::TESFaction* g_hunter = nullptr;
++		float g_radius = 6000.f, g_secs = 60.f, g_cool = 1.f;
++		int g_active = -1;    // the kind being lured right now
++		float g_left = 0.f;   // its seconds left
++		float g_scan = 0.f;
++		std::vector<RE::ActorHandle> g_charmed;
++		std::vector<RE::ActorHandle> g_eval;  // re-pick their packages next tick (the override comes through a queued Papyrus call)
++
++		RE::TESForm* Form(std::string a_s) {  // 0xID~Plugin
++			while (!a_s.empty() && std::isspace(static_cast<unsigned char>(a_s.back()))) a_s.pop_back();
++			while (!a_s.empty() && std::isspace(static_cast<unsigned char>(a_s.front()))) a_s.erase(a_s.begin());
++			const auto t = a_s.find('~');
++			if (t == std::string::npos) return nullptr;
++			return RE::TESDataHandler::GetSingleton()->LookupForm(static_cast<RE::FormID>(std::strtoul(a_s.substr(0, t).c_str(), nullptr, 16)), a_s.substr(t + 1));
++		}
++
++		void Overrides(RE::Actor* a_add) {  // a_add: give it the follow package; nullptr: take the package off everyone
++			auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
++			if (!vm || !g_pkg) return;
++			RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> cb;
++			RE::TESPackage* p = g_pkg;
++			if (a_add) {
++				RE::Actor* a = a_add;
++				vm->DispatchStaticCall("ActorUtil", "AddPackageOverride", RE::MakeFunctionArguments(std::move(a), std::move(p), static_cast<std::int32_t>(100), static_cast<std::int32_t>(0)), cb);
++			} else
++				vm->DispatchStaticCall("ActorUtil", "RemoveAllPackageOverride", RE::MakeFunctionArguments(std::move(p)), cb);
++		}
++
++		bool Charmed(RE::Actor* a_a) {
++			for (auto& h : g_charmed)
++				if (h.get().get() == a_a) return true;
++			return false;
++		}
++
++		void Scan() {
++			auto* pc = RE::PlayerCharacter::GetSingleton();
++			auto* pl = RE::ProcessLists::GetSingleton();
++			if (!pc || !pl || g_active < 0) return;
++			const auto& k = g_kinds[g_active];
++			const auto me = pc->GetPosition();
++			int n = 0;
++			auto look = [&](RE::BSTArray<RE::ActorHandle>& a_list) {
++				for (auto& h : a_list) {
++					auto a = h.get();
++					if (!a || a->IsDead() || a->IsDisabled() || a->IsPlayerTeammate() || a->IsCommandedActor()) continue;
++					auto* r = a->GetRace();
++					if (!r || !k.races.contains(r->GetFormID()) || a->GetPosition().GetDistance(me) > g_radius || Charmed(a.get())) continue;
++					auto* b = a->GetActorBase();
++					std::string nm = b && b->GetName() ? b->GetName() : "";
++					for (auto& c : nm) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
++					if (nm.find("reindeer") != std::string::npos) continue;
++					Overrides(a.get());
++					a->StopCombat();
++					g_charmed.push_back(a->GetHandle());
++					g_eval.push_back(a->GetHandle());
++					++n;
++				}
++			};
++			look(pl->highActorHandles);
++			look(pl->middleHighActorHandles);
++			if (n) logger::info("FlipLure: {} more animals lured ({} in all)", n, g_charmed.size());
++		}
++
++		void End() {
++			if (g_active < 0) return;
++			Overrides(nullptr);
++			g_eval.insert(g_eval.end(), g_charmed.begin(), g_charmed.end());
++			logger::info("FlipLure: {} lure over, {} animals let go", g_kinds[g_active].item->GetName(), g_charmed.size());
++			g_charmed.clear();
++			g_active = -1;
++		}
++
++		void Use(std::size_t a_i) {
++			auto* pc = RE::PlayerCharacter::GetSingleton();
++			auto& k = g_kinds[a_i];
++			if (!pc || !k.item) return;
++			pc->AddObjectToContainer(k.item, nullptr, 1, nullptr);  // a horn you keep
++			const float now = RE::Calendar::GetSingleton()->GetHoursPassed();
++			if (now - k.last < g_cool) {
++				const int mins = (std::max)(1, static_cast<int>(std::ceil((g_cool - (now - k.last)) * 60.f)));
++				RE::DebugNotification(std::format("{} ready in {} min", k.item->GetName(), mins).c_str());
++				return;
++			}
++			k.last = now;
++			End();  // a new lure takes over from one still running
++			const bool anim = pc->NotifyAnimationGraph("IdleBlowHornStormcloak");
++			g_active = static_cast<int>(a_i);
++			g_left = g_secs;
++			g_scan = 3.f;
++			Scan();
++			logger::info("FlipLure: {} blown (horn animation {}), {} animals within {:.0f}", k.item->GetName(), anim, g_charmed.size(), g_radius);
++		}
++
++		void Tick() {
++			for (auto& h : g_eval)
++				if (auto a = h.get()) a->EvaluatePackage(true, false);
++			g_eval.clear();
++			if (g_active < 0) return;
++			if (auto* ui = RE::UI::GetSingleton(); ui && ui->GameIsPaused()) return;
++			for (auto& h : g_charmed)
++				if (auto a = h.get(); a && a->IsInCombat()) a->StopCombat();  // hit or scared: they stay
++			g_left -= 1.f;
++			if (g_left <= 0.f) { End(); return; }
++			if ((g_scan -= 1.f) <= 0.f) {
++				g_scan = 3.f;
++				Scan();
++			}
++		}
++
++		void Stock() {  // a fletcher / wandering hunter you talk to sells the lures you don't have yet
++			auto* mtm = RE::MenuTopicManager::GetSingleton();
++			auto ref = mtm ? mtm->speaker.get() : RE::NiPointer<RE::TESObjectREFR>();
++			auto* a = ref ? ref->As<RE::Actor>() : nullptr;
++			auto* pc = RE::PlayerCharacter::GetSingleton();
++			if (!a || !pc || !((g_fletcher && a->IsInFaction(g_fletcher)) || (g_hunter && a->IsInFaction(g_hunter)))) return;
++			RE::TESObjectREFR* box = a;
++			if (auto* vf = a->GetVendorFaction(); vf && vf->vendorData.merchantContainer) box = vf->vendorData.merchantContainer;
++			auto mine = pc->GetInventoryCounts();
++			auto theirs = box->GetInventoryCounts();
++			int n = 0;
++			for (auto& k : g_kinds) {
++				if (!k.item) continue;
++				const auto m = mine.find(k.item);
++				const auto t = theirs.find(k.item);
++				if ((m != mine.end() && m->second > 0) || (t != theirs.end() && t->second > 0)) continue;
++				box->AddObjectToContainer(k.item, nullptr, 1, nullptr);
++				++n;
++			}
++			if (n) logger::info("FlipLure: {} lures put up for sale at {}", n, a->GetName());
++		}
++
++		struct Sinks : RE::BSTEventSink<RE::TESEquipEvent>, RE::BSTEventSink<RE::MenuOpenCloseEvent> {
++			static Sinks* Get() { static Sinks x; return &x; }
++			RE::BSEventNotifyControl ProcessEvent(const RE::TESEquipEvent* e, RE::BSTEventSource<RE::TESEquipEvent>*) override {
++				if (!e || !e->equipped || !e->actor || !e->actor->IsPlayerRef()) return RE::BSEventNotifyControl::kContinue;
++				for (std::size_t i = 0; i < g_kinds.size(); ++i)
++					if (g_kinds[i].item && g_kinds[i].item->GetFormID() == e->baseObject) SKSE::GetTaskInterface()->AddTask([i] { Use(i); });
++				return RE::BSEventNotifyControl::kContinue;
++			}
++			RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent* e, RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override {
++				if (e && e->opening && e->menuName == RE::DialogueMenu::MENU_NAME) SKSE::GetTaskInterface()->AddTask([] { Stock(); });
++				return RE::BSEventNotifyControl::kContinue;
++			}
++		};
++	}
++
++	void Save(SKSE::SerializationInterface* a_intfc) {
++		if (g_kinds.empty() || !a_intfc->OpenRecord('LURE', 1)) return;
++		const auto n = static_cast<std::uint32_t>(g_kinds.size());
++		a_intfc->WriteRecordData(n);
++		for (auto& k : g_kinds) {
++			const std::uint32_t id = k.item ? k.item->GetFormID() : 0;
++			a_intfc->WriteRecordData(id);
++			a_intfc->WriteRecordData(k.last);
++		}
++	}
++	void Load(SKSE::SerializationInterface* a_intfc, std::uint32_t) {
++		std::uint32_t n = 0;
++		if (!a_intfc->ReadRecordData(n)) return;
++		for (std::uint32_t i = 0; i < n; ++i) {
++			std::uint32_t id = 0;
++			float last = 0.f;
++			if (!a_intfc->ReadRecordData(id) || !a_intfc->ReadRecordData(last)) return;
++			RE::FormID nid = 0;
++			if (!a_intfc->ResolveFormID(id, nid)) continue;
++			for (auto& k : g_kinds)
++				if (k.item && k.item->GetFormID() == nid) k.last = last;
++		}
++	}
++	void Revert() {
++		for (auto& k : g_kinds) k.last = -1000.f;
++		g_active = -1;
++		g_charmed.clear();
++		g_eval.clear();
++	}
++	void OnGameLoaded() {  // a save made mid-lure keeps PapyrusUtil's overrides: take them off
++		if (!g_pkg) return;
++		g_active = -1;
++		g_charmed.clear();
++		g_eval.clear();
++		Overrides(nullptr);
++	}
++
++	void Init() {
++		CSimpleIniA ini;
++		ini.SetUnicode();
++		ini.LoadFile("Data/SKSE/Plugins/EquipmentDurability/Native.ini");
++		if (!ini.GetBoolValue("Lure", "Enabled", false)) {
++			logger::info("FlipLure: off");
++			return;
++		}
++		g_radius = static_cast<float>(ini.GetDoubleValue("Lure", "Radius", 6000.0));
++		g_secs = static_cast<float>(ini.GetDoubleValue("Lure", "Seconds", 60.0));
++		g_cool = static_cast<float>(ini.GetDoubleValue("Lure", "CooldownHours", 1.0));
++		CSimpleIniA::TNamesDepend keys;
++		ini.GetAllKeys("Lure", keys);
++		for (auto& key : keys) {
++			auto* f = Form(key.pItem);
++			auto* item = f ? f->As<RE::AlchemyItem>() : nullptr;
++			if (!item) continue;
++			Kind k;
++			k.item = item;
++			const std::string v = ini.GetValue("Lure", key.pItem, "");
++			std::size_t i = 0;
++			while (i <= v.size()) {
++				auto j = v.find(',', i);
++				if (j == std::string::npos) j = v.size();
++				if (auto* r = Form(v.substr(i, j - i)); r && r->Is(RE::FormType::Race)) k.races.insert(r->GetFormID());
++				i = j + 1;
++			}
++			logger::info("FlipLure: {} calls {} kinds of animal", item->GetName(), k.races.size());
++			g_kinds.push_back(std::move(k));
++		}
++		g_pkg = RE::TESDataHandler::GetSingleton()->LookupForm<RE::TESPackage>(0x8BF, "FLIP - Hunting Permits.esp");
++		g_fletcher = RE::TESForm::LookupByID<RE::TESFaction>(0x51592);  // JobFletcherFaction
++		g_hunter = RE::TESForm::LookupByID<RE::TESFaction>(0xAC9C2);    // WEServicesHunterFaction
++		if (g_kinds.empty() || !g_pkg) {
++			logger::info("FlipLure: {} lures, follow package {} - off", g_kinds.size(), g_pkg != nullptr);
++			g_kinds.clear();
++			return;
++		}
++		RE::ScriptEventSourceHolder::GetSingleton()->AddEventSink<RE::TESEquipEvent>(Sinks::Get());
++		RE::UI::GetSingleton()->AddEventSink<RE::MenuOpenCloseEvent>(Sinks::Get());
++		std::thread([] {
++			for (;;) {
++				std::this_thread::sleep_for(std::chrono::seconds(1));
++				SKSE::GetTaskInterface()->AddTask([] { Tick(); });
++			}
++		}).detach();
++		logger::info("FlipLure: {} lures, radius {:.0f}, {:.0f} s, ready again after {:.1f} h", g_kinds.size(), g_radius, g_secs, g_cool);
++	}
++}
++
++void FlipFaunaInit() { FlipHunt::Init(); FlipFauna::Init(); FlipBodies::Init(); FlipMeat::Init(); FlipLure::Init(); }
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index 1f9df40..fa2e064 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -3795,6 +3795,7 @@ namespace FlipTrophy {
+ 
+ 	void OnGameLoaded() {
+ 		FlipWeights::OnGameLoaded();
++		FlipLure::OnGameLoaded();
+ 		if (!g_tuskDone && g_tusk && g_cracked) SKSE::GetTaskInterface()->AddTask([] { ConvertPack(); });
+ 		if (g_on && g_have) g_have->value = 0.f;
+ 	}
+@@ -3806,6 +3807,7 @@ namespace FlipTrophy {
+ 
+ 	void Save(SKSE::SerializationInterface* a_intfc) {
+ 		if (a_intfc->OpenRecord('TSKC', 1)) a_intfc->WriteRecordData(static_cast<std::uint8_t>(g_tuskDone ? 1 : 0));
++		FlipLure::Save(a_intfc);
+ 		if (!g_on || !a_intfc->OpenRecord('TRPH', 1)) return;
+ 		const auto n = static_cast<std::uint32_t>(g_bought.size());
+ 		a_intfc->WriteRecordData(n);
+@@ -3824,7 +3826,7 @@ namespace FlipTrophy {
+ 			if (a_intfc->ResolveFormID(id, nid) && c > 0) g_bought[nid] = c;
+ 		}
+ 	}
+-	void Revert() { g_bought.clear(); g_tuskDone = false; }
++	void Revert() { g_bought.clear(); g_tuskDone = false; FlipLure::Revert(); }
+ 
+ 	void Init() {
+ 		FlipWeights::Init();
+diff --git a/src/FlipNative.h b/src/FlipNative.h
+index db55a56..63014bf 100644
+--- a/src/FlipNative.h
++++ b/src/FlipNative.h
+@@ -104,6 +104,13 @@ namespace FlipTrophy {
+ 	void LoadTusk(SKSE::SerializationInterface* a_intfc, std::uint32_t a_length);   // Dec 16: cosave 'TSKC'
+ 	void Revert();
+ }
++// FLIP Dec 17: animal lures (FlipFauna.cpp) - cooldowns in the cosave ('LURE'), PapyrusUtil overrides taken off after a load
++namespace FlipLure {
++	void Save(SKSE::SerializationInterface* a_intfc);
++	void Load(SKSE::SerializationInterface* a_intfc, std::uint32_t a_length);
++	void Revert();
++	void OnGameLoaded();
++}
+ // FLIP Dec 9: fish - food vendors buy whole raw fish (5 kinds a week, one x3), rod catches x3, a catch's extra copies
+ // go into your pack, hand-grabbed fish spoil like herbs. Native.ini [Fish]; cosave 'FSHB' (bought ones).
+ namespace FlipFish {
+diff --git a/src/Prefix.cpp b/src/Prefix.cpp
+index a04bf28..2633b30 100644
+--- a/src/Prefix.cpp
++++ b/src/Prefix.cpp
+@@ -1369,6 +1369,7 @@ namespace Prefix {
+ 				else if (type == 'DISB') FlipDisease::Load(a_intfc, length);
+ 				else if (type == 'TRPH') FlipTrophy::Load(a_intfc, length);
+ 				else if (type == 'TSKC') FlipTrophy::LoadTusk(a_intfc, length);
++				else if (type == 'LURE') FlipLure::Load(a_intfc, length);
+ 				else if (type == 'FSHB') FlipFish::Load(a_intfc, length);
+ 				else if (type == 'DMND') FlipDemand::Load(a_intfc, length);
+ 				else if (type == 'UPKP') FlipUpkeep::Load(a_intfc, length);

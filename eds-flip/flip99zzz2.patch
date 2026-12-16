@@ -1,0 +1,221 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index e5c3853..19b2c98 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -3460,6 +3460,87 @@ namespace FlipDemand {
+ 	void Revert() { g_stamps.clear(); }
+ }
+ 
++// =====================================================================================================================
++// Dec 16 (user: some things should weigh again): Weights.ini (EquipmentDurability folder, built from the load order with
++// our own plugins left out) "[Items] 0xID~Plugin = weight" is set at game start over every plugin: ingredients 0,
++// potions / poisons 0.1, raw crops 0, meat / cooked food / drinks 0.2 x LoreRim, hides 0.5, leather 0.2, strips 0.1,
++// ores 0.1, ingots 0.2 / 0.4, ammo 0.2 x Requiem's class, throwing knives / bombs 0.2 x, trophies as LoreRim has them,
++// mammoth tusk 10, cracked tusk 5. Text after the number (a "; comment") is ignored.
++// The quiver is back: FLIP - Hunting Permits' FLIP_AmmoQuiver (weightless) sits in your pack while you carry ammo and its
++// name shows what all your ammo weighs ("Quiver (3.4)"). The ammo itself carries the weight.
++namespace FlipWeights {
++	namespace {
++		RE::TESObjectMISC* g_quiver = nullptr;
++		std::string g_qname = "Quiver";
++		std::atomic<bool> g_dirty{ false };
++
++		void Quiver() {
++			auto* pc = PC();
++			if (!pc || !g_quiver) return;
++			float total = 0.f;
++			std::int32_t have = 0;
++			for (auto& [obj, cnt] : pc->GetInventoryCounts()) {
++				if (!obj || cnt <= 0) continue;
++				if (obj == g_quiver) { have = cnt; continue; }
++				if (obj->Is(RE::FormType::Ammo)) total += obj->GetWeight() * static_cast<float>(cnt);
++			}
++			if (total > 0.005f) {
++				const std::string name = std::format("{} ({:.1f})", g_qname, total);
++				g_quiver->fullName = name.c_str();
++				if (have > 1) pc->RemoveItem(g_quiver, have - 1, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
++				else if (have < 1) pc->AddObjectToContainer(g_quiver, nullptr, 1, nullptr);
++			} else if (have > 0)
++				pc->RemoveItem(g_quiver, have, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
++		}
++
++		struct Sink : RE::BSTEventSink<RE::TESContainerChangedEvent> {
++			static Sink* Get() { static Sink x; return &x; }
++			RE::BSEventNotifyControl ProcessEvent(const RE::TESContainerChangedEvent* e, RE::BSTEventSource<RE::TESContainerChangedEvent>*) override {
++				if (!e || (e->newContainer != 0x14 && e->oldContainer != 0x14)) return RE::BSEventNotifyControl::kContinue;
++				auto* f = RE::TESForm::LookupByID(e->baseObj);
++				if (!f || !f->Is(RE::FormType::Ammo)) return RE::BSEventNotifyControl::kContinue;
++				if (!g_dirty.exchange(true)) SKSE::GetTaskInterface()->AddTask([] { g_dirty = false; Quiver(); });
++				return RE::BSEventNotifyControl::kContinue;
++			}
++		};
++	}
++
++	void OnGameLoaded() { SKSE::GetTaskInterface()->AddTask([] { Quiver(); }); }
++
++	void Init() {
++		std::ifstream in("Data/SKSE/Plugins/EquipmentDurability/Weights.ini");
++		if (!in) { logger::info("FlipWeights: no Weights.ini"); return; }
++		std::string line;
++		bool items = false;
++		int set = 0, miss = 0;
++		while (std::getline(in, line)) {
++			if (!line.empty() && line.back() == '\r') line.pop_back();
++			if (line.empty() || line[0] == ';') continue;
++			if (line[0] == '[') { items = line.rfind("[Items]", 0) == 0; continue; }
++			const auto eq = line.find('='), t = line.find('~');
++			if (!items || eq == std::string::npos || t == std::string::npos || t > eq) continue;
++			std::string plug = line.substr(t + 1, eq - t - 1);
++			while (!plug.empty() && (plug.back() == ' ' || plug.back() == '\t')) plug.pop_back();
++			const auto id = static_cast<RE::FormID>(std::strtoul(line.substr(0, t).c_str(), nullptr, 16));
++			const float w = std::strtof(line.c_str() + eq + 1, nullptr);
++			auto* form = RE::TESDataHandler::GetSingleton()->LookupForm(id, plug);
++			auto* wf = form ? form->As<RE::TESWeightForm>() : nullptr;
++			if (!wf || w < 0.f) {
++				if (miss++ < 5) logger::info("FlipWeights: {:X}~{} not set (form {}, type {})", id, plug, form != nullptr, form ? static_cast<int>(form->GetFormType()) : -1);
++				continue;
++			}
++			wf->weight = w;
++			++set;
++		}
++		g_quiver = Lookup<RE::TESObjectMISC>(0x8A9, "FLIP - Hunting Permits.esp");
++		if (g_quiver) {
++			if (const char* nm = g_quiver->GetName(); nm && *nm) g_qname = nm;
++			RE::ScriptEventSourceHolder::GetSingleton()->AddEventSink<RE::TESContainerChangedEvent>(Sink::Get());
++		}
++		logger::info("FlipWeights: {} item weights set ({} not found), quiver {}", set, miss, g_quiver != nullptr);
++	}
++}
++
+ namespace FlipTrophy {
+ 	namespace {
+ 		bool g_on = false;
+@@ -3472,6 +3553,57 @@ namespace FlipTrophy {
+ 		// Tusk at 1/5). Native.ini [TrophyParts] "0xID~Plugin = 0xMainID~Plugin, fraction"
+ 		std::unordered_map<RE::FormID, std::vector<std::pair<RE::FormID, float>>> g_parts;   // main -> (part, fraction)
+ 		std::unordered_set<RE::FormID> g_partIds;
++		// Dec 16 (user): 9 tusks in 10 are cracked - the ones you already carried (once, cosave 'TSKC') and the loose ones lying
++		// in the world (placed by a plugin, nobody's, decided by the reference's id so it never changes); never the ones you
++		// drop (created references) or what mammoths give.
++		RE::TESBoundObject* g_tusk = nullptr;
++		RE::TESBoundObject* g_cracked = nullptr;
++		bool g_tuskDone = false;
++		void ConvertPack() {
++			auto* pc = PC();
++			if (!pc || !g_tusk || !g_cracked || g_tuskDone) return;
++			g_tuskDone = true;
++			auto inv = pc->GetInventoryCounts();
++			const auto it = inv.find(g_tusk);
++			const int n = it != inv.end() ? it->second : 0;
++			std::mt19937 rng{ std::random_device{}() };
++			std::uniform_int_distribution<int> d10(0, 9);
++			int k = 0;
++			for (int i = 0; i < n; ++i)
++				if (d10(rng) != 0) ++k;
++			if (k > 0) {
++				pc->RemoveItem(g_tusk, k, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
++				pc->AddObjectToContainer(g_cracked, nullptr, k, nullptr);
++			}
++			logger::info("FlipTrophy: {} of the {} mammoth tusks you carried are cracked (once)", k, n);
++		}
++		bool KeepWorldTusk(RE::FormID a_id) {
++			std::uint32_t h = a_id * 2654435761u;
++			h ^= h >> 15;
++			return h % 10 == 0;
++		}
++		void SwapWorldTusk(RE::TESObjectREFR* a_ref) {
++			if (!a_ref || !g_cracked || a_ref->IsDisabled() || a_ref->IsDeleted() || a_ref->GetBaseObject() != g_tusk) return;
++			if ((a_ref->GetFormID() >> 24) == 0xFF || KeepWorldTusk(a_ref->GetFormID()) || a_ref->GetOwner()) return;
++			const auto pos = a_ref->GetPosition();
++			const auto ang = a_ref->GetAngle();
++			auto placed = a_ref->PlaceObjectAtMe(g_cracked, false);
++			a_ref->Disable();
++			if (placed) {
++				placed->SetPosition(pos);
++				placed->SetAngle(ang);
++			}
++			logger::info("FlipTrophy: loose mammoth tusk {:08X} is a cracked one", a_ref->GetFormID());
++		}
++		struct CellSink : RE::BSTEventSink<RE::TESCellAttachDetachEvent> {
++			static CellSink* Get() { static CellSink x; return &x; }
++			RE::BSEventNotifyControl ProcessEvent(const RE::TESCellAttachDetachEvent* e, RE::BSTEventSource<RE::TESCellAttachDetachEvent>*) override {
++				if (!e || !e->attached || !e->reference || !g_tusk || e->reference->GetBaseObject() != g_tusk) return RE::BSEventNotifyControl::kContinue;
++				const auto h = e->reference->GetHandle();
++				SKSE::GetTaskInterface()->AddTask([h] { if (auto r = h.get()) SwapWorldTusk(r.get()); });
++				return RE::BSEventNotifyControl::kContinue;
++			}
++		};
+ 		RE::TESGlobal* g_have = nullptr;
+ 		RE::TESFaction* g_job = nullptr;
+ 		RE::ActorHandle g_last;
+@@ -3644,9 +3776,19 @@ namespace FlipTrophy {
+ 		return gold;
+ 	}
+ 
+-	void OnGameLoaded() { if (g_on && g_have) g_have->value = 0.f; }
++	void OnGameLoaded() {
++		FlipWeights::OnGameLoaded();
++		if (!g_tuskDone && g_tusk && g_cracked) SKSE::GetTaskInterface()->AddTask([] { ConvertPack(); });
++		if (g_on && g_have) g_have->value = 0.f;
++	}
++
++	void LoadTusk(SKSE::SerializationInterface* a_intfc, std::uint32_t) {
++		std::uint8_t done = 0;
++		if (a_intfc->ReadRecordData(done)) g_tuskDone = done != 0;
++	}
+ 
+ 	void Save(SKSE::SerializationInterface* a_intfc) {
++		if (a_intfc->OpenRecord('TSKC', 1)) a_intfc->WriteRecordData(static_cast<std::uint8_t>(g_tuskDone ? 1 : 0));
+ 		if (!g_on || !a_intfc->OpenRecord('TRPH', 1)) return;
+ 		const auto n = static_cast<std::uint32_t>(g_bought.size());
+ 		a_intfc->WriteRecordData(n);
+@@ -3665,9 +3807,13 @@ namespace FlipTrophy {
+ 			if (a_intfc->ResolveFormID(id, nid) && c > 0) g_bought[nid] = c;
+ 		}
+ 	}
+-	void Revert() { g_bought.clear(); }
++	void Revert() { g_bought.clear(); g_tuskDone = false; }
+ 
+ 	void Init() {
++		FlipWeights::Init();
++		g_tusk = Lookup<RE::TESBoundObject>(0x3AD6C, "Skyrim.esm");
++		g_cracked = Lookup<RE::TESBoundObject>(0x8A3, "FLIP - Hunting Permits.esp");
++		if (g_tusk && g_cracked) RE::ScriptEventSourceHolder::GetSingleton()->AddEventSink<RE::TESCellAttachDetachEvent>(CellSink::Get());
+ 		g_on = IniOn("Trophies");
+ 		if (!g_on) return;
+ 		CSimpleIniA ini;
+@@ -3708,6 +3854,10 @@ namespace FlipTrophy {
+ 			if (part && main && g_price.contains(main->GetFormID()) && frac > 0.f) {
+ 				g_parts[main->GetFormID()].emplace_back(part->GetFormID(), frac);
+ 				g_partIds.insert(part->GetFormID());
++				// Dec 16 (user): a lesser part also sells to merchants at that fraction of the main item's value
++				auto* pv = part->As<RE::TESValueForm>();
++				auto* mv = main->As<RE::TESValueForm>();
++				if (pv && mv) pv->value = static_cast<std::int32_t>(std::lround(static_cast<double>(mv->value) * frac));
+ 			} else
+ 				logger::info("FlipTrophy: part '{}' = '{}' not used (part {}, main {})", k.pItem, val, part != nullptr, main != nullptr);
+ 		}
+diff --git a/src/FlipNative.h b/src/FlipNative.h
+index c84cf02..db55a56 100644
+--- a/src/FlipNative.h
++++ b/src/FlipNative.h
+@@ -101,6 +101,7 @@ namespace FlipTrophy {
+ 	std::int32_t SellSlot(std::int32_t a_slot);
+ 	void Save(SKSE::SerializationInterface* a_intfc);
+ 	void Load(SKSE::SerializationInterface* a_intfc, std::uint32_t a_length);
++	void LoadTusk(SKSE::SerializationInterface* a_intfc, std::uint32_t a_length);   // Dec 16: cosave 'TSKC'
+ 	void Revert();
+ }
+ // FLIP Dec 9: fish - food vendors buy whole raw fish (5 kinds a week, one x3), rod catches x3, a catch's extra copies
+diff --git a/src/Prefix.cpp b/src/Prefix.cpp
+index e6d2064..a04bf28 100644
+--- a/src/Prefix.cpp
++++ b/src/Prefix.cpp
+@@ -1368,6 +1368,7 @@ namespace Prefix {
+ 				else if (type == 'SLW2') FlipSlow::Load(a_intfc, length);
+ 				else if (type == 'DISB') FlipDisease::Load(a_intfc, length);
+ 				else if (type == 'TRPH') FlipTrophy::Load(a_intfc, length);
++				else if (type == 'TSKC') FlipTrophy::LoadTusk(a_intfc, length);
+ 				else if (type == 'FSHB') FlipFish::Load(a_intfc, length);
+ 				else if (type == 'DMND') FlipDemand::Load(a_intfc, length);
+ 				else if (type == 'UPKP') FlipUpkeep::Load(a_intfc, length);

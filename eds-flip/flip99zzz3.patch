@@ -1,0 +1,83 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index 19b2c98..2be12d8 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -3467,12 +3467,15 @@ namespace FlipDemand {
+ // ores 0.1, ingots 0.2 / 0.4, ammo 0.2 x Requiem's class, throwing knives / bombs 0.2 x, trophies as LoreRim has them,
+ // mammoth tusk 10, cracked tusk 5. Text after the number (a "; comment") is ignored.
+ // The quiver is back: FLIP - Hunting Permits' FLIP_AmmoQuiver (weightless) sits in your pack while you carry ammo and its
+-// name shows what all your ammo weighs ("Quiver (3.4)"). The ammo itself carries the weight.
++// name shows what all your ammo weighs ("Quiver (3.4)"). The game leaves ammo weight out unless Survival Mode is on, so the
++// ammo lines are kept here and the quiver itself weighs that much (like Requiem's own quiver did).
+ namespace FlipWeights {
+ 	namespace {
+ 		RE::TESObjectMISC* g_quiver = nullptr;
+ 		std::string g_qname = "Quiver";
+ 		std::atomic<bool> g_dirty{ false };
++		std::unordered_map<RE::FormID, float> g_ammo;   // ammo -> weight each
++		float g_last = -1.f;
+ 
+ 		void Quiver() {
+ 			auto* pc = PC();
+@@ -3482,15 +3485,21 @@ namespace FlipWeights {
+ 			for (auto& [obj, cnt] : pc->GetInventoryCounts()) {
+ 				if (!obj || cnt <= 0) continue;
+ 				if (obj == g_quiver) { have = cnt; continue; }
+-				if (obj->Is(RE::FormType::Ammo)) total += obj->GetWeight() * static_cast<float>(cnt);
++				if (const auto a = g_ammo.find(obj->GetFormID()); a != g_ammo.end()) total += a->second * static_cast<float>(cnt);
+ 			}
+ 			if (total > 0.005f) {
++				if (have == 1 && std::abs(total - g_last) < 0.005f) return;
++				g_last = total;
+ 				const std::string name = std::format("{} ({:.1f})", g_qname, total);
+ 				g_quiver->fullName = name.c_str();
+-				if (have > 1) pc->RemoveItem(g_quiver, have - 1, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
+-				else if (have < 1) pc->AddObjectToContainer(g_quiver, nullptr, 1, nullptr);
+-			} else if (have > 0)
++				g_quiver->weight = total;
++				// out and back in, so the game weighs the pack again with the new quiver weight
++				if (have > 0) pc->RemoveItem(g_quiver, have, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
++				pc->AddObjectToContainer(g_quiver, nullptr, 1, nullptr);
++			} else if (have > 0) {
++				g_last = 0.f;
+ 				pc->RemoveItem(g_quiver, have, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
++			}
+ 		}
+ 
+ 		struct Sink : RE::BSTEventSink<RE::TESContainerChangedEvent> {
+@@ -3498,14 +3507,14 @@ namespace FlipWeights {
+ 			RE::BSEventNotifyControl ProcessEvent(const RE::TESContainerChangedEvent* e, RE::BSTEventSource<RE::TESContainerChangedEvent>*) override {
+ 				if (!e || (e->newContainer != 0x14 && e->oldContainer != 0x14)) return RE::BSEventNotifyControl::kContinue;
+ 				auto* f = RE::TESForm::LookupByID(e->baseObj);
+-				if (!f || !f->Is(RE::FormType::Ammo)) return RE::BSEventNotifyControl::kContinue;
++				if (!f || (!f->Is(RE::FormType::Ammo) && f != g_quiver)) return RE::BSEventNotifyControl::kContinue;
+ 				if (!g_dirty.exchange(true)) SKSE::GetTaskInterface()->AddTask([] { g_dirty = false; Quiver(); });
+ 				return RE::BSEventNotifyControl::kContinue;
+ 			}
+ 		};
+ 	}
+ 
+-	void OnGameLoaded() { SKSE::GetTaskInterface()->AddTask([] { Quiver(); }); }
++	void OnGameLoaded() { SKSE::GetTaskInterface()->AddTask([] { g_last = -1.f; Quiver(); }); }
+ 
+ 	void Init() {
+ 		std::ifstream in("Data/SKSE/Plugins/EquipmentDurability/Weights.ini");
+@@ -3529,7 +3538,8 @@ namespace FlipWeights {
+ 				if (miss++ < 5) logger::info("FlipWeights: {:X}~{} not set (form {}, type {})", id, plug, form != nullptr, form ? static_cast<int>(form->GetFormType()) : -1);
+ 				continue;
+ 			}
+-			wf->weight = w;
++			if (form->Is(RE::FormType::Ammo)) g_ammo[form->GetFormID()] = w;
++			else wf->weight = w;
+ 			++set;
+ 		}
+ 		g_quiver = Lookup<RE::TESObjectMISC>(0x8A9, "FLIP - Hunting Permits.esp");
+@@ -3537,7 +3547,7 @@ namespace FlipWeights {
+ 			if (const char* nm = g_quiver->GetName(); nm && *nm) g_qname = nm;
+ 			RE::ScriptEventSourceHolder::GetSingleton()->AddEventSink<RE::TESContainerChangedEvent>(Sink::Get());
+ 		}
+-		logger::info("FlipWeights: {} item weights set ({} not found), quiver {}", set, miss, g_quiver != nullptr);
++		logger::info("FlipWeights: {} item weights set ({} of them ammo, carried by the quiver; {} not found), quiver {}", set, g_ammo.size(), miss, g_quiver != nullptr);
+ 	}
+ }
+ 

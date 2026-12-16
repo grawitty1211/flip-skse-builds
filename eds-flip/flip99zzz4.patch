@@ -1,0 +1,97 @@
+diff --git a/src/FlipLoot.cpp b/src/FlipLoot.cpp
+index bb74ee8..6198bfc 100644
+--- a/src/FlipLoot.cpp
++++ b/src/FlipLoot.cpp
+@@ -8,6 +8,8 @@
+ #include <unordered_map>
+ #include <unordered_set>
+ 
++namespace FlipWeights { float Weight(RE::TESBoundObject* a_obj); }  // FlipNative.cpp (ammo weight lives on the quiver)
++
+ // Port of ALP_PlayerAlias v17 (Auto Loot Plus). Same rules and the same MCM: settings.json written by ALP_Config is read
+ // here (re-read when the file changes). New on the native side: looting also runs during fights (into the spoils
+ // satchel, handed over when the fight ends) and also looks for bodies around your followers; kills by summons count.
+@@ -313,7 +315,7 @@ namespace FlipLoot {
+ 			const auto id = a_obj->GetFormID();
+ 			if (g_cfg.never.contains(id)) return false;  // your own marks win over every category
+ 			if (g_cfg.always.contains(id) || Satchel(a_obj)) return true;
+-			const float w = a_obj->GetWeight();
++			const float w = FlipWeights::Weight(a_obj);
+ 			if (t == RE::FormType::AlchemyItem)
+ 				if (auto* p = a_obj->As<RE::AlchemyItem>(); p && !p->IsFood()) return PotionWanted(p, w);
+ 			const int cat = Category(a_obj);
+@@ -456,6 +458,11 @@ namespace FlipLoot {
+ 			const bool battle = a_fromKill || pc->IsInCombat();
+ 			float room = Room();
+ 			if (g_packOn && !battle) room -= kBonus;  // out of combat the pack bonus never piles on more
++			// Dec 17 (user: never over-encumber let loot in while full): fight loot waits in the spoils satchel and becomes yours
++			// when the fight ends, so it counts against your room too (it skipped the check before and was all handed over)
++			if (fight)
++				for (auto& [o, d] : spoils->GetInventory())
++					if (o && d.first > 0) room -= d.first * FlipWeights::Weight(o);
+ 			bool full = false;
+ 			const bool hive = !a_body && Hive(a_src);
+ 			Tally t;
+@@ -466,8 +473,8 @@ namespace FlipLoot {
+ 				if (a_body && g_stripOn && CraftOnly(obj)) continue;
+ 				if (!Wanted(obj, a_body && entry && entry->IsWorn())) continue;
+ 				std::int32_t c = count;
+-				const float w = obj->GetWeight();
+-				if (!fight && w > 0.0f && c * w > room && !g_cfg.always.contains(obj->GetFormID()) && !Satchel(obj)) {
++				const float w = FlipWeights::Weight(obj);
++				if (w > 0.0f && c * w > room && !g_cfg.always.contains(obj->GetFormID()) && !Satchel(obj)) {
+ 					if (battle && g_cfg.pack) {
+ 						if (!g_packOn) PackStart();
+ 						room += kBonus;
+@@ -501,14 +508,27 @@ namespace FlipLoot {
+ 			if (!sp) return;
+ 			auto inv = sp->GetInventory();
+ 			float weight = 0.0f;
+-			Tally t;
+ 			for (auto& [obj, data] : inv)
+-				if (obj && data.first > 0) { weight += data.first * obj->GetWeight(); t.Add(obj, data.first); }
+-			if (!t.gold && !t.count) return;
++				if (obj && data.first > 0) weight += data.first * FlipWeights::Weight(obj);
+ 			if (g_cfg.pack && !g_packOn && weight > Room()) PackStart();
+-			for (auto& [obj, data] : inv)
+-				if (obj && data.first > 0) Move(sp.get(), obj, data.second.get(), data.first, pc);
+-			if (g_cfg.notify) t.Show("Spoils: ", false);
++			// Dec 17: only what fits (never over-encumber); the rest waits in the satchel and comes once you have room
++			float room = Room();
++			bool full = false;
++			Tally t;
++			for (auto& [obj, data] : inv) {
++				if (!obj || data.first <= 0) continue;
++				std::int32_t c = data.first;
++				const float w = FlipWeights::Weight(obj);
++				if (g_cfg.stopHeavy && w > 0.0f && c * w > room && !g_cfg.always.contains(obj->GetFormID()) && !Satchel(obj)) {
++					c = room > 0.0f ? static_cast<std::int32_t>(room / w) : 0;
++					full = true;
++				}
++				if (c <= 0) continue;
++				if (w > 0.0f) room -= c * w;
++				Move(sp.get(), obj, data.second.get(), c, pc);
++				t.Add(obj, c);
++			}
++			if (g_cfg.notify && (t.gold || t.count)) t.Show("Spoils: ", full);
+ 		}
+ 
+ 		void Scan() {
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index 2be12d8..1f9df40 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -3516,6 +3516,13 @@ namespace FlipWeights {
+ 
+ 	void OnGameLoaded() { SKSE::GetTaskInterface()->AddTask([] { g_last = -1.f; Quiver(); }); }
+ 
++	// what one of these really weighs in your pack (ammo: the quiver carries it), for auto loot's carry room
++	float Weight(RE::TESBoundObject* a_obj) {
++		if (!a_obj) return 0.f;
++		if (const auto a = g_ammo.find(a_obj->GetFormID()); a != g_ammo.end()) return a->second;
++		return a_obj->GetWeight();
++	}
++
+ 	void Init() {
+ 		std::ifstream in("Data/SKSE/Plugins/EquipmentDurability/Weights.ini");
+ 		if (!in) { logger::info("FlipWeights: no Weights.ini"); return; }

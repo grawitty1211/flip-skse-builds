@@ -1,0 +1,221 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index 751cc0f..9f45439 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -2458,6 +2458,14 @@ namespace FlipGuides {
+ 			int                      tree = 0;
+ 			int                      tier = 1;
+ 			std::vector<RE::BGSPerk*> perks, reqs;
++			// Dec 18: a FLIP guide (json "levels") is read here, before the book opens (FLIP_CraftGuide's rules)
++			bool                     teach = false;
++			std::vector<int>         levels;
++			std::vector<RE::BGSPerk*> need1, need2;
++			std::vector<std::pair<RE::TESBoundObject*, std::size_t>> items;  // used up when perk i is learned
++			RE::ActorValue           av = RE::ActorValue::kNone;              // kNone: the character level
++			std::string              skill, label, icon;
++			RE::TESSound*            sound = nullptr;
+ 		};
+ 		constexpr const char* kTree[] = { "Alchemy", "Enchanting", "Speech", "Wayfarer", "Smithing" };
+ 		bool g_on = false;
+@@ -2638,6 +2646,156 @@ namespace FlipGuides {
+ 		};
+ 	}
+ 
++	// ---- Dec 18 (user): a guide is used up at once when you can learn from it - the book never opens, the "Unlocked"
++	// card shows right away (FLIP_CraftGuide.Announce, b612). When you can't, the corner note says why and the book
++	// opens as a normal book. Every way of reading calls BookMenu::OpenBookMenu (AE 51053) from three places: a book
++	// in the world (17840), the inventory and a container (51149, 51870); a guide in someone else's container only
++	// opens (take it first). Partly learnable: what can be learned is learned, the book stays.
++	namespace {
++		using Open_t = void(const RE::BSString&, const RE::ExtraDataList*, RE::TESObjectREFR*, RE::TESObjectBOOK*, const RE::NiPoint3&, const RE::NiMatrix3&, float, bool);
++		std::uintptr_t g_open = 0;
++		int g_read = 0;
++
++		RE::ActorValue SkillAV(const std::string& a_s) {
++			if (a_s == "Speechcraft") return RE::ActorValue::kSpeech;
++			if (a_s == "Lockpicking") return RE::ActorValue::kLockpicking;
++			if (a_s == "Alchemy") return RE::ActorValue::kAlchemy;
++			if (a_s == "Enchanting") return RE::ActorValue::kEnchanting;
++			if (a_s == "Smithing") return RE::ActorValue::kSmithing;
++			return RE::ActorValue::kNone;
++		}
++		std::string Blocked(RE::PlayerCharacter* pc, const Guide& g, std::size_t i, int a_have) {
++			for (auto* r : { i < g.need1.size() ? g.need1[i] : nullptr, i < g.need2.size() ? g.need2[i] : nullptr })
++				if (r && !pc->HasPerk(r)) return std::format("Learn {} first.", r->GetName());
++			if (i < g.levels.size() && a_have < g.levels[i]) {
++				if (g.av == RE::ActorValue::kNone) return std::format("Read again at level {}.", g.levels[i]);
++				return std::format("Read again at {} {}.", g.label.empty() ? g.skill : g.label, g.levels[i]);
++			}
++			for (auto& [obj, k] : g.items)
++				if (k == i && obj && pc->GetItemCount(obj) < 1) return std::format("Needs {}.", obj->GetName());
++			return {};
++		}
++		void Announce(std::string a_text, std::string a_icon) {
++			auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
++			if (!vm) return;
++			RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> cb;
++			vm->DispatchStaticCall("FLIP_CraftGuide", "Announce", RE::MakeFunctionArguments(std::move(a_text), std::move(a_icon)), cb);  // the vm owns the arguments
++		}
++		bool Read(RE::TESObjectREFR* a_ref, RE::TESObjectBOOK* a_book) {  // true: taught, the book must not open
++			auto* pc = PC();
++			const auto it = a_book ? g_byBook.find(a_book->GetFormID()) : g_byBook.end();
++			if (!g_on || !pc || it == g_byBook.end() || !g_guides[it->second].teach) return false;
++			const Guide& g = g_guides[it->second];
++			const bool lying = a_ref && a_ref != pc && !a_ref->IsDisabled();   // read where it lies in the world
++			if (!lying && Held(pc, a_book) <= 0) {
++				RE::DebugNotification("Take the guide first, then read it.");
++				return false;
++			}
++			const int have = g.av == RE::ActorValue::kNone ? pc->GetLevel() : static_cast<int>(pc->AsActorValueOwner()->GetBaseActorValue(g.av));
++			std::string learned, why;
++			int left = 0;
++			for (std::size_t i = 0; i < g.perks.size(); ++i) {
++				auto* k = g.perks[i];
++				if (!k || pc->HasPerk(k)) continue;
++				const std::string no = Blocked(pc, g, i, have);
++				if (!no.empty()) {
++					++left;
++					if (why.empty()) why = no;
++					continue;
++				}
++				for (auto& [obj, n] : g.items)
++					if (n == i && obj) pc->RemoveItem(obj, 1, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
++				pc->AddPerk(k);
++				if (!learned.empty()) learned += " and ";
++				learned += k->GetName();
++			}
++			if (learned.empty()) {
++				RE::DebugNotification(left ? why.c_str() : "You already know what this guide teaches.");
++				return false;  // nothing to learn now: it opens as a book
++			}
++			if (g.sound && g.sound->descriptor)
++				if (auto* am = RE::BSAudioManager::GetSingleton()) am->Play(g.sound->descriptor->GetFormID());
++			Announce(learned + " Unlocked", g.icon);
++			if (g_read++ < 100) logger::info("FlipGuides: read {} - learned {}{}", a_book->GetName(), learned, left ? std::format(" ({} later: {})", left, why) : std::string(" - used up"));
++			if (left > 0) {
++				RE::DebugNotification(("More in this book later. " + why).c_str());
++				return true;
++			}
++			// used up once the caller has finished with it (the inventory still holds its entry during this call)
++			const auto h = lying ? a_ref->GetHandle() : RE::ObjectRefHandle();
++			const RE::FormID id = a_book->GetFormID();
++			SKSE::GetTaskInterface()->AddTask([h, id, lying] {
++				auto* p = PC();
++				auto* b = RE::TESForm::LookupByID<RE::TESObjectBOOK>(id);
++				if (!p || !b) return;
++				if (lying) {
++					if (auto r = h.get(); r && !r->IsDisabled()) {
++						r->Disable();
++						r->SetDelete(true);
++					}
++					return;
++				}
++				if (Held(p, b) > 0) {
++					p->RemoveItem(b, 1, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
++					RE::SendUIMessage::SendInventoryUpdateMessage(p, nullptr);
++				}
++			});
++			return true;
++		}
++		void Open(const RE::BSString& a_desc, const RE::ExtraDataList* a_xl, RE::TESObjectREFR* a_ref, RE::TESObjectBOOK* a_book, const RE::NiPoint3& a_pos, const RE::NiMatrix3& a_rot, float a_scale, bool a_default) {
++			if (Read(a_ref, a_book)) return;
++			reinterpret_cast<Open_t*>(g_open)(a_desc, a_xl, a_ref, a_book, a_pos, a_rot, a_scale, a_default);
++		}
++		void HookReading() {
++			if (!REL::Module::IsAE()) { logger::warn("FlipGuides: instant reading is AE only (the book opens, the script does nothing)"); return; }
++			const std::uintptr_t open = REL::ID(51053).address();
++			const std::pair<std::uint64_t, std::uintptr_t> sites[] = { { 17840, 0x186 }, { 51149, 0x137 }, { 51870, 0x158 } };
++			int n = 0;
++			for (auto [id, off] : sites) {
++				const std::uintptr_t a = REL::ID(id).address() + off;
++				const auto* b = reinterpret_cast<const std::uint8_t*>(a);
++				if (b[0] != 0xE8 || a + 5 + *reinterpret_cast<const std::int32_t*>(a + 1) != open) {
++					logger::warn("FlipGuides: book-open call {} not found (another mod?), that way the book opens", id);
++					continue;
++				}
++				g_open = SKSE::GetTrampoline().write_call<5>(a, Open);
++				++n;
++			}
++			logger::info("FlipGuides: guides are read before they open ({} of 3 ways)", n);
++		}
++		// what the guides teach vs what the trees hold (PerkAdjuster adds perks after load): a tree perk no guide
++		// teaches can still be bought with perk points - logged once, a few seconds after the data loaded
++		void Audit() {
++			std::unordered_set<RE::BGSPerk*> taught;
++			for (auto& g : g_guides)
++				for (auto* p : g.perks) taught.insert(p);
++			auto* list = RE::ActorValueList::GetSingleton();
++			if (!list) return;
++			for (auto av : { RE::ActorValue::kAlchemy, RE::ActorValue::kEnchanting, RE::ActorValue::kSpeech, RE::ActorValue::kLockpicking, RE::ActorValue::kSmithing }) {
++				auto* info = list->actorValues[std::to_underlying(av)];
++				if (!info || !info->perkTree) continue;
++				std::vector<RE::BGSSkillPerkTreeNode*> todo{ info->perkTree };
++				std::unordered_set<RE::BGSSkillPerkTreeNode*> seen;
++				int all = 0, free = 0;
++				while (!todo.empty()) {
++					auto* n = todo.back();
++					todo.pop_back();
++					if (!n || !seen.insert(n).second) continue;
++					for (auto* c : n->children) todo.push_back(c);
++					for (auto* p = n->perk; p; p = p->nextPerk == n->perk ? nullptr : p->nextPerk) {
++						++all;
++						if (!taught.contains(p)) {
++							++free;
++							logger::info("FlipGuides: {} perk {} ({:08X}) has no guide", info->GetFullName(), p->GetName(), p->GetFormID());
++						}
++						if (all > 400) break;
++					}
++				}
++				logger::info("FlipGuides: {} tree: {} perks, {} without a guide", info->GetFullName(), all, free);
++			}
++		}
++	}
++
+ 	void Revert() { g_paid.clear(); }
+ 
+ 	// Dec 13: Speech / Wayfarer guides teach LoreRim's own perks again. Like Craft Guides does for Alchemy / Enchanting in
+@@ -2680,6 +2838,20 @@ namespace FlipGuides {
+ 				g.tier = x.value("tier", 1);
+ 				for (auto& p : x["perks"]) g.perks.push_back(Lookup<RE::BGSPerk>(p[1].get<std::uint32_t>(), p[0].get<std::string>()));
+ 				for (auto& p : x["reqs"]) g.reqs.push_back(Lookup<RE::BGSPerk>(p[1].get<std::uint32_t>(), p[0].get<std::string>()));
++				if (x.contains("levels")) {  // Dec 18: a FLIP guide, read here
++					const auto perk = [](const nlohmann::json& p) { return p.is_array() ? Lookup<RE::BGSPerk>(p[1].get<std::uint32_t>(), p[0].get<std::string>()) : nullptr; };
++					g.teach = true;
++					for (auto& v : x["levels"]) g.levels.push_back(v.get<int>());
++					for (auto& p : x["need1"]) g.need1.push_back(perk(p));
++					for (auto& p : x["need2"]) g.need2.push_back(perk(p));
++					for (auto& it : x["items"])
++						if (auto* o = Lookup<RE::TESBoundObject>(it[1].get<std::uint32_t>(), it[0].get<std::string>())) g.items.emplace_back(o, it[2].get<std::size_t>());
++					g.skill = x.value("skill", std::string());
++					g.label = x.value("label", std::string());
++					g.icon = x.value("icon", std::string());
++					g.av = SkillAV(g.skill);
++					if (x.contains("sound") && x["sound"].is_array()) g.sound = Lookup<RE::TESSound>(x["sound"][1].get<std::uint32_t>(), x["sound"][0].get<std::string>());
++				}
+ 				if (!g.book || g.perks.empty() || std::ranges::any_of(g.perks, [](auto* p) { return !p; })) {
+ 					missing++;
+ 					continue;
+@@ -2695,13 +2867,20 @@ namespace FlipGuides {
+ 		src->AddEventSink<RE::TESQuestStageEvent>(QuestSink::Get());
+ 		src->AddEventSink<RE::TESContainerChangedEvent>(BoxSink::Get());
+ 		SKSE::GetModCallbackEventSource()->AddEventSink(JobSink::Get());
+-		int per[5] = {}, locked = 0;
++		int per[5] = {}, locked = 0, teach = 0;
+ 		for (auto& g : g_guides) {
+ 			per[g.tree]++;
+-			if (g.tree == 2 || g.tree == 3)
++			if (g.teach || g.tree == 2 || g.tree == 3) {  // Dec 18: every FLIP guide's perks (the bard branch, Ordinator smithing too)
++				teach += g.teach;
+ 				for (auto* p : g.perks) locked += LockPerk(p);
++			}
+ 		}
+-		logger::info("FlipGuides: {} Speech / Wayfarer perks locked to their guides", locked);
++		logger::info("FlipGuides: {} perks locked to their guides ({} guides read here)", locked, teach);
++		HookReading();
++		std::thread([] {
++			std::this_thread::sleep_for(std::chrono::seconds(15));
++			SKSE::GetTaskInterface()->AddTask(Audit);
++		}).detach();
+ 		logger::info("FlipGuides: on - {} guides (alchemy {}, enchanting {}, speech {}, wayfarer {}, smithing {}; {} not loaded), quests {}%, jobs {}%, satchel box {:08X}",
+ 			g_guides.size(), per[0], per[1], per[2], per[3], per[4], missing, g_questPct, g_jobPct, g_box);
+ 	}

@@ -1,0 +1,218 @@
+diff --git a/src/Events.cpp b/src/Events.cpp
+index 10c70b7..89bc749 100644
+--- a/src/Events.cpp
++++ b/src/Events.cpp
+@@ -573,6 +573,7 @@ static std::int32_t OnUpdate() {
+ 		FlipSlow::Tick();
+ 		FlipDisease::Tick();
+ 		FlipCold::Tick();
++		FlipBeast::Tick();
+ 		FlipUpkeep::Tick();
+ 		FlipWeaponLock::Tick();
+ 		FlipSnapWatch::Tick();
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index 4e0db68..f021f04 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -3903,6 +3903,159 @@ namespace FlipHome {
+ 	}
+ }
+ 
++// =====================================================================================================================
++// Dec 17 (user): vampires and werewolves vs the needs. Native.ini [Beast] Enabled, FeedHunger (234), FeedThirst (300).
++//  - Vampire (your race has the Vampire keyword): only blood quenches your thirst. Water, wine, soups, the inn meal or
++//    breakfast and a night's sleep no longer lower it (undone at once; after a sleep it never ends below where it was when
++//    you lay down); a feed (any bite that runs the game's vampire feed: sleeping victims, sneak bites, Vampire Feeding
++//    Tweaks, vampire lord bites) empties it. Survival Mode already keeps a vampire's hunger off. A refused drink says so
++//    in the corner (once a minute at most).
++//  - Beast form (werewolf, werebear, vampire lord): Survival Mode already stops hunger, tiredness and cold while you're
++//    changed, but DVS kept adding thirst (time, stamina), hunger (health lost) and tiredness (magicka). Now all three stay
++//    where they were when you changed; they can only go down.
++//  - A werewolf feed (its health restore lands on you, Gorging too): hunger -FeedHunger (half the bar), thirst -FeedThirst
++//    (half the bar). You come back fed.
++namespace FlipBeast {
++	namespace {
++		bool g_on = false;
++		RE::TESGlobal *g_hunger = nullptr, *g_thirst = nullptr, *g_tired = nullptr;
++		RE::BGSKeyword* g_vampKw = nullptr;
++		RE::FormID g_feedA = 0, g_feedB = 0;
++		float g_feedHunger = 234.0f, g_feedThirst = 300.0f;
++		float g_allowT = -1.0f;  // a vampire's thirst may not go below this (except by a feed)
++		float g_preSleepT = -1.0f;
++		bool g_feeding = false, g_sleeping = false, g_beast = false;
++		double g_sleepUntil = 0.0, g_lastNote = -100.0, g_lastFeed = -100.0;
++		std::array<float, 3> g_hold{};
++		std::atomic<bool> g_wereFed{ false };
++
++		double Now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
++		bool Vampire(RE::Actor* a_pc) {
++			auto* r = a_pc->GetRace();
++			return g_vampKw && r && r->HasKeyword(g_vampKw);
++		}
++		void Lower(RE::TESGlobal* a_g, float a_by) {
++			if (a_g) a_g->value = (std::max)(0.0f, a_g->value - a_by);
++		}
++
++		struct Sinks :
++			RE::BSTEventSink<RE::TESMagicEffectApplyEvent>,
++			RE::BSTEventSink<RE::TESSleepStartEvent>,
++			RE::BSTEventSink<RE::TESSleepStopEvent>
++		{
++			static Sinks* Get() { static Sinks x; return &x; }
++			RE::BSEventNotifyControl ProcessEvent(const RE::TESMagicEffectApplyEvent* e, RE::BSTEventSource<RE::TESMagicEffectApplyEvent>*) override {
++				if (e && e->target && e->target->IsPlayerRef() && e->magicEffect && (e->magicEffect == g_feedA || e->magicEffect == g_feedB)) g_wereFed = true;
++				return RE::BSEventNotifyControl::kContinue;
++			}
++			RE::BSEventNotifyControl ProcessEvent(const RE::TESSleepStartEvent*, RE::BSTEventSource<RE::TESSleepStartEvent>*) override {
++				SKSE::GetTaskInterface()->AddTask([] {
++					g_sleeping = true;
++					auto* pc = PC();
++					g_preSleepT = pc && g_thirst && Vampire(pc) ? (std::min)((std::max)(g_thirst->value, g_allowT), 569.0f) : -1.0f;  // 569: Needs Tweaks' safe cap
++				});
++				return RE::BSEventNotifyControl::kContinue;
++			}
++			RE::BSEventNotifyControl ProcessEvent(const RE::TESSleepStopEvent*, RE::BSTEventSource<RE::TESSleepStopEvent>*) override {
++				SKSE::GetTaskInterface()->AddTask([] {
++					g_sleeping = false;
++					g_sleepUntil = Now() + 25.0;  // Needs Tweaks' wake-up hold and the inn breakfast are done by then
++				});
++				return RE::BSEventNotifyControl::kContinue;
++			}
++		};
++	}
++
++	void Revert() {
++		g_allowT = g_preSleepT = -1.0f;
++		g_feeding = g_sleeping = g_beast = false;
++		g_sleepUntil = 0.0;
++		g_wereFed = false;
++	}
++
++	void Tick() {
++		if (!g_on) return;
++		auto* pc = PC();
++		if (!pc || !pc->Is3DLoaded()) return;
++		const double now = Now();
++		if (g_wereFed.exchange(false) && now - g_lastFeed > 3.0) {  // the feed's restore can land twice (Gorging)
++			g_lastFeed = now;
++			Lower(g_hunger, g_feedHunger);
++			Lower(g_thirst, g_feedThirst);
++			logger::info("FlipBeast: werewolf feed - hunger {:.0f}, thirst {:.0f}", g_hunger ? g_hunger->value : -1.0f, g_thirst ? g_thirst->value : -1.0f);
++		}
++		auto* mc = RE::MenuControls::GetSingleton();
++		const bool beast = mc && mc->InBeastForm();
++		const std::array<RE::TESGlobal*, 3> gs{ g_hunger, g_thirst, g_tired };
++		if (beast && !g_beast)
++			for (std::size_t i = 0; i < 3; ++i) g_hold[i] = gs[i] ? gs[i]->value : 0.0f;
++		if (beast != g_beast) logger::info("FlipBeast: beast form {}", beast ? "on - needs held" : "off");
++		g_beast = beast;
++		if (beast)
++			for (std::size_t i = 0; i < 3; ++i)
++				if (gs[i]) {
++					if (gs[i]->value > g_hold[i] + 0.5f) gs[i]->value = g_hold[i];
++					else g_hold[i] = gs[i]->value;
++				}
++		if (!g_thirst || !Vampire(pc)) {
++			g_allowT = g_preSleepT = -1.0f;
++			g_feeding = false;
++			return;
++		}
++		auto* pk = pc->GetCurrentPackage();
++		const bool feeding = pk && pk->packData.packType == RE::PACKAGE_TYPE::kVampireFeed;
++		if (g_feeding && !feeding) {  // a feed has ended
++			g_thirst->value = 0.0f;
++			g_allowT = 0.0f;
++			if (g_preSleepT >= 0.0f) g_preSleepT = 0.0f;
++			logger::info("FlipBeast: vampire fed - thirst 0");
++		}
++		g_feeding = feeding;
++		if (g_sleeping || now < g_sleepUntil) return;
++		const float t = g_thirst->value;
++		if (g_preSleepT >= 0.0f) {  // sleep never quenches a vampire
++			if (t < g_preSleepT) g_thirst->value = g_preSleepT;
++			logger::info("FlipBeast: vampire woke - thirst {:.0f} (was {:.0f} at bedtime, {:.0f} after waking)", g_thirst->value, g_preSleepT, t);
++			g_allowT = g_thirst->value;
++			g_preSleepT = -1.0f;
++			return;
++		}
++		if (g_allowT < 0.0f || t >= g_allowT - 1.0f) {  // risen (or a hair's drift): fine
++			g_allowT = t;
++			return;
++		}
++		g_thirst->value = g_allowT;  // not blood: undone
++		logger::info("FlipBeast: vampire - thirst {:.0f} -> {:.0f} undone (not blood)", g_allowT, t);
++		if (now - g_lastNote > 60.0) {
++			g_lastNote = now;
++			RE::DebugNotification("Only blood quenches your thirst now.");
++		}
++	}
++
++	void Init() {
++		g_on = IniOn("Beast");
++		if (!g_on) return;
++		CSimpleIniA ini;
++		ini.SetUnicode();
++		if (ini.LoadFile("Data/SKSE/Plugins/EquipmentDurability/Native.ini") >= 0) {
++			g_feedHunger = static_cast<float>(ini.GetDoubleValue("Beast", "FeedHunger", 234.0));
++			g_feedThirst = static_cast<float>(ini.GetDoubleValue("Beast", "FeedThirst", 300.0));
++		}
++		g_hunger = Lookup<RE::TESGlobal>(0x81A, "ccQDRSSE001-SurvivalMode.esl");  // Survival_HungerNeedValue
++		g_tired = Lookup<RE::TESGlobal>(0x816, "ccQDRSSE001-SurvivalMode.esl");   // Survival_ExhaustionNeedValue
++		g_thirst = Lookup<RE::TESGlobal>(0x800, "DVSsurvivaltweaks.esp");         // Survival_ThirstValue
++		g_vampKw = RE::TESForm::LookupByID<RE::BGSKeyword>(0xA82BB);              // Vampire
++		if (auto* a = Lookup<RE::EffectSetting>(0xEC356, "Skyrim.esm")) g_feedA = a->GetFormID();     // werewolf feed health restore
++		if (auto* b = Lookup<RE::EffectSetting>(0x11CFC, "Dawnguard.esm")) g_feedB = b->GetFormID();  // ... with Gorging
++		auto* src = RE::ScriptEventSourceHolder::GetSingleton();
++		src->AddEventSink<RE::TESMagicEffectApplyEvent>(Sinks::Get());
++		src->AddEventSink<RE::TESSleepStartEvent>(Sinks::Get());
++		src->AddEventSink<RE::TESSleepStopEvent>(Sinks::Get());
++		logger::info("FlipBeast: on - hunger {} thirst {} tiredness {} vampire keyword {} werewolf feed effects {:X} / {:X}; a feed takes hunger -{:.0f}, thirst -{:.0f}",
++			g_hunger != nullptr, g_thirst != nullptr, g_tired != nullptr, g_vampKw != nullptr, g_feedA, g_feedB, g_feedHunger, g_feedThirst);
++	}
++}
++
+ 
+ namespace FlipTrophy {
+ 	namespace {
+diff --git a/src/FlipNative.h b/src/FlipNative.h
+index 2d14e91..29f2ede 100644
+--- a/src/FlipNative.h
++++ b/src/FlipNative.h
+@@ -110,6 +110,12 @@ namespace FlipHome {
+ 	void Load(SKSE::SerializationInterface* a_intfc, std::uint32_t a_length);
+ 	void Revert();
+ }
++// FLIP Dec 17: vampires drink only blood, beast form holds the needs, a werewolf feed fills you (Native.ini [Beast])
++namespace FlipBeast {
++	void Init();
++	void Tick();
++	void Revert();
++}
+ // FLIP Dec 17: animal lures (FlipFauna.cpp) - cooldowns in the cosave ('LURE'), PapyrusUtil overrides taken off after a load
+ namespace FlipLure {
+ 	void Save(SKSE::SerializationInterface* a_intfc);
+diff --git a/src/Prefix.cpp b/src/Prefix.cpp
+index 5dc2a37..83cdbc3 100644
+--- a/src/Prefix.cpp
++++ b/src/Prefix.cpp
+@@ -1386,7 +1386,7 @@ namespace Prefix {
+ 				}
+ 		}
+ 
+-		void Revert(SKSE::SerializationInterface*) { g_npc.clear(); g_applied = {}; g_oldHealRate = 0.0f; g_school = {}; g_spd = {}; g_move = 0.0f; FlipSave::Revert(); FlipTorch::Revert(); FlipLoot::Revert(); FlipPace::Revert(); FlipOutfit::Revert(); FlipFav::Revert(); FlipGuides::Revert(); FlipSlow::Revert(); FlipDisease::Revert(); FlipTrophy::Revert(); FlipFish::Revert(); FlipDemand::Revert(); FlipUpkeep::Revert(); }
++		void Revert(SKSE::SerializationInterface*) { g_npc.clear(); g_applied = {}; g_oldHealRate = 0.0f; g_school = {}; g_spd = {}; g_move = 0.0f; FlipSave::Revert(); FlipTorch::Revert(); FlipLoot::Revert(); FlipPace::Revert(); FlipOutfit::Revert(); FlipFav::Revert(); FlipGuides::Revert(); FlipSlow::Revert(); FlipDisease::Revert(); FlipTrophy::Revert(); FlipFish::Revert(); FlipDemand::Revert(); FlipUpkeep::Revert(); FlipBeast::Revert(); }
+ 	}
+ 
+ 	bool Enabled() { return g_enabled; }
+diff --git a/src/main.cpp b/src/main.cpp
+index de71c15..9cb9ae2 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -85,6 +85,7 @@ static void SKSEMessageHandler(SKSE::MessagingInterface::Message* message)
+ 		FlipFPDir::Init();
+ 		FlipTools::Init();
+ 		FlipDisease::Init();
++		FlipBeast::Init();
+ 		FlipTrophy::Init();
+ 		FlipFish::Init();
+ 		FlipPerkTree::Init();

@@ -1,0 +1,13 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index 2968816..751cc0f 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -5987,7 +5987,7 @@ namespace FlipTariff {
+ 		using Sub = RE::CraftingSubMenus::CraftingSubMenu;
+ 		using CO = RE::CraftingSubMenus::ConstructibleObjectMenu;
+ 		using SM = RE::CraftingSubMenus::SmithingMenu;
+-		using AM = RE::CraftingSubMenus::AlchemyMenu;
++		using AM = RE::CraftingSubMenus::CraftingSubMenus::AlchemyMenu;  // CommonLib nests it one namespace deeper
+ 		using EM = RE::CraftingSubMenus::EnchantConstructMenu;
+ 		enum class Kind { kNone, kMake, kImprove, kBrew, kEnchant, kDisenchant };
+ 		constexpr std::uint32_t kDisenchantFlags = 0x2 | 0x8;  // EnchantConstructMenu FilterFlag DisenchantWeapon / DisenchantArmor

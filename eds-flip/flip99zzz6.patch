@@ -1,0 +1,180 @@
+diff --git a/src/FlipFauna.cpp b/src/FlipFauna.cpp
+index 602b4b7..69fb620 100644
+--- a/src/FlipFauna.cpp
++++ b/src/FlipFauna.cpp
+@@ -21,6 +21,7 @@
+ #include "SimpleIni.h"
+ #include <cctype>
+ #include <cmath>
++#include <random>
+ #include <cstdlib>
+ #include <algorithm>
+ #include <atomic>
+@@ -42,6 +43,8 @@ namespace FlipFauna {
+ 		struct Rule {
+ 			std::vector<RE::TESBoundObject*> extras;
+ 			bool prey = false;  // cows / pheasants may join (non-snow)
++			int own = 0;        // how many of the extras are the spawn point's own kind (they come first)
++			int area = 0;       // Dec 17: 1 predator, 2 predator in snow, 3 predator in forest, 4 prey, 5 prey in marsh
+ 		};
+ 		std::unordered_map<RE::FormID, Rule> g_rules;  // spawn point base -> who joins it
+ 		std::unordered_set<RE::FormID> g_extraBases;   // to recognise companions (also after a load)
+@@ -49,7 +52,19 @@ namespace FlipFauna {
+ 		struct Extra { RE::ObjectRefHandle h; RE::FormID origin = 0; double born = 0; bool off = false; };
+ 		std::vector<Extra> g_extras;
+ 		std::vector<RE::ObjectRefHandle> g_pending;  // spawn points seen attaching, served on the next quiet tick
+-		RE::TESBoundObject *g_cow = nullptr, *g_pheasant = nullptr;
++		RE::TESBoundObject *g_cow = nullptr, *g_pheasant = nullptr, *g_hare = nullptr;
++		// Dec 17 (user: more variety, goblin squads, some trolls, wandering hunters, mudcrabs and spriggans): some predator
++		// points get a goblin squad (3-4 different goblins: TDG's Goblins Around Skyrim by your level + the CC goblins), a
++		// troll (frost troll in snow, sometimes a troll cub) or, in forests, a spriggan with its bear / sabre cat instead of
++		// their extra wolves; some prey points a wandering hunter (sells lures, buys hides) instead of a rabbit; marsh prey
++		// points mudcrabs instead of 2 rabbits. Which point gets what is fixed per point. Native.ini [Fauna] GoblinShare,
++		// TrollShare, SprigganShare, HunterShare, MarshCrabs.
++		std::vector<std::pair<RE::TESBoundObject*, int>> g_gobs;  // TDG goblins and the level they need
++		std::vector<RE::TESBoundObject*> g_ccGobs, g_hunters, g_sprigPets;
++		RE::TESBoundObject *g_troll = nullptr, *g_trollFrost = nullptr, *g_cub = nullptr, *g_cubFrost = nullptr, *g_spriggan = nullptr,
++		                   *g_crabM = nullptr, *g_crabL = nullptr;
++		float g_gobShare = 0.15f, g_trollShare = 0.08f, g_sprigShare = 0.04f, g_hunterShare = 0.04f;
++		int g_marshCrabs = 2, g_squads = 0;
+ 		int g_placed = 0;
+ 		double g_lastLoad = -100.0;
+ 		float g_hareHealth = 0.0f;  // Dec 15v (user: rabbits as easy as a pheasant - one hit): wild hares' base health, 0 = as is
+@@ -111,6 +126,25 @@ namespace FlipFauna {
+ 			return static_cast<float>(((a_id ^ a_salt) * 2654435761u) >> 16 & 0xFFFF) / 65535.0f;
+ 		}
+ 
++		std::vector<RE::TESBoundObject*> Squad() {  // the strongest goblin your level allows leads, the rest all different
++			static std::mt19937 rng{ std::random_device{}() };
++			auto* pc = RE::PlayerCharacter::GetSingleton();
++			const int lvl = pc ? pc->GetLevel() : 1;
++			std::vector<RE::TESBoundObject*> pool = g_ccGobs, out;
++			RE::TESBoundObject* lead = nullptr;
++			for (auto& [b, need] : g_gobs)
++				if (lvl >= need) {
++					if (lead) pool.push_back(lead);
++					lead = b;
++				}
++			std::shuffle(pool.begin(), pool.end(), rng);
++			const auto n = static_cast<std::size_t>(std::uniform_int_distribution<int>(3, 4)(rng));
++			if (lead) out.push_back(lead);
++			for (auto* b : pool)
++				if (out.size() < n) out.push_back(b);
++			return out;
++		}
++
+ 		void Spawn(RE::ObjectRefHandle a_h) {
+ 			auto ref = a_h.get();
+ 			auto* orig = ref ? ref->As<RE::Actor>() : nullptr;
+@@ -123,6 +157,40 @@ namespace FlipFauna {
+ 				g_cleared.erase(c);
+ 			}
+ 			std::vector<RE::TESBoundObject*> want = it->second.extras;
++			const auto& rule = it->second;
++			const RE::FormID id = orig->GetFormID();
++			if (rule.area >= 1 && rule.area <= 3) {  // predators: some points get goblins / a troll / a spriggan instead of the wolves
++				const float r = Roll(id, 0x60B1);
++				std::vector<RE::TESBoundObject*> alt;
++				if (r < g_gobShare) {
++					alt = Squad();
++					if (++g_squads <= 5) logger::info("FlipFauna: goblin squad of {} at {} {:08X}", alt.size(), orig->GetName(), id);
++				} else if (r < g_gobShare + g_trollShare) {
++					alt.push_back(rule.area == 2 ? g_trollFrost : g_troll);
++					if (Roll(id, 0xC0B) < 0.35f) alt.push_back(rule.area == 2 ? g_cubFrost : g_cub);
++				} else if (rule.area == 3 && r < g_gobShare + g_trollShare + g_sprigShare && !g_sprigPets.empty()) {
++					alt.push_back(g_spriggan);
++					alt.push_back(g_sprigPets[Roll(id, 0x5E7) < 0.5f ? 0 : g_sprigPets.size() - 1]);
++				}
++				std::erase(alt, nullptr);
++				if (!alt.empty()) {
++					want.resize((std::min)(want.size(), static_cast<std::size_t>(rule.own)));
++					want.insert(want.end(), alt.begin(), alt.end());
++				}
++			} else if (rule.area >= 4) {  // prey: mudcrabs in marshes, now and then a hunter, both instead of rabbits
++				int crabs = rule.area == 5 ? g_marshCrabs : 0;
++				bool hunter = !g_hunters.empty() && Roll(id, 0x4A7) < g_hunterShare;
++				for (std::size_t i = want.size(); i-- > static_cast<std::size_t>(rule.own);) {
++					if (want[i] != g_hare) continue;
++					if (hunter) {
++						want[i] = g_hunters[static_cast<std::size_t>(Roll(id, 0x4A8) * g_hunters.size()) % g_hunters.size()];
++						hunter = false;
++					} else if (crabs > 0 && g_crabM) {
++						want[i] = Roll(id, 0xC2 + static_cast<std::uint32_t>(i)) < 0.3f && g_crabL ? g_crabL : g_crabM;
++						--crabs;
++					}
++				}
++			}
+ 			if (it->second.prey) {
+ 				if (g_cow && Roll(orig->GetFormID(), 0xC0) < 0.25f) want.push_back(g_cow);
+ 				if (g_pheasant && Roll(orig->GetFormID(), 0xB1) < 0.5f) want.push_back(g_pheasant);
+@@ -309,23 +377,48 @@ namespace FlipFauna {
+ 		g_hareSpeedMult = std::clamp(static_cast<float>(ini.GetDoubleValue("Fauna", "HareSpeedMult", 0.0)), 0.0f, 100.0f);
+ 		SlowHares(static_cast<float>(ini.GetDoubleValue("Fauna", "HareScale", 2.0)), static_cast<float>(ini.GetDoubleValue("Fauna", "HareSpeed", 0.4)));
+ 		auto* hare = Sky(0x6DC9D);     // EncHare
++		g_hare = hare;
+ 		auto* wolf = Sky(0x23ABE);     // EncWolf
+ 		auto* wolfIce = Sky(0x23ABF);  // EncWolfIce
+ 		g_cow = Sky(0x23A90);          // EncCow
+ 		g_pheasant = Mod(0x9A1, "BIRDS.esl");  // Edmond's Nature Series EN_EncPheasant
+-		auto mix = [](RE::TESBoundObject* a_same, int a_n, RE::TESBoundObject* a_other, int a_m, bool a_prey) {
++		auto mix = [](RE::TESBoundObject* a_same, int a_n, RE::TESBoundObject* a_other, int a_m, bool a_prey, int a_area = 0) {
+ 			Rule r;
+ 			r.prey = a_prey;
++			r.own = a_n;
++			r.area = a_area;
+ 			for (int i = 0; i < a_n; ++i) r.extras.push_back(a_same);
+ 			for (int i = 0; i < a_m; ++i) r.extras.push_back(a_other);
+ 			return r;
+ 		};
+ 		// regional prey lists: Plains, Forest, Canyon, Marsh / MountainSnow, SnowFields
+-		for (RE::FormID id : { 0x422B1, 0x422AF, 0x422B4, 0x42478 }) g_rules[id] = mix(Sky(id), preySame, hare, preyHares, true);
+-		for (RE::FormID id : { 0x422B2, 0x65A3B }) g_rules[id] = mix(Sky(id), preySame, hare, preyHares, false);
++		for (RE::FormID id : { 0x422B1, 0x422AF, 0x422B4, 0x42478 }) g_rules[id] = mix(Sky(id), preySame, hare, preyHares, true, id == 0x42478 ? 5 : 4);
++		for (RE::FormID id : { 0x422B2, 0x65A3B }) g_rules[id] = mix(Sky(id), preySame, hare, preyHares, false, 4);
+ 		// regional predator lists: Forest, Plains, Canyon, Hills, Marsh / MountainSnow, CoastSnow, ForestSnow
+-		for (RE::FormID id : { 0x1E7A0, 0x1E7A1, 0x422B3, 0xDC5A3, 0x422B7 }) g_rules[id] = mix(Sky(id), half, wolf, copies - half, false);
+-		for (RE::FormID id : { 0x1E7A3, 0x422B5, 0x422B0 }) g_rules[id] = mix(Sky(id), half, wolfIce, copies - half, false);
++		for (RE::FormID id : { 0x1E7A0, 0x1E7A1, 0x422B3, 0xDC5A3, 0x422B7 }) g_rules[id] = mix(Sky(id), half, wolf, copies - half, false, id == 0x1E7A0 ? 3 : 1);
++		for (RE::FormID id : { 0x1E7A3, 0x422B5, 0x422B0 }) g_rules[id] = mix(Sky(id), half, wolfIce, copies - half, false, 2);
++		// Dec 17: who else can turn up (see Squad / Spawn)
++		g_gobShare = std::clamp(static_cast<float>(ini.GetDoubleValue("Fauna", "GoblinShare", 0.15)), 0.0f, 1.0f);
++		g_trollShare = std::clamp(static_cast<float>(ini.GetDoubleValue("Fauna", "TrollShare", 0.08)), 0.0f, 1.0f);
++		g_sprigShare = std::clamp(static_cast<float>(ini.GetDoubleValue("Fauna", "SprigganShare", 0.04)), 0.0f, 1.0f);
++		g_hunterShare = std::clamp(static_cast<float>(ini.GetDoubleValue("Fauna", "HunterShare", 0.04)), 0.0f, 1.0f);
++		g_marshCrabs = std::clamp(static_cast<int>(ini.GetLongValue("Fauna", "MarshCrabs", 2)), 0, 9);
++		static constexpr std::pair<RE::FormID, int> kGobs[] = { { 0x813, 1 }, { 0x812, 6 }, { 0x815, 11 }, { 0x816, 16 }, { 0x817, 21 }, { 0x818, 26 } };
++		for (const auto& [local, need] : kGobs)  // Goblin, Skirmisher, Berserker, Elite, Veteran, Warlord
++			if (auto* b = Mod(local, "tdgsseGoblinsAroundSkyrim.esl")) g_gobs.emplace_back(b, need);
++		for (RE::FormID local : { 0x806, 0x809, 0x808, 0xB2D })
++			if (auto* b = Mod(local, "ccbgssse040-advobgobs.esl")) g_ccGobs.push_back(b);  // the CC goblins: three fighters and the hammer one
++		g_troll = Sky(0x23ABA);       // EncTroll
++		g_trollFrost = Sky(0x23ABB);  // EncTrollFrost
++		g_cub = Mod(0x803, "mihailtrollcub.esp");
++		g_cubFrost = Mod(0x806, "mihailtrollcub.esp");
++		g_spriggan = Sky(0x23AB9);    // EncSpriggan + EncBearSprigganCompanion / EncSabreCatSprigganCompanion
++		for (RE::FormID p : { 0xC96C2, 0xC96BF })
++			if (auto* b = Sky(p)) g_sprigPets.push_back(b);
++		for (RE::FormID h : { 0x73FBD, 0x73FBF, 0x73FC0, 0x73FC1, 0xBFB45, 0xBFB46, 0xBFB47, 0xBFB48 })  // EncHunter Imperial / Nord / Redguard / Wood Elf, M and F
++			if (auto* b = Sky(h)) g_hunters.push_back(b);
++		g_crabM = Sky(0xE4010);  // EncMudcrabMedium
++		g_crabL = Sky(0xE4011);  // EncMudcrabLarge
+ 		// fixed ones: hare (its own count), wolf, ice wolf, skeever, deer (2), elk (2), fox, arctic fox, wild goat
+ 		g_rules[0x6DC9D] = mix(hare, hareCopies, nullptr, 0, false);
+ 		for (RE::FormID id : { 0x23ABE, 0x23ABF, 0x23AB7, 0x829B3, 0x829B6, 0x2EBE2 }) g_rules[id] = mix(Sky(id), copies, nullptr, 0, false);
+@@ -338,8 +431,15 @@ namespace FlipFauna {
+ 			std::erase(r.extras, nullptr);
+ 			for (auto* b : r.extras) g_extraBases.insert(b->GetFormID());
+ 		}
+-		for (auto* b : { g_cow, g_pheasant })
++		for (auto* b : { g_cow, g_pheasant, g_troll, g_trollFrost, g_cub, g_cubFrost, g_spriggan, g_crabM, g_crabL })
+ 			if (b) g_extraBases.insert(b->GetFormID());
++		for (auto& [b, need] : g_gobs) g_extraBases.insert(b->GetFormID());
++		for (auto* v : { &g_ccGobs, &g_hunters, &g_sprigPets })
++			for (auto* b : *v) g_extraBases.insert(b->GetFormID());
++		logger::info("FlipFauna: variety - goblins {} + {} CC ({:.0f}% of predator points), trolls {} / {} cubs {} / {} ({:.0f}%), spriggan {} + {} pets ({:.0f}% of forest ones), "
++		             "{} hunters ({:.0f}% of prey points), marsh mudcrabs {}",
++			g_gobs.size(), g_ccGobs.size(), g_gobShare * 100.0f, g_troll != nullptr, g_trollFrost != nullptr, g_cub != nullptr, g_cubFrost != nullptr, g_trollShare * 100.0f,
++			g_spriggan != nullptr, g_sprigPets.size(), g_sprigShare * 100.0f, g_hunters.size(), g_hunterShare * 100.0f, g_crabM ? g_marshCrabs : 0);
+ 		RE::ScriptEventSourceHolder::GetSingleton()->AddEventSink<RE::TESCellAttachDetachEvent>(Sink::Get());
+ 		std::thread([] {
+ 			for (;;) {

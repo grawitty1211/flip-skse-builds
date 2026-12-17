@@ -1,0 +1,427 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index 5f7380f..2968816 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -3853,6 +3853,29 @@ namespace FlipHome {
+ 		g_cargoHome = -1;
+ 	}
+ 
++	// Dec 17 (crafting tariff): is this station at one of your own homes? Its cell is the home's (or one of its cells), or
++	// it stands at the same player-house location as the home (outdoor forges and workbenches), and the home is yours
++	// (Owned: bought, visited as owner, or its box used). A bought interior not in Homes.ini: your cell at a player house.
++	bool AtOwnedHome(RE::TESObjectREFR* a_ref) {
++		if (!a_ref) return false;
++		const auto house = [](RE::BGSLocation* a_loc) {
++			for (int i = 0; a_loc && i < 8; a_loc = a_loc->parentLoc, ++i)
++				if (a_loc->HasKeywordString("LocTypePlayerHouse")) return a_loc;
++			return static_cast<RE::BGSLocation*>(nullptr);
++		};
++		auto* cell = a_ref->GetParentCell();
++		auto* here = house(a_ref->GetCurrentLocation());
++		if (!here && cell) here = house(cell->GetLocation());
++		const RE::FormID cid = cell ? cell->GetFormID() : 0;
++		for (const auto& h : g_homes) {
++			if (!Owned(h)) continue;
++			if (cid && (cid == h.main || std::find(h.cells.begin(), h.cells.end(), cid) != h.cells.end())) return true;
++			if (here)
++				if (auto* hc = RE::TESForm::LookupByID<RE::TESObjectCELL>(h.main); hc && house(hc->GetLocation()) == here) return true;
++		}
++		return cell && cell->IsInteriorCell() && here && Mine(cell->GetOwner());
++	}
++
+ 	void Init() {
+ 		std::ifstream in("Data/SKSE/Plugins/EquipmentDurability/Homes.ini");
+ 		if (!in) { logger::info("FlipHome: no Homes.ini"); return; }
+@@ -4123,7 +4146,7 @@ namespace FlipSharp {
+ //  - Price by material (the repair kit tiers, FlipRepair::TierOf): Native.ini [Service] Prices (wood 100, hide / leather
+ //    150, iron 200, steel 350, silver 500, falmer 700, scaled 800, nordic 1200, dwarven 800, elven 900, orcish 1000, glass
+ //    1800, ebony 2800, chitin / bonemold 700, dragon 4000, daedric 5000, stalhrim 3200); a repair costs RepairShare (0.75).
+-//  - Repair: anything worn down (condition under 100 %) back to 100 %. Reforge: a new prefix (never the one it has),
++//  - Repair: broken pieces only (user, Dec 17; worn ones are the Maintenance section's job) back to 100 %. Reforge: a new prefix (never the one it has),
+ //    plain odds - luck only, Smithing doesn't lean it any more.
+ namespace FlipService {
+ 	namespace {
+@@ -4180,7 +4203,7 @@ namespace FlipService {
+ 					if (!xl) continue;
+ 					const char* dn = xl->GetDisplayName(e->object);
+ 					const std::string name = Clean(dn ? dn : (e->object->GetName() ? e->object->GetName() : ""));
+-					if (auto* xh = xl->GetByType<RE::ExtraHealth>(); xh && xh->health != 0.0f && xh->health < 0.9995f)   // 0 = never set (old EDS bug)
++					if (auto* xh = xl->GetByType<RE::ExtraHealth>(); xh && xh->health < 0.0f)   // Dec 17 (user): broken pieces only (EDS: health -1)
+ 						g_rep.push_back({ e->object, xl, xh->health, Price(e->object, true), name });
+ 					if (Prefix::CanReforge(e->object, xl)) {
+ 						const bool on = xl->HasType(RE::ExtraDataType::kWorn) || xl->HasType(RE::ExtraDataType::kWornLeft);
+@@ -5941,3 +5964,346 @@ namespace FlipPerkTree {
+ 
+ bool FlipLidsSaveShut() { return FlipLids::SaveShut(); }
+ void FlipLidsSaveOpen() { FlipLids::SaveOpen(); }
++
++// ===================================================================================================================== FlipTariff
++// FLIP Dec 17 (user): every craft at every station costs a tariff "to the hold": 20% of the item's value, paid in gold
++// before the craft can happen. No gold = nothing is made (the "no" sound and a corner note). The price is on the craft
++// button ("Craft  (24 gold)", craftingmenu.swf v24 reads _root.FLIP_TarText). One craft = one payment, however many
++// the recipe makes, and only real crafts are paid: the gold goes once the game has made it (the made item's count went
++// up, the improved piece changed, the ingredients / the disenchanted piece / the soul gem were used up, or the game's
++// ItemCrafted event). A craft that never happens (a "no" in a confirm box) costs nothing.
++// Value: the made item (forge, smelter, cooking, any recipe list); tanning rack: the hide(s) used; improving
++// (grindstone, workbench): the piece itself; alchemy: the potion; enchanting: the new item; disenchanting: the piece.
++// Free at your own homes once they are yours, their outdoor stations too (FlipHome::AtOwnedHome).
++// Native.ini [Tariff] Enabled, Rate (0.20).
++// Where the game crafts (AE 1.6.1170, read from its code Dec 17): recipe lists (forge, smelter, tanning rack, cooking)
++// craft on the menu's "ChooseItem" call (FxDelegate::Callback, vfunc 1 of its vtable, every GameDelegate call of every
++// menu goes through it); improving, alchemy and enchanting craft on the XButton user event (the submenu's
++// ProcessUserEvent, vfunc 5; the mouse Craft button queues the same event); disenchanting is "ChooseItem" on a
++// disenchant entry of the enchanter. The pending payment is checked again every frame (CraftingMenu::AdvanceMovie) for
++// crafts that wait on a confirm box or the enchanted item's name.
++namespace FlipTariff {
++	namespace {
++		using Sub = RE::CraftingSubMenus::CraftingSubMenu;
++		using CO = RE::CraftingSubMenus::ConstructibleObjectMenu;
++		using SM = RE::CraftingSubMenus::SmithingMenu;
++		using AM = RE::CraftingSubMenus::AlchemyMenu;
++		using EM = RE::CraftingSubMenus::EnchantConstructMenu;
++		enum class Kind { kNone, kMake, kImprove, kBrew, kEnchant, kDisenchant };
++		constexpr std::uint32_t kDisenchantFlags = 0x2 | 0x8;  // EnchantConstructMenu FilterFlag DisenchantWeapon / DisenchantArmor
++
++		bool g_on = false;
++		float g_rate = 0.2f;
++		RE::TESBoundObject* g_gold = nullptr;
++		RE::BGSKeyword* g_tanning = nullptr;
++		std::uintptr_t g_coV = 0, g_smV = 0, g_amV = 0, g_emV = 0;
++		RE::GFxMovieView* g_view = nullptr;  // the open crafting menu's movie and submenu (from its AdvanceMovie; compared, not
++		Sub* g_sub = nullptr;                // used, outside it)
++		int g_home = -1;                     // -1 not checked yet this time, 0 no, 1 at one of your homes
++		std::string g_shown;
++		int g_frame = 0, g_logged = 0;
++		std::atomic<bool> g_crafted{ false };
++
++		struct Plan {
++			Kind kind = Kind::kNone;
++			int cost = 0;
++			std::string what;
++			std::vector<std::pair<RE::TESBoundObject*, int>> counts;  // made item (up) or used items (down)
++			RE::TESBoundObject* piece = nullptr;                      // improving: the piece, and its condition signature
++			double sig = 0.0, t0 = 0.0;
++		} g_pend;
++
++		std::uintptr_t VT(const void* a) { return a ? *reinterpret_cast<const std::uintptr_t*>(a) : 0; }
++		int Count(RE::TESBoundObject* a) { return PC() && a ? PC()->GetItemCount(a) : 0; }
++		int Gold() { return Count(g_gold); }
++		int Fee(double a_value) { return a_value > 0.0 ? (std::max)(1, static_cast<int>(std::lround(a_value * g_rate))) : 0; }
++		std::string Name(RE::TESForm* a) {
++			const char* n = a ? a->GetName() : nullptr;
++			return n && *n ? n : "that";
++		}
++		double Sig(RE::TESBoundObject* a_obj) {  // every copy's condition: changes when one is improved
++			double s = 0.0;
++			auto* changes = PC() ? PC()->GetInventoryChanges() : nullptr;
++			if (!a_obj || !changes || !changes->entryList) return s;
++			for (auto* e : *changes->entryList) {
++				if (!e || e->object != a_obj || !e->extraLists) continue;
++				for (auto* xl : *e->extraLists) {
++					if (!xl) continue;
++					auto* xh = xl->GetByType<RE::ExtraHealth>();
++					s += (xh ? xh->health : 1.0) * 1000.0 + xl->GetCount();
++				}
++			}
++			return s;
++		}
++		bool HasParts(RE::BGSConstructibleObject* a_r) {
++			bool ok = true;
++			a_r->requiredItems.ForEachContainerObject([&](RE::ContainerObject& c) {
++				if (c.obj && Count(c.obj) < std::abs(c.count)) {
++					ok = false;
++					return RE::BSContainer::ForEachResult::kStop;
++				}
++				return RE::BSContainer::ForEachResult::kContinue;
++			});
++			return ok;
++		}
++		double MakeValue(RE::BGSConstructibleObject* a_r) {  // the made item; at a tanning rack the hide(s) used
++			if (!a_r) return 0.0;
++			if (g_tanning && a_r->benchKeyword == g_tanning) {
++				double v = 0.0;
++				a_r->requiredItems.ForEachContainerObject([&](RE::ContainerObject& c) {
++					if (c.obj) v += static_cast<double>((std::max)(0, c.obj->GetGoldValue())) * std::abs(c.count);
++					return RE::BSContainer::ForEachResult::kContinue;
++				});
++				return v;
++			}
++			return a_r->createdItem ? static_cast<double>((std::max)(0, a_r->createdItem->GetGoldValue())) : 0.0;
++		}
++
++		// what a craft would cost (and, a_full, what to watch to know it happened)
++		Plan PlanMake(CO* m, std::int64_t a_idx, bool a_full) {
++			Plan p;
++			if (a_idx < 0 || a_idx >= static_cast<std::int64_t>(m->recipes.size())) return p;
++			auto* r = m->recipes[static_cast<std::uint32_t>(a_idx)].constructibleObject;
++			if (!r || (a_full && !HasParts(r))) return p;
++			auto* made = r->createdItem ? r->createdItem->As<RE::TESBoundObject>() : nullptr;
++			p.kind = Kind::kMake;
++			p.cost = Fee(MakeValue(r));
++			p.what = Name(made);
++			if (a_full && made) p.counts.emplace_back(made, Count(made));
++			return p;
++		}
++		Plan PlanImprove(SM* m, bool a_full) {
++			Plan p;
++			std::int64_t idx = m->selectedIndex;
++			if (!a_full && idx < 0) idx = static_cast<std::int64_t>(m->currentIndex);
++			if (idx < 0 || idx >= static_cast<std::int64_t>(m->recipes.size())) return p;
++			auto& e = m->recipes[static_cast<std::uint32_t>(idx)];
++			auto* piece = e.item ? e.item->As<RE::TESBoundObject>() : nullptr;
++			if (!piece || !e.constructibleObject) return p;
++			if (a_full && (e.unk28 == std::byte{ 0 } || e.unk29 == std::byte{ 0 })) return p;  // the game won't improve it
++			p.kind = Kind::kImprove;
++			p.cost = Fee((std::max)(0, piece->GetGoldValue()));
++			p.what = Name(piece);
++			if (a_full) {
++				p.piece = piece;
++				p.sig = Sig(piece);
++			}
++			return p;
++		}
++		Plan PlanBrew(AM* m, bool a_full) {
++			Plan p;
++			if (m->selectedIndexes.size() < 2 || !m->resultPotion) return p;
++			const double v = m->resultPotionEntry ? m->resultPotionEntry->GetValue() : m->resultPotion->CalculateTotalGoldValue();
++			p.kind = Kind::kBrew;
++			p.cost = Fee(v);
++			p.what = "the potion";
++			if (a_full)
++				for (std::uint32_t i = 0; i < m->selectedIndexes.size(); ++i) {
++					const auto k = m->selectedIndexes[i];
++					if (k >= m->ingredientEntries.size()) continue;
++					auto* ie = m->ingredientEntries[k].ingredient;
++					if (ie && ie->object) p.counts.emplace_back(ie->object, Count(ie->object));
++				}
++			return p;
++		}
++		Plan PlanEnchant(EM* m, bool a_full) {
++			Plan p;
++			auto* item = m->selected.item.get();
++			auto* gem = m->selected.soulGem.get();
++			if (m->currentCategory.underlying() == 0 || !item || !item->data || !gem || !gem->data || m->selected.effects.empty()) return p;
++			p.kind = Kind::kEnchant;
++			p.cost = Fee(m->craftItemPreview ? m->craftItemPreview->GetValue() : item->data->GetValue());
++			p.what = Name(item->data->object);
++			if (a_full && gem->data->object) p.counts.emplace_back(gem->data->object, Count(gem->data->object));
++			return p;
++		}
++		Plan PlanDisenchant(EM* m, std::int64_t a_idx, bool a_full) {
++			Plan p;
++			if (a_idx < 0 || a_idx >= static_cast<std::int64_t>(m->listEntries.size())) return p;
++			auto* ce = m->listEntries[static_cast<std::uint32_t>(a_idx)].get();
++			if (!ce || !(ce->filterFlag.underlying() & kDisenchantFlags)) return p;
++			auto* ic = static_cast<EM::ItemChangeEntry*>(ce);
++			if (!ic->data || !ic->data->object) return p;
++			p.kind = Kind::kDisenchant;
++			p.cost = Fee(ic->data->GetValue());
++			p.what = Name(ic->data->object);
++			if (a_full) p.counts.emplace_back(ic->data->object, Count(ic->data->object));
++			return p;
++		}
++		Plan Current(Sub* a_sub) {  // what the craft button would cost now (for the button text)
++			const auto v = VT(a_sub);
++			if (v == g_coV) { auto* m = static_cast<CO*>(a_sub); return PlanMake(m, m->currentIndex, false); }
++			if (v == g_smV) return PlanImprove(static_cast<SM*>(a_sub), false);
++			if (v == g_amV) return PlanBrew(static_cast<AM*>(a_sub), false);
++			if (v == g_emV) {
++				auto* m = static_cast<EM*>(a_sub);
++				if (m->currentCategory.underlying() == 0) return m->hasHighlightedEntry ? PlanDisenchant(m, m->highlightIndex, false) : Plan{};
++				return PlanEnchant(m, false);
++			}
++			return {};
++		}
++
++		void Home() {
++			if (g_home >= 0) return;
++			auto ref = PC() ? PC()->GetOccupiedFurniture().get() : RE::NiPointer<RE::TESObjectREFR>();
++			g_home = FlipHome::AtOwnedHome(ref.get()) ? 1 : 0;
++			if (g_logged < 200) {
++				++g_logged;
++				logger::info("FlipTariff: station {:X} - {}", ref ? ref->GetFormID() : 0, g_home ? "your home, no tariff" : "tariff");
++			}
++		}
++		bool Gate(Plan a_p) {  // false: refused, nothing may be made
++			Home();
++			if (a_p.kind == Kind::kNone || a_p.cost <= 0 || g_home == 1) {
++				g_pend = {};
++				return true;
++			}
++			const int gold = Gold();
++			if (gold < a_p.cost) {
++				if (auto* am = RE::BSAudioManager::GetSingleton()) am->Play(0x3F293);  // the "no" sound
++				RE::DebugNotification(std::format("The hold's tariff on {} is {} gold. You have {}.", a_p.what, a_p.cost, gold).c_str());
++				return false;
++			}
++			a_p.t0 = Now();
++			g_pend = std::move(a_p);
++			g_crafted = false;
++			return true;
++		}
++		void Check() {  // pay the pending tariff once the game has made the thing
++			if (g_pend.kind == Kind::kNone) return;
++			bool done = g_crafted.exchange(false);
++			for (auto& [o, n] : g_pend.counts) {
++				const int c = Count(o);
++				if (g_pend.kind == Kind::kMake ? c > n : c < n) done = true;
++			}
++			if (g_pend.piece && std::abs(Sig(g_pend.piece) - g_pend.sig) > 1e-4) done = true;
++			if (!done) {
++				if (Now() - g_pend.t0 > 600.0) g_pend = {};
++				return;
++			}
++			const int cost = (std::min)(g_pend.cost, Gold());
++			if (cost > 0 && g_gold && PC()) PC()->RemoveItem(g_gold, cost, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
++			if (g_logged < 200) {
++				++g_logged;
++				logger::info("FlipTariff: {} gold for {} (kind {})", cost, g_pend.what, static_cast<int>(g_pend.kind));
++			}
++			g_pend = {};
++			g_shown = "?";  // the gold changed: refresh the button
++		}
++		void Show(RE::IMenu* a_menu) {
++			auto* v = a_menu ? a_menu->uiMovie.get() : nullptr;
++			if (!v || !g_sub) return;
++			Home();
++			const Plan p = Current(g_sub);
++			const std::string t = g_home == 1 || p.cost <= 0 ? std::string() : std::format("  ({} gold)", p.cost);
++			if (t == g_shown) return;
++			g_shown = t;
++			RE::GFxValue s;
++			v->CreateString(&s, t.c_str());
++			v->SetVariable("_root.FLIP_TarText", s);
++			RE::GFxValue fn;
++			if (v->GetVariable(&fn, "_root.Menu.UpdateButtonText") && !fn.IsUndefined()) v->Invoke("_root.Menu.UpdateButtonText", nullptr, nullptr, 0);
++		}
++
++		struct FxHook {  // every GameDelegate call of every menu
++			static void thunk(RE::FxDelegate* a_this, RE::GFxMovieView* a_view, const char* a_name, const RE::GFxValue* a_args, std::uint32_t a_n) {
++				if (g_on && g_sub && a_view && a_view == g_view && a_name && a_n > 0 && a_args && a_args[0].IsNumber() && std::strcmp(a_name, "ChooseItem") == 0) {
++					const auto idx = static_cast<std::int64_t>(a_args[0].GetNumber());
++					const auto vt = VT(g_sub);
++					Plan p;
++					if (vt == g_coV) p = PlanMake(static_cast<CO*>(g_sub), idx, true);
++					else if (vt == g_emV) p = PlanDisenchant(static_cast<EM*>(g_sub), idx, true);
++					if (p.kind != Kind::kNone) {
++						if (!Gate(std::move(p))) return;
++						func(a_this, a_view, a_name, a_args, a_n);
++						Check();
++						return;
++					}
++				}
++				func(a_this, a_view, a_name, a_args, a_n);
++			}
++			static inline REL::Relocation<decltype(thunk)> func;
++		};
++		template <int N>
++		struct Pue {  // smithing (improve), alchemy, enchanting: XButton crafts
++			static bool thunk(Sub* a_this, RE::BSFixedString* a_ev) {
++				auto* ue = RE::UserEvents::GetSingleton();
++				if (g_on && a_this && a_ev && ue && *a_ev == ue->xButton) {
++					const auto vt = VT(a_this);
++					Plan p;
++					if (vt == g_smV) p = PlanImprove(static_cast<SM*>(a_this), true);
++					else if (vt == g_amV) p = PlanBrew(static_cast<AM*>(a_this), true);
++					else if (vt == g_emV) p = PlanEnchant(static_cast<EM*>(a_this), true);
++					if (p.kind != Kind::kNone) {
++						if (!Gate(std::move(p))) return true;  // taken: nothing is made
++						const bool r = func(a_this, a_ev);
++						Check();
++						return r;
++					}
++				}
++				return func(a_this, a_ev);
++			}
++			static inline REL::Relocation<decltype(thunk)> func;
++		};
++		struct Adv {  // the crafting menu's frame
++			static void thunk(RE::CraftingMenu* a_this, float a_interval, std::uint32_t a_time) {
++				if (g_on && a_this) {
++					g_view = a_this->uiMovie.get();
++					g_sub = a_this->GetCraftingSubMenu();
++				}
++				func(a_this, a_interval, a_time);
++				if (!g_on || !a_this) return;
++				Check();
++				if (++g_frame % 4 == 0) Show(a_this);
++			}
++			static inline REL::Relocation<decltype(thunk)> func;
++		};
++		struct Sinks :
++			RE::BSTEventSink<RE::ItemCrafted::Event>,
++			RE::BSTEventSink<RE::MenuOpenCloseEvent>
++		{
++			static Sinks* Get() { static Sinks x; return &x; }
++			Ctl ProcessEvent(const RE::ItemCrafted::Event*, RE::BSTEventSource<RE::ItemCrafted::Event>*) override {
++				g_crafted = true;
++				return Ctl::kContinue;
++			}
++			Ctl ProcessEvent(const RE::MenuOpenCloseEvent* e, RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override {
++				if (e && e->menuName == RE::CraftingMenu::MENU_NAME && !e->opening)
++					SKSE::GetTaskInterface()->AddTask([] {
++						Check();
++						g_view = nullptr;
++						g_sub = nullptr;
++						g_pend = {};
++						g_home = -1;
++						g_shown.clear();
++					});
++				if (e && e->menuName == RE::CraftingMenu::MENU_NAME && e->opening)
++					SKSE::GetTaskInterface()->AddTask([] { g_home = -1; g_shown = "?"; });
++				return Ctl::kContinue;
++			}
++		};
++	}
++
++	void Init() {
++		g_on = IniOn("Tariff");
++		if (!g_on) return;
++		CSimpleIniA ini;
++		ini.SetUnicode();
++		if (ini.LoadFile("Data/SKSE/Plugins/EquipmentDurability/Native.ini") >= 0)
++			g_rate = std::clamp(static_cast<float>(ini.GetDoubleValue("Tariff", "Rate", 0.2)), 0.0f, 5.0f);
++		g_gold = RE::TESForm::LookupByID<RE::TESBoundObject>(0xF);
++		g_tanning = RE::TESForm::LookupByID<RE::BGSKeyword>(0x7866A);  // CraftingTanningRack
++		g_coV = REL::Relocation<std::uintptr_t>{ RE::VTABLE_CraftingSubMenus__ConstructibleObjectMenu[0] }.address();
++		g_smV = REL::Relocation<std::uintptr_t>{ RE::VTABLE_CraftingSubMenus__SmithingMenu[0] }.address();
++		g_amV = REL::Relocation<std::uintptr_t>{ RE::VTABLE_CraftingSubMenus__AlchemyMenu[0] }.address();
++		g_emV = REL::Relocation<std::uintptr_t>{ RE::VTABLE_CraftingSubMenus__EnchantConstructMenu[0] }.address();
++		Pue<0>::func = REL::Relocation<std::uintptr_t>{ RE::VTABLE_CraftingSubMenus__SmithingMenu[0] }.write_vfunc(0x5, Pue<0>::thunk);
++		Pue<1>::func = REL::Relocation<std::uintptr_t>{ RE::VTABLE_CraftingSubMenus__AlchemyMenu[0] }.write_vfunc(0x5, Pue<1>::thunk);
++		Pue<2>::func = REL::Relocation<std::uintptr_t>{ RE::VTABLE_CraftingSubMenus__EnchantConstructMenu[0] }.write_vfunc(0x5, Pue<2>::thunk);
++		Adv::func = REL::Relocation<std::uintptr_t>{ RE::VTABLE_CraftingMenu[0] }.write_vfunc(0x5, Adv::thunk);
++		FxHook::func = REL::Relocation<std::uintptr_t>{ RE::VTABLE_FxDelegate[0] }.write_vfunc(0x1, FxHook::thunk);
++		if (auto* src = RE::ItemCrafted::GetEventSource()) src->AddEventSink(Sinks::Get());
++		RE::UI::GetSingleton()->AddEventSink<RE::MenuOpenCloseEvent>(Sinks::Get());
++		logger::info("FlipTariff: {:.0f}% of the item's value per craft, free at your homes (tanning keyword {})", g_rate * 100.0f, g_tanning ? "found" : "missing");
++	}
++}
+diff --git a/src/FlipNative.h b/src/FlipNative.h
+index 61a8786..e4b5cf8 100644
+--- a/src/FlipNative.h
++++ b/src/FlipNative.h
+@@ -109,6 +109,11 @@ namespace FlipHome {
+ 	void Save(SKSE::SerializationInterface* a_intfc);
+ 	void Load(SKSE::SerializationInterface* a_intfc, std::uint32_t a_length);
+ 	void Revert();
++	bool AtOwnedHome(RE::TESObjectREFR* a_ref);   // Dec 17: crafting tariff is free at your own homes
++}
++// FLIP Dec 17: every craft costs a tariff in gold (20% of the item's value), free at your own homes (Native.ini [Tariff])
++namespace FlipTariff {
++	void Init();
+ }
+ // FLIP Dec 17: vampires drink only blood, beast form holds the needs, a werewolf feed fills you (Native.ini [Beast])
+ namespace FlipBeast {
+diff --git a/src/main.cpp b/src/main.cpp
+index ff4f10b..89a2f17 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -89,6 +89,7 @@ static void SKSEMessageHandler(SKSE::MessagingInterface::Message* message)
+ 		FlipSharp::Init();
+ 		FlipService::Init();
+ 		FlipTrophy::Init();
++		FlipTariff::Init();
+ 		FlipFish::Init();
+ 		FlipPerkTree::Init();
+ 		FlipUpkeep::Init();

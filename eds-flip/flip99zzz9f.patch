@@ -1,0 +1,84 @@
+diff --git a/src/FlipStatsHud.cpp b/src/FlipStatsHud.cpp
+index 12ae370..7038652 100644
+--- a/src/FlipStatsHud.cpp
++++ b/src/FlipStatsHud.cpp
+@@ -2443,6 +2443,7 @@ namespace FlipStatsHud {
+ 				bool TabStart(RE::PlayerCharacter* a_pc, const Piece* a_tab, bool a_sheathed);
+ 				void TabDir(int a_dir);
+ 				double TabHide();
++				double TabShow();
+ 				double TabPos();
+ 				double PieceMark(const Piece* a_p);
+ 				double PieceUp(const Piece* a_p);
+@@ -2584,8 +2585,8 @@ namespace FlipStatsHud {
+ 							g_arm = false;
+ 							return;
+ 						}
+-						const double h = Arm::TabHide();  // Dec 15h: from the piece playing now (sheathed: hidden all along)
+-						HideLeft(h >= 0.0 && p >= h);  // the left item: away from its put-away moment on, back below it
++						const double h = Arm::TabHide(), s = Arm::TabShow();  // Dec 15h: from the piece playing now (sheathed: hidden all along)
++						HideLeft(h >= 0.0 && (p >= h || (g_hid && p >= s)));  // away from its put-away moment on; Dec 18: back only at the hand's lowest
+ 						if (g_phase == 1 && p >= g_raiseT - 1e-3) g_phase = 2;
+ 						return;
+ 					}
+@@ -2801,6 +2802,7 @@ namespace FlipStatsHud {
+ 				struct Piece {
+ 					int n = 0, side = 0;
+ 					float mark = 0.0f, mark2 = -1.0f;  // away: hide time; draw: show time; mark2 (v3): right draw - the game's WeaponDraw; Tab - hand up
++					mutable float low = -2.0f;  // Dec 18: Tab - where the hand is at its lowest (-2: not worked out yet; -1: none)
+ 					std::vector<float> d;  // n * bones * 7: pos x y z, quat x y z w
+ 				};
+ 				struct Bone {
+@@ -3329,6 +3331,52 @@ namespace FlipStatsHud {
+ 					if (p.state != 6 || !p.tab) return -1.0;
+ 					return p.tabSh && p.tab->mark < 0.0f ? 0.0 : p.tab->mark;  // sheathed, empty hand's raise: hidden all along
+ 				}
++				// Dec 18 (user: Tab let go, the shield "comes back in our hands a few frames before it should", the hand not yet
++				// down): on the way down the left item comes back only at the hand's lowest - the first frame within 1.5 units
++				// of the farthest the hand gets from its hand-up spot (clavicle..hand of the piece itself) - never before its
++				// away moment. Offline on FLIP_ArmPoses.bin 7b072b29: shield / sword / mace 0.2-0.7 s later, torch / compass same.
++				double TabLow(const Piece* a_p) {
++					if (!a_p || a_p->n < 2) return -1.0;
++					if (a_p->low > -1.5f) return a_p->low;
++					constexpr const char* kCh[4] = { "NPC L Clavicle [LClv]", "NPC L UpperArm [LUar]", "NPC L Forearm [LLar]", "NPC L Hand [LHnd]" };
++					const auto& nm = g_bone[0];
++					std::size_t ch[4]{};
++					for (int i = 0; i < 4; ++i) {
++						const auto it = std::find(nm.begin(), nm.end(), kCh[i]);
++						if (it == nm.end()) return a_p->low = -1.0f;
++						ch[i] = static_cast<std::size_t>(it - nm.begin());
++					}
++					std::vector<RE::NiPoint3> h(a_p->n);
++					for (int f = 0; f < a_p->n; ++f) {
++						RE::NiPoint3 p{};
++						float q[4]{ 0.0f, 0.0f, 0.0f, 1.0f };
++						for (const auto b : ch) {
++							const float* d = &a_p->d[(static_cast<std::size_t>(f) * nm.size() + b) * 7];
++							const RE::NiPoint3 v(d[0], d[1], d[2]), u(q[0], q[1], q[2]);
++							p += v + u.Cross(u.Cross(v) + v * q[3]) * 2.0f;  // v turned by q
++							float t[4];
++							QMul(t, q, d + 3);
++							std::copy_n(t, 4, q);
++						}
++						h[f] = p;
++					}
++					float top = 0.0f;
++					for (const auto& x : h) top = std::max(top, (x - h.back()).Length());
++					int f = 0;
++					while (f < a_p->n - 1 && (h[f] - h.back()).Length() < top - 1.5f) ++f;
++					a_p->low = f / 30.0f;
++					static int s_n = 0;
++					if (s_n++ < 12) logger::info("FlipArm: Tab piece - item away at {:.2f} s, the hand lowest from {:.2f} s ({:.1f} units from its hand-up spot)", a_p->mark, a_p->low, top);
++					return a_p->low;
++				}
++				double TabShow() {  // Dec 18: where the left item comes back on the way down (<= its away moment)
++					std::scoped_lock l(g_lock);
++					const auto& p = g_p[0];
++					if (p.state != 6 || !p.tab) return -1.0;
++					if (p.tabSh && p.tab->mark < 0.0f) return 0.0;
++					const double lo = TabLow(p.tab);
++					return lo >= 0.0 ? std::min(static_cast<double>(p.tab->mark), lo) : p.tab->mark;
++				}
+ 				void NextSpine() {  // '[' in game
+ 					g_spine = (g_spine + 1) % 3;
+ 					g_spineNew = true;

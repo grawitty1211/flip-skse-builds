@@ -1,0 +1,327 @@
+diff --git a/src/FlipFauna.cpp b/src/FlipFauna.cpp
+index 69fb620..882f907 100644
+--- a/src/FlipFauna.cpp
++++ b/src/FlipFauna.cpp
+@@ -1096,6 +1096,9 @@ namespace FlipLure {
+ 			if (!a || !pc || !((g_fletcher && a->IsInFaction(g_fletcher)) || (g_hunter && a->IsInFaction(g_hunter)))) return;
+ 			RE::TESObjectREFR* box = a;
+ 			if (auto* vf = a->GetVendorFaction(); vf && vf->vendorData.merchantContainer) box = vf->vendorData.merchantContainer;
++			else if (auto* npc = a->GetActorBase())  // Dec 19: the vendor faction is not worked out until trade opens - from the base
++				for (const auto& fr : npc->factions)
++					if (fr.faction && fr.faction->IsVendor() && fr.faction->vendorData.merchantContainer) { box = fr.faction->vendorData.merchantContainer; break; }
+ 			auto mine = pc->GetInventoryCounts();
+ 			auto theirs = box->GetInventoryCounts();
+ 			int n = 0;
+@@ -1107,7 +1110,7 @@ namespace FlipLure {
+ 				box->AddObjectToContainer(k.item, nullptr, 1, nullptr);
+ 				++n;
+ 			}
+-			if (n) logger::info("FlipLure: {} lures put up for sale at {}", n, a->GetName());
++			if (n) logger::info("FlipLure: {} lures put up for sale at {} ({})", n, a->GetName(), box == a ? "own pack" : "shop chest");
+ 		}
+ 
+ 		struct Sinks : RE::BSTEventSink<RE::TESEquipEvent>, RE::BSTEventSink<RE::MenuOpenCloseEvent> {
+@@ -1202,6 +1205,24 @@ namespace FlipLure {
+ 		}
+ 		RE::ScriptEventSourceHolder::GetSingleton()->AddEventSink<RE::TESEquipEvent>(Sinks::Get());
+ 		RE::UI::GetSingleton()->AddEventSink<RE::MenuOpenCloseEvent>(Sinks::Get());
++		// Dec 19 (user: no lures at the Drunken Huntsman): the lures a talk put in his chest went at its next restock (a shop
++		// chest goes back to its base list). Each fletcher's / wandering hunter's shop chest now has one of each lure in its
++		// base list, so they come back with every restock; Stock() still tops up at a talk.
++		std::unordered_set<RE::TESObjectCONT*> chests;
++		for (auto* npc : RE::TESDataHandler::GetSingleton()->GetFormArray<RE::TESNPC>()) {
++			if (!npc) continue;
++			bool job = false;
++			for (const auto& fr : npc->factions) job = job || (fr.faction && (fr.faction == g_fletcher || fr.faction == g_hunter));
++			if (!job) continue;
++			for (const auto& fr : npc->factions)
++				if (fr.faction && fr.faction->IsVendor() && fr.faction->vendorData.merchantContainer)
++					if (auto* c = fr.faction->vendorData.merchantContainer->GetBaseObject(); c && c->Is(RE::FormType::Container)) chests.insert(c->As<RE::TESObjectCONT>());
++		}
++		int added = 0;
++		for (auto* c : chests)
++			for (const auto& k : g_kinds)
++				if (k.item && c->GetObjectCount(k.item) <= 0 && c->AddObjectToContainer(k.item, 1, nullptr)) ++added;
++		logger::info("FlipLure: lures in the base list of {} shop chests ({} entries added)", chests.size(), added);
+ 		std::thread([] {
+ 			for (;;) {
+ 				std::this_thread::sleep_for(std::chrono::seconds(1));
+diff --git a/src/FlipStatsHud.cpp b/src/FlipStatsHud.cpp
+index 7038652..5a07764 100644
+--- a/src/FlipStatsHud.cpp
++++ b/src/FlipStatsHud.cpp
+@@ -2444,6 +2444,7 @@ namespace FlipStatsHud {
+ 				void TabDir(int a_dir);
+ 				double TabHide();
+ 				double TabShow();
++				bool LeftBusy();
+ 				double TabPos();
+ 				double PieceMark(const Piece* a_p);
+ 				double PieceUp(const Piece* a_p);
+@@ -2580,7 +2581,8 @@ namespace FlipStatsHud {
+ 					if (g_arm) {
+ 						const double p = Arm::TabPos();
+ 						if (p < 0.0) {  // down again (or the arm player let go: sheathe, view change)
+-							HideLeft(false);
++							if (g_hid && Arm::LeftBusy()) g_hid = false;  // Dec 19: the item's own draw plays - it shows the item at its grab moment
++							else HideLeft(false);
+ 							g_phase = 0;
+ 							g_arm = false;
+ 							return;
+@@ -2803,6 +2805,7 @@ namespace FlipStatsHud {
+ 					int n = 0, side = 0;
+ 					float mark = 0.0f, mark2 = -1.0f;  // away: hide time; draw: show time; mark2 (v3): right draw - the game's WeaponDraw; Tab - hand up
+ 					mutable float low = -2.0f;  // Dec 18: Tab - where the hand is at its lowest (-2: not worked out yet; -1: none)
++					mutable float rise = -2.0f;  // Dec 19: draw - where the hand starts up from the hip (-2: not worked out yet)
+ 					std::vector<float> d;  // n * bones * 7: pos x y z, quat x y z w
+ 				};
+ 				struct Bone {
+@@ -2813,6 +2816,11 @@ namespace FlipStatsHud {
+ 				std::vector<Piece> g_piece;
+ 				std::unordered_map<std::uint32_t, int> g_key;
+ 				bool g_on = true, g_loaded = false;
++				// Dec 19 (user: weapons sheathed, a torch / compass "just plays a very quick animation, and the sheath animation is
++				// completely ignored"): a torch / compass swap begun with the weapons away plays on our arms too (old item away, new
++				// one drawn); weapons staying away then is no reason to cut it short
++				bool g_shSwap = false;
++				bool Sheathed(RE::PlayerCharacter* a_pc) { return a_pc->AsActorState()->GetWeaponState() == RE::WEAPON_STATE::kSheathed; }
+ 				double g_codeUntil = -1.0, g_guardUntil = -1.0, g_last = 0.0;
+ 				std::uint32_t Key(int a_side, int a_kind, int a_a, int a_item, int a_st) { return static_cast<std::uint32_t>(a_side | a_kind << 1 | a_a << 4 | a_item << 8 | a_st << 12); }
+ 				void Load() {
+@@ -2956,6 +2964,7 @@ namespace FlipStatsHud {
+ 					bool tabPick = false, tabDown = false;  // Dec 15g: a left pick waits for Tab's hand to come down to the hip
+ 					const Piece* tabAway = nullptr;  // Tab with an empty left hand: the empty hand's way to the hip
+ 					const Piece* holdP = nullptr;    // Dec 15o: Tab's healing hold loop while Tab stays up (kind 3)
++					const Piece* backP = nullptr;    // Dec 19: the Tab let-go draw of the old item (its item shows once the hand starts up)
+ 					double holdT = 0.0;
+ 					std::unordered_map<RE::NiAVObject*, Xf> rel;  // Dec 15g: each node against the body, as drawn last frame
+ 					// Dec 15h (user: holding Tab, then drawing the weapon "shouldn't change the left hand position or make it sway"): during
+@@ -2987,6 +2996,10 @@ namespace FlipStatsHud {
+ 				bool g_chainHave = false;
+ 				bool Busy() { return g_p[0].state != 0 || g_p[1].state != 0; }
+ 				bool Active() { return g_p[0].state == 1 || g_p[0].state == 2 || g_p[1].state == 1 || g_p[1].state == 2; }
++				bool LeftBusy() {  // Dec 19: the left arm plays an away / draw
++					std::scoped_lock l(g_lock);
++					return g_p[0].state == 1 || g_p[0].state == 2;
++				}
+ 				int Code() { return 9000 + (g_p[0].state ? 1 : 0) + (g_p[1].state ? 2 : 0); }
+ 				float Ease(float x) {
+ 					x = std::clamp(x, 0.0f, 1.0f);
+@@ -3082,6 +3095,7 @@ namespace FlipStatsHud {
+ 					if (s_n++ < 60) logger::info("FlipArm: {} arm done in {:.2f} s ({} picks) - holds till the game has settled", a_p.side ? "right" : "left", a_now - a_p.began, a_p.picks);
+ 					a_p.state = 4;
+ 					a_p.obj = nullptr;
++					a_p.backP = nullptr;
+ 				}
+ 				void End(RE::PlayerCharacter* a_pc, double a_now) {  // both arms are the game's again
+ 					static int s_n = 0;
+@@ -3107,6 +3121,7 @@ namespace FlipStatsHud {
+ 						p.tabVis = p.tabSh = p.anchored = false;
+ 					}
+ 					g_sess = false;
++					g_shSwap = false;
+ 					::FlipArmShared::g_busy = false;
+ 					if (!Hand::g_phase) {
+ 						Hand::Lock(false);
+@@ -3241,19 +3256,23 @@ namespace FlipStatsHud {
+ 						if (p.state == 6) return false;  // Tab has the left arm
+ 						const int rr = r == 0 ? 1 : r;  // right hand empty: the sword set's left arm
+ 						if (nw < 1 || !LV(nw) || rr < 1 || rr > 4) return false;
++						const bool sh = Sheathed(a_pc);
++						if (sh && nw != 6 && nw != 7) return false;  // Dec 19: weapons away - only a torch / compass comes into the hand
++						const int lo = sh && l != 6 && l != 7 ? 0 : l;  // weapons away: a shield / left weapon is on the back, the hand is empty
+ 						const auto* dr = Find(0, 1, rr, nw, st);
+ 						if (!dr) return false;
+ 						if (p.state == 1 || p.state == 2) {
+ 							Again(a_pc, p, dr, false, a_obj, a_e.extraDataList, a_e.equipSlot, cnt, a_e.playEquipSounds, false, 5000 + 100 * rr + 10 * p.oldKind + nw);
+ 							return true;
+ 						}
+-						const auto* aw = LV(l) ? Find(0, 0, rr, l, st) : nullptr;
++						const auto* aw = LV(lo) ? Find(0, 0, rr, lo, st) : nullptr;
+ 						if (!aw) return false;
+-						Start(a_pc, p, 0, aw, dr, false, a_obj, a_e.extraDataList, a_e.equipSlot, cnt, a_e.playEquipSounds, false, l, 5000 + 100 * rr + 10 * l + nw);
++						g_shSwap = g_shSwap || sh;
++						Start(a_pc, p, 0, aw, dr, false, a_obj, a_e.extraDataList, a_e.equipSlot, cnt, a_e.playEquipSounds, false, lo, 5000 + 100 * rr + 10 * lo + nw);
+ 						return true;
+ 					}
+ 					auto& p = g_p[1];
+-					if (nw < 1 || nw > 4 || l < 0) return false;
++					if (nw < 1 || nw > 4 || l < 0 || Sheathed(a_pc)) return false;  // Dec 19: weapons away - the right hand is the game's
+ 					const int g = l >= 1 && l <= 4 ? 1 : 0;
+ 					const auto* dr = Find(1, 1, g, nw, st);
+ 					if (!dr) return false;
+@@ -3274,6 +3293,7 @@ namespace FlipStatsHud {
+ 					const int st = Hand::Stance(a_pc);
+ 					auto& p = g_p[a_left ? 0 : 1];
+ 					if (p.state == 6) return false;
++					if (Sheathed(a_pc) && !(a_left && (l == 6 || l == 7))) return false;  // Dec 19: weapons away - only a torch / compass in the hand
+ 					const int rr = r == 0 ? 1 : r, g = l >= 1 && l <= 4 ? 1 : 0;
+ 					const Piece* up = a_left ? Find(0, 0, rr, 0, st) : nullptr;  // empty left hand idle -> hip, played backwards
+ 					if (p.state == 1 || p.state == 2) {
+@@ -3284,6 +3304,7 @@ namespace FlipStatsHud {
+ 					if (a_left && l >= 1 && LV(l) && rr >= 1 && rr <= 4) aw = Find(0, 0, rr, l, st);
+ 					else if (!a_left && r >= 1 && r <= 4 && l >= 0) aw = Find(1, 0, g, r, st);
+ 					if (!aw) return false;
++					g_shSwap = g_shSwap || Sheathed(a_pc);  // Dec 19: a torch / compass put away with the weapons away
+ 					Start(a_pc, p, a_left ? 0 : 1, aw, up, up != nullptr, a_obj, nullptr, Slot(a_left), 1, true, true, a_left ? l : r, a_left ? 5000 + 100 * rr + 10 * l : 4000 + 100 * g + 10 * r);
+ 					return true;
+ 				}
+@@ -3335,15 +3356,13 @@ namespace FlipStatsHud {
+ 				// down): on the way down the left item comes back only at the hand's lowest - the first frame within 1.5 units
+ 				// of the farthest the hand gets from its hand-up spot (clavicle..hand of the piece itself) - never before its
+ 				// away moment. Offline on FLIP_ArmPoses.bin 7b072b29: shield / sword / mace 0.2-0.7 s later, torch / compass same.
+-				double TabLow(const Piece* a_p) {
+-					if (!a_p || a_p->n < 2) return -1.0;
+-					if (a_p->low > -1.5f) return a_p->low;
++				std::vector<RE::NiPoint3> HandPath(const Piece* a_p) {  // the left hand per frame, from the piece's own clavicle..hand
+ 					constexpr const char* kCh[4] = { "NPC L Clavicle [LClv]", "NPC L UpperArm [LUar]", "NPC L Forearm [LLar]", "NPC L Hand [LHnd]" };
+ 					const auto& nm = g_bone[0];
+ 					std::size_t ch[4]{};
+ 					for (int i = 0; i < 4; ++i) {
+ 						const auto it = std::find(nm.begin(), nm.end(), kCh[i]);
+-						if (it == nm.end()) return a_p->low = -1.0f;
++						if (it == nm.end()) return {};
+ 						ch[i] = static_cast<std::size_t>(it - nm.begin());
+ 					}
+ 					std::vector<RE::NiPoint3> h(a_p->n);
+@@ -3360,6 +3379,24 @@ namespace FlipStatsHud {
+ 						}
+ 						h[f] = p;
+ 					}
++					return h;
++				}
++				// Dec 19: a draw from the hip shows its item once the hand starts up (3 units off its hip spot), never before the
++				// clip's own grab moment - the Tab let-go draw (some draws have their item from frame 0, while the hand still rests)
++				double DrawRise(const Piece* a_p) {
++					if (!a_p) return 0.0;
++					if (a_p->rise > -1.5f) return a_p->rise;
++					const auto h = HandPath(a_p);
++					int f = 0;
++					while (f + 1 < static_cast<int>(h.size()) && (h[f] - h.front()).Length() < 3.0f) ++f;
++					a_p->rise = std::max(a_p->mark, h.empty() ? 0.0f : f / 30.0f);
++					return a_p->rise;
++				}
++				double TabLow(const Piece* a_p) {
++					if (!a_p || a_p->n < 2) return -1.0;
++					if (a_p->low > -1.5f) return a_p->low;
++					const auto h = HandPath(a_p);
++					if (h.empty()) return a_p->low = -1.0f;
+ 					float top = 0.0f;
+ 					for (const auto& x : h) top = std::max(top, (x - h.back()).Length());
+ 					int f = 0;
+@@ -3533,7 +3570,7 @@ namespace FlipStatsHud {
+ 						a_p.pos = std::clamp(a_p.pos + a_p.dir * a_dt, 0.0, D);
+ 						Sample(ours, *a_p.cur, a_p.curRev ? D - a_p.pos : a_p.pos);
+ 						if (!a_p.curUn) {  // the model it brings: in the hand from its draw moment on, hidden below it
+-							if (a_p.pos >= a_p.cur->mark) Show(a_pc, a_p);
++							if (a_p.pos >= (a_p.cur == a_p.backP ? DrawRise(a_p.cur) : a_p.cur->mark)) Show(a_pc, a_p);
+ 							else a_p.hidden = true;
+ 						}
+ 						if (a_p.dir > 0 && a_p.pos >= D) {
+@@ -3569,10 +3606,19 @@ namespace FlipStatsHud {
+ 						}
+ 						const double D = Dur(a_p.tab), hide = a_p.tab->mark;  // hide: the left item's away moment (-1: none)
+ 						const bool pick = a_p.tabPick && a_p.tabDown;  // a left pick, Tab let go: the hand heads for the hip
++						// Dec 19 (user: Tab let go, the shield still came back before the hand was fully down - "don't equip or unequip anything
++						// until the hand is fully rested down; when the hand comes up again for the drawing animation, only then get the item
++						// back"): let go once the item is away -> the raise plays backward only to the away moment (the hand at the hip), then
++						// the item's own draw brings it up, shown at that draw's grab moment (as a pick of the same item)
++						const Piece* back = nullptr;
++						if (a_p.tabDown && !pick && !a_p.tabSh && hide >= 0.0 && a_p.dir < 0 && a_p.pos > hide) {
++							const int r0 = Hand::Kind(a_pc->GetEquippedObject(false)), l = Hand::Kind(a_pc->GetEquippedObject(true));
++							if (l >= 1 && LV(l)) back = Find(0, 1, r0 >= 1 && r0 <= 4 ? r0 : 1, l, Hand::Stance(a_pc));
++						}
+ 						if (pick && hide >= 0.0) a_p.dir = a_p.pos > hide ? -1 : 1;
+ 						const double before = a_p.pos;
+ 						a_p.pos = std::clamp(a_p.pos + a_p.dir * a_dt, 0.0, D);
+-						if (pick && hide >= 0.0 && (before - hide) * (a_p.pos - hide) <= 0.0) a_p.pos = hide;
++						if ((pick || back) && hide >= 0.0 && (before - hide) * (a_p.pos - hide) <= 0.0) a_p.pos = hide;
+ 						// Dec 15o (user: Tab held, "just a stiff hand" - it used to move like the spell): the raise ends on 24 frames of
+ 						// its last pose; from there, while Tab stays up, the healing hold loop (kind 3 = the old OAR 292 layer, its
+ 						// first frame = the raise's last) plays on, looped. Let go / a pick: back onto the raise where its last pose
+@@ -3593,7 +3639,18 @@ namespace FlipStatsHud {
+ 								Sample(ours, *a_p.holdP, a_p.holdT);
+ 							}
+ 						}
+-						if (pick && hide >= 0.0 && a_p.pos == hide) {  // at the hip: the pick comes up instead of the old item
++						if (back && a_p.pos == hide) {  // Dec 19: at the hip - the old item's own draw from here (nothing equipped)
++							g_swapBusy = true;  // a new Tab waits for this draw (as for any left swap)
++							auto* lf = a_pc->GetEquippedObject(true);
++							a_p.obj = lf ? lf->As<RE::TESBoundObject>() : nullptr;
++							a_p.sndObj = a_p.obj;  // its pickup sound once it is up
++							a_p.equipped = true, a_p.hidden = true;  // still away till the draw's grab moment
++							a_p.draw = back, a_p.rev = false, a_p.un = false, a_p.backP = back;
++							a_p.state = 2, a_p.cur = back, a_p.curRev = false, a_p.curUn = false, a_p.pos = 0.0, a_p.dir = 1, a_p.began = a_now;
++							a_p.from = ours, a_p.fadeT0 = a_now, a_p.fadeDur = 0.15;
++							static int s_b = 0;
++							if (s_b++ < 12) logger::info("FlipArm: Tab let go - the hand at the hip, the left item's own draw ({:.2f} s, item shown at {:.2f} s)", Dur(back), DrawRise(back));
++						} else if (pick && hide >= 0.0 && a_p.pos == hide) {  // at the hip: the pick comes up instead of the old item
+ 							DoEquip(a_pc, a_p, a_now, a_ws);
+ 							a_p.tabPick = false;
+ 							g_cap = true;  // the game's equip clip moves the other arm too: it is held from here on
+@@ -3755,7 +3812,8 @@ namespace FlipStatsHud {
+ 						g_p[s].side = s;
+ 						Bind(g_p[s], root);
+ 					}
+-					const bool sheathe = ws == RE::WEAPON_STATE::kWantToSheathe || ws == RE::WEAPON_STATE::kSheathing || ws == RE::WEAPON_STATE::kSheathed;
++					const bool sheathe = (ws == RE::WEAPON_STATE::kWantToSheathe || ws == RE::WEAPON_STATE::kSheathing || ws == RE::WEAPON_STATE::kSheathed) &&
++					                     !(g_shSwap && ws == RE::WEAPON_STATE::kSheathed);  // Dec 19: a swap begun with the weapons away
+ 					bool stuck = false;
+ 					for (auto& p : g_p) stuck |= (p.state == 1 || p.state == 2) && now - p.began > 12.0;
+ 					if (!root || g_p[0].node.empty() || g_p[1].node.empty() || !g_p[0].node[0] || !g_p[1].node[0] || !g_p[0].cam || !Hand::FirstPerson() || stuck) {  // no arms to move (view changed) / stuck: do what was asked, stop
+@@ -3836,7 +3894,7 @@ namespace FlipStatsHud {
+ 						bool eq = false, uneq = false;
+ 						a_pc->GetGraphVariableBool("IsEquipping", eq);
+ 						a_pc->GetGraphVariableBool("IsUnequipping", uneq);
+-						const bool settled = ws == RE::WEAPON_STATE::kDrawn && !eq && !uneq && g_codeUntil < 0.0 && now - g_lastEquip > 0.3;
++						const bool settled = (ws == RE::WEAPON_STATE::kDrawn || (g_shSwap && ws == RE::WEAPON_STATE::kSheathed)) && !eq && !uneq && g_codeUntil < 0.0 && now - g_lastEquip > 0.3;
+ 						if ((settled || now - g_lastAct > 6.0) && (g_p[0].state == 4 || g_p[0].state == 5 || g_p[1].state == 4 || g_p[1].state == 5)) {
+ 							float mv[2]{};  // how far each arm still has to go to the game's pose (user: "influence of the left hand on the right")
+ 							for (auto& p : g_p)
+@@ -3934,6 +3992,11 @@ namespace FlipStatsHud {
+ 					g_pend = {};
+ 				}
+ 			}
++			// Dec 19: weapons away, a torch / compass into or out of the left hand - our arm player plays it (put away, draw)
++			bool ShLight(RE::PlayerCharacter* a_pc, RE::TESBoundObject* a_obj) {
++				const int k = Hand::Kind(a_obj);
++				return (k == 6 || k == 7) && Arm::On() && a_pc->AsActorState()->GetWeaponState() == RE::WEAPON_STATE::kSheathed;
++			}
+ 			// the EquipObject hook (Events.cpp): true = held back, Step() equips it after the sheathe
+ 			bool Intercept(RE::Actor* a_actor, RE::TESBoundObject* a_obj, const RE::ObjectEquipParams& a_p) {
+ 				if ((!g_on && !Hand::g_on) || g_bypass || !a_obj || a_p.forceEquip) return false;
+@@ -3968,7 +4031,7 @@ namespace FlipStatsHud {
+ 				// a one-hand pair picked in those menus closes them and plays like a hotkey swap; anything else in a menu: as before
+ 				const bool fromMenu = ui->GameIsPaused();
+ 				if (fromMenu && !ui->IsMenuOpen("InventoryMenu") && !ui->IsMenuOpen("FavoritesMenu")) return false;
+-				if (!HandItem(a_obj) || !(pc->AsActorState()->IsWeaponDrawn() || Arm::Busy())) return false;
++				if (!HandItem(a_obj) || !(pc->AsActorState()->IsWeaponDrawn() || Arm::Busy() || ShLight(pc, a_obj))) return false;
+ 				std::scoped_lock l(g_lock);
+ 				if (Arm::Back(pc, a_obj)) return true;  // Dec 14h: the item still in that hand picked again - the swap is called off
+ 				if (pc->GetEquippedObject(false) == a_obj || pc->GetEquippedObject(true) == a_obj) return false;
+@@ -3988,6 +4051,7 @@ namespace FlipStatsHud {
+ 					g_pend = { a_obj, a_p.extraDataList, a_p.equipSlot, a_p.count > 0 ? a_p.count : 1, a_p.playEquipSounds, false };
+ 					return true;
+ 				}
++				if (!pc->AsActorState()->IsWeaponDrawn()) return false;  // Dec 19: weapons away and no piece - the game's own equip
+ 				const bool hand = g_s == S::kIdle && Hand::Pick(pc, a_obj, a_p);  // Dec 12s: only the changing arm moves
+ 				// Dec 14 (user): "for two-handed ones (bow, crossbow, anything that takes both hands) the whole R sheathe and then
+ 				// the R draw plays" - both arms change anyway: the full sheathe -> swap -> draw director below
+@@ -4047,7 +4111,7 @@ namespace FlipStatsHud {
+ 				}
+ 				const bool fromMenu = ui->GameIsPaused();
+ 				if (fromMenu && !ui->IsMenuOpen("InventoryMenu") && !ui->IsMenuOpen("FavoritesMenu")) return false;
+-				if (!pc->AsActorState()->IsWeaponDrawn() && !Arm::Busy()) return false;
++				if (!pc->AsActorState()->IsWeaponDrawn() && !Arm::Busy() && !ShLight(pc, a_obj)) return false;
+ 				auto *lo = pc->GetEquippedObject(true), *ro = pc->GetEquippedObject(false);
+ 				bool left;
+ 				if (lo == a_obj && ro != a_obj) left = true;
+@@ -4076,7 +4140,7 @@ namespace FlipStatsHud {
+ 					g_pend = { a_obj, nullptr, Slot(left), 1, true, true };
+ 					return true;
+ 				}
+-				if (!Hand::UnPick(pc, left)) return false;
++				if (!pc->AsActorState()->IsWeaponDrawn() || !Hand::UnPick(pc, left)) return false;  // Dec 19: weapons away - no older path
+ 				g_obj = a_obj;
+ 				g_snd = true;
+ 				g_un = true;

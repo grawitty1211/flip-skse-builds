@@ -1,0 +1,38 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index 9f45439..ba6c728 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -3746,6 +3746,15 @@ namespace FlipWeights {
+ // EquipmentDurability/Homes.ini (built from the load order): a home is yours when its cell belongs to you (bought) - for
+ // homes that belong to you in the data already (Hearthfire, mod homes) once you've been inside - or when you've stored
+ // something in its box. The home boxes and the delivery box are on Container Weight Restrictions' exclusion list.
++// Dec 20 (user: "I need some work done on my gear" opened nothing; log: smith's line 0): dialogue lines (INFO) are not kept
++// in memory, so LookupForm may find none at load - their runtime id comes from the plugin's load slot instead
++RE::FormID FlipInfoID(const char* a_plugin, RE::FormID a_local) {
++	const auto* f = RE::TESDataHandler::GetSingleton()->LookupModByName(a_plugin);
++	if (!f) return 0;
++	if (f->IsLight()) return 0xFE000000 | (static_cast<RE::FormID>(f->GetSmallFileCompileIndex()) << 12) | (a_local & 0xFFF);
++	return (static_cast<RE::FormID>(f->GetCompileIndex()) << 24) | (a_local & 0xFFFFFF);
++}
++
+ namespace FlipHome {
+ 	namespace {
+ 		constexpr const char* kCLD = "Carriage Lockdown.esp";
+@@ -4083,7 +4092,7 @@ namespace FlipHome {
+ 		for (std::size_t s = 0; s < kSlots; ++s) {
+ 			g_topics[s] = dh->LookupForm<RE::TESTopic>(static_cast<RE::FormID>(0x810 + s), kCLD);
+ 			g_slots[s] = dh->LookupForm<RE::TESGlobal>(static_cast<RE::FormID>(0x850 + s), kCLD);
+-			if (auto* i = dh->LookupForm(static_cast<RE::FormID>(0x830 + 2 * s), kCLD)) g_accept[s] = i->GetFormID();
++			g_accept[s] = FlipInfoID(kCLD, static_cast<RE::FormID>(0x830 + 2 * s));  // Dec 20: was LookupForm (not reliable for an INFO)
+ 		}
+ 		g_cargoBase = dh->LookupForm<RE::TESObjectCONT>(0x860, kCLD);
+ 		g_noLimit = dh->LookupForm<RE::BGSListForm>(0x902, "Container Weight Restrictions.esp");
+@@ -4611,7 +4620,7 @@ namespace FlipService {
+ 			}
+ 		}
+ 		g_gold = RE::TESForm::LookupByID<RE::TESBoundObject>(0xF);
+-		if (auto* f = RE::TESDataHandler::GetSingleton()->LookupForm(0x8C2, "FLIP - Hunting Permits.esp")) g_accept = f->GetFormID();
++		g_accept = FlipInfoID("FLIP - Hunting Permits.esp", 0x8C2);  // Dec 20: was LookupForm (not reliable for an INFO)
+ 		RE::UI::GetSingleton()->Register(kName, Menu::Create);
+ 		RE::ScriptEventSourceHolder::GetSingleton()->AddEventSink<RE::TESTopicInfoEvent>(Sinks::Get());
+ 		RE::UI::GetSingleton()->AddEventSink<RE::MenuOpenCloseEvent>(Sinks::Get());

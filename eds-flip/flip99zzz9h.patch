@@ -1,0 +1,21 @@
+diff --git a/src/FlipFauna.cpp b/src/FlipFauna.cpp
+index 882f907..505e8c4 100644
+--- a/src/FlipFauna.cpp
++++ b/src/FlipFauna.cpp
+@@ -1218,10 +1218,15 @@ namespace FlipLure {
+ 				if (fr.faction && fr.faction->IsVendor() && fr.faction->vendorData.merchantContainer)
+ 					if (auto* c = fr.faction->vendorData.merchantContainer->GetBaseObject(); c && c->Is(RE::FormType::Container)) chests.insert(c->As<RE::TESObjectCONT>());
+ 		}
++		const auto Has = [](RE::TESContainer* a_c, RE::TESBoundObject* a_o) {  // CI's CommonLib has no GetObjectCount
++			for (std::uint32_t i = 0; i < a_c->numContainerObjects; ++i)
++				if (a_c->containerObjects[i] && a_c->containerObjects[i]->obj == a_o) return true;
++			return false;
++		};
+ 		int added = 0;
+ 		for (auto* c : chests)
+ 			for (const auto& k : g_kinds)
+-				if (k.item && c->GetObjectCount(k.item) <= 0 && c->AddObjectToContainer(k.item, 1, nullptr)) ++added;
++				if (k.item && !Has(c, k.item) && c->AddObjectToContainer(k.item, 1, nullptr)) ++added;
+ 		logger::info("FlipLure: lures in the base list of {} shop chests ({} entries added)", chests.size(), added);
+ 		std::thread([] {
+ 			for (;;) {

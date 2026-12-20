@@ -1,0 +1,117 @@
+diff --git a/src/FlipFauna.cpp b/src/FlipFauna.cpp
+index 30d8b79..6decbc7 100644
+--- a/src/FlipFauna.cpp
++++ b/src/FlipFauna.cpp
+@@ -969,12 +969,16 @@ namespace FlipMeat {
+ // hour), kept in the cosave ('LURE'). Fletchers (JobFletcherFaction) and wandering hunters (WEServicesHunterFaction)
+ // stock the lures you don't own yet when you talk to them. Native.ini [Lure]: Enabled, Radius, Seconds, CooldownHours and
+ // "0xID~Plugin = 0xRace~Plugin, ..." per lure (reindeer are skipped by name).
++// Dec 20 (user): a lure has Uses (3) blows, like a waterskin's sips - the third one uses it up; a blow lasts Seconds (600 =
++// 10 minutes) and every ScanSeconds (2) any animal of its kind within Radius (well past where they start to run) comes.
++// Hunting-goods shops (FlipLure::Init) stock one or two random lures per restock.
+ namespace FlipLure {
+ 	namespace {
+ 		struct Kind {
+ 			RE::AlchemyItem* item = nullptr;
+ 			std::unordered_set<RE::FormID> races;
+ 			float last = -1000.f;  // game hours of the last blow
++			std::int32_t uses = 0;  // Dec 20: blows left on the lure in use (0: the next blow starts a fresh one)
+ 		};
+ 		std::vector<Kind> g_kinds;
+ 		RE::TESPackage* g_pkg = nullptr;
+@@ -986,7 +990,8 @@ namespace FlipLure {
+ 		RE::TESBoundObject* g_lvOne = nullptr;
+ 		RE::TESBoundObject* g_lvMaybe = nullptr;
+ 		std::unordered_set<RE::FormID> g_seeded;  // shop chests given lures at a talk this session
+-		float g_radius = 6000.f, g_secs = 60.f, g_cool = 1.f;
++		float g_radius = 6000.f, g_secs = 60.f, g_cool = 1.f, g_every = 3.f;
++		std::int32_t g_uses = 3;
+ 		int g_active = -1;    // the kind being lured right now
+ 		float g_left = 0.f;   // its seconds left
+ 		float g_scan = 0.f;
+@@ -1061,21 +1066,24 @@ namespace FlipLure {
+ 			auto* pc = RE::PlayerCharacter::GetSingleton();
+ 			auto& k = g_kinds[a_i];
+ 			if (!pc || !k.item) return;
+-			pc->AddObjectToContainer(k.item, nullptr, 1, nullptr);  // a horn you keep
+ 			const float now = RE::Calendar::GetSingleton()->GetHoursPassed();
+ 			if (now - k.last < g_cool) {
++				pc->AddObjectToContainer(k.item, nullptr, 1, nullptr);  // not blown: the game took it, give it back
+ 				const int mins = (std::max)(1, static_cast<int>(std::ceil((g_cool - (now - k.last)) * 60.f)));
+ 				RE::DebugNotification(std::format("{} ready in {} min", k.item->GetName(), mins).c_str());
+ 				return;
+ 			}
+ 			k.last = now;
++			// Dec 20: Uses blows per lure - back in the bag until its last one
++			if (k.uses <= 0) k.uses = g_uses;
++			if (--k.uses > 0) pc->AddObjectToContainer(k.item, nullptr, 1, nullptr);
+ 			End();  // a new lure takes over from one still running
+ 			const bool anim = pc->NotifyAnimationGraph("IdleBlowHornStormcloak");
+ 			g_active = static_cast<int>(a_i);
+ 			g_left = g_secs;
+-			g_scan = 3.f;
++			g_scan = g_every;
+ 			Scan();
+-			logger::info("FlipLure: {} blown (horn animation {}), {} animals within {:.0f}", k.item->GetName(), anim, g_charmed.size(), g_radius);
++			logger::info("FlipLure: {} blown (horn animation {}), {} animals within {:.0f}, {} blow(s) left on it", k.item->GetName(), anim, g_charmed.size(), g_radius, k.uses);
+ 		}
+ 
+ 		void Tick() {
+@@ -1089,7 +1097,7 @@ namespace FlipLure {
+ 			g_left -= 1.f;
+ 			if (g_left <= 0.f) { End(); return; }
+ 			if ((g_scan -= 1.f) <= 0.f) {
+-				g_scan = 3.f;
++				g_scan = g_every;
+ 				Scan();
+ 			}
+ 		}
+@@ -1144,23 +1152,27 @@ namespace FlipLure {
+ 			const std::uint32_t id = k.item ? k.item->GetFormID() : 0;
+ 			a_intfc->WriteRecordData(id);
+ 			a_intfc->WriteRecordData(k.last);
++			a_intfc->WriteRecordData(k.uses);  // Dec 20
+ 		}
+ 	}
+-	void Load(SKSE::SerializationInterface* a_intfc, std::uint32_t) {
++	void Load(SKSE::SerializationInterface* a_intfc, std::uint32_t a_length) {
+ 		std::uint32_t n = 0;
+ 		if (!a_intfc->ReadRecordData(n)) return;
++		const bool withUses = n && a_length >= 4 + n * 12;  // Dec 20: records from before hold no uses (8 bytes a lure)
+ 		for (std::uint32_t i = 0; i < n; ++i) {
+ 			std::uint32_t id = 0;
+ 			float last = 0.f;
++			std::int32_t uses = 0;
+ 			if (!a_intfc->ReadRecordData(id) || !a_intfc->ReadRecordData(last)) return;
++			if (withUses && !a_intfc->ReadRecordData(uses)) return;
+ 			RE::FormID nid = 0;
+ 			if (!a_intfc->ResolveFormID(id, nid)) continue;
+ 			for (auto& k : g_kinds)
+-				if (k.item && k.item->GetFormID() == nid) k.last = last;
++				if (k.item && k.item->GetFormID() == nid) k.last = last, k.uses = uses;
+ 		}
+ 	}
+ 	void Revert() {
+-		for (auto& k : g_kinds) k.last = -1000.f;
++		for (auto& k : g_kinds) k.last = -1000.f, k.uses = 0;
+ 		g_active = -1;
+ 		g_charmed.clear();
+ 		g_eval.clear();
+@@ -1184,6 +1196,8 @@ namespace FlipLure {
+ 		g_radius = static_cast<float>(ini.GetDoubleValue("Lure", "Radius", 6000.0));
+ 		g_secs = static_cast<float>(ini.GetDoubleValue("Lure", "Seconds", 60.0));
+ 		g_cool = static_cast<float>(ini.GetDoubleValue("Lure", "CooldownHours", 1.0));
++		g_every = (std::max)(1.f, static_cast<float>(ini.GetDoubleValue("Lure", "ScanSeconds", 3.0)));
++		g_uses = (std::max)(1, static_cast<std::int32_t>(ini.GetLongValue("Lure", "Uses", 3)));
+ 		CSimpleIniA::TNamesDepend keys;
+ 		ini.GetAllKeys("Lure", keys);
+ 		for (auto& key : keys) {
+@@ -1266,7 +1280,7 @@ namespace FlipLure {
+ 				SKSE::GetTaskInterface()->AddTask([] { Tick(); });
+ 			}
+ 		}).detach();
+-		logger::info("FlipLure: {} lures, radius {:.0f}, {:.0f} s, ready again after {:.1f} h", g_kinds.size(), g_radius, g_secs, g_cool);
++		logger::info("FlipLure: {} lures, radius {:.0f}, {:.0f} s (looking every {:.0f} s), {} blows each, ready again after {:.1f} h", g_kinds.size(), g_radius, g_secs, g_every, g_uses, g_cool);
+ 	}
+ }
+ 

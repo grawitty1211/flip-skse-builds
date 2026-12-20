@@ -1,0 +1,133 @@
+diff --git a/src/FlipFauna.cpp b/src/FlipFauna.cpp
+index 505e8c4..30d8b79 100644
+--- a/src/FlipFauna.cpp
++++ b/src/FlipFauna.cpp
+@@ -980,6 +980,12 @@ namespace FlipLure {
+ 		RE::TESPackage* g_pkg = nullptr;
+ 		RE::TESFaction* g_fletcher = nullptr;
+ 		RE::TESFaction* g_hunter = nullptr;
++		// Dec 20 (user: no lures at Elrindir, Anoriath, a hunter, the hide seller outside Whiterun; "one or two random lures"
++		// each): the hunting-goods shops (below) and two leveled lists from Hunting Permits (any one lure; another half the time)
++		std::unordered_set<RE::TESFaction*> g_shops;
++		RE::TESBoundObject* g_lvOne = nullptr;
++		RE::TESBoundObject* g_lvMaybe = nullptr;
++		std::unordered_set<RE::FormID> g_seeded;  // shop chests given lures at a talk this session
+ 		float g_radius = 6000.f, g_secs = 60.f, g_cool = 1.f;
+ 		int g_active = -1;    // the kind being lured right now
+ 		float g_left = 0.f;   // its seconds left
+@@ -1088,29 +1094,31 @@ namespace FlipLure {
+ 			}
+ 		}
+ 
+-		void Stock() {  // a fletcher / wandering hunter you talk to sells the lures you don't have yet
++		RE::TESFaction* ShopOf(RE::Actor* a_npc) {  // its shop faction, if it is one of ours
++			if (auto* vf = a_npc->GetVendorFaction(); vf && g_shops.contains(vf)) return vf;
++			if (auto* npc = a_npc->GetActorBase())  // the vendor faction is not worked out until trade opens - from the base
++				for (const auto& fr : npc->factions)
++					if (fr.faction && g_shops.contains(fr.faction)) return fr.faction;
++			return nullptr;
++		}
++		void Stock() {  // Dec 20: a hunting-goods merchant you talk to with no lure in stock gets one (a second one half the time)
+ 			auto* mtm = RE::MenuTopicManager::GetSingleton();
+ 			auto ref = mtm ? mtm->speaker.get() : RE::NiPointer<RE::TESObjectREFR>();
+ 			auto* a = ref ? ref->As<RE::Actor>() : nullptr;
+-			auto* pc = RE::PlayerCharacter::GetSingleton();
+-			if (!a || !pc || !((g_fletcher && a->IsInFaction(g_fletcher)) || (g_hunter && a->IsInFaction(g_hunter)))) return;
+-			RE::TESObjectREFR* box = a;
+-			if (auto* vf = a->GetVendorFaction(); vf && vf->vendorData.merchantContainer) box = vf->vendorData.merchantContainer;
+-			else if (auto* npc = a->GetActorBase())  // Dec 19: the vendor faction is not worked out until trade opens - from the base
+-				for (const auto& fr : npc->factions)
+-					if (fr.faction && fr.faction->IsVendor() && fr.faction->vendorData.merchantContainer) { box = fr.faction->vendorData.merchantContainer; break; }
+-			auto mine = pc->GetInventoryCounts();
++			auto* shop = a ? ShopOf(a) : nullptr;
++			auto* box = shop ? shop->vendorData.merchantContainer : nullptr;
++			if (!box || g_seeded.contains(box->GetFormID())) return;
++			g_seeded.insert(box->GetFormID());   // once a session: what you buy stays bought (the restock brings new ones)
+ 			auto theirs = box->GetInventoryCounts();
+-			int n = 0;
+-			for (auto& k : g_kinds) {
+-				if (!k.item) continue;
+-				const auto m = mine.find(k.item);
+-				const auto t = theirs.find(k.item);
+-				if ((m != mine.end() && m->second > 0) || (t != theirs.end() && t->second > 0)) continue;
+-				box->AddObjectToContainer(k.item, nullptr, 1, nullptr);
+-				++n;
++			for (const auto& k : g_kinds)
++				if (const auto t = theirs.find(k.item); k.item && t != theirs.end() && t->second > 0) return;
++			static std::mt19937 rng{ std::random_device{}() };
++			const int n = 1 + (std::uniform_int_distribution<int>(0, 1)(rng));
++			for (int i = 0; i < n; ++i) {
++				auto& k = g_kinds[std::uniform_int_distribution<std::size_t>(0, g_kinds.size() - 1)(rng)];
++				if (k.item) box->AddObjectToContainer(k.item, nullptr, 1, nullptr);
+ 			}
+-			if (n) logger::info("FlipLure: {} lures put up for sale at {} ({})", n, a->GetName(), box == a ? "own pack" : "shop chest");
++			logger::info("FlipLure: {} lure(s) put up for sale at {}", n, a->GetName());
+ 		}
+ 
+ 		struct Sinks : RE::BSTEventSink<RE::TESEquipEvent>, RE::BSTEventSink<RE::MenuOpenCloseEvent> {
+@@ -1205,19 +1213,42 @@ namespace FlipLure {
+ 		}
+ 		RE::ScriptEventSourceHolder::GetSingleton()->AddEventSink<RE::TESEquipEvent>(Sinks::Get());
+ 		RE::UI::GetSingleton()->AddEventSink<RE::MenuOpenCloseEvent>(Sinks::Get());
+-		// Dec 19 (user: no lures at the Drunken Huntsman): the lures a talk put in his chest went at its next restock (a shop
+-		// chest goes back to its base list). Each fletcher's / wandering hunter's shop chest now has one of each lure in its
+-		// base list, so they come back with every restock; Stock() still tops up at a talk.
+-		std::unordered_set<RE::TESObjectCONT*> chests;
+-		for (auto* npc : RE::TESDataHandler::GetSingleton()->GetFormArray<RE::TESNPC>()) {
++		// Dec 20: the shops - fletchers' / wandering hunters' vendor factions, Elrindir's (Drunken Huntsman) and Anoriath's, and any
++		// vendor that deals in animal hides / parts but not ore or ingredients (hunters, hide sellers; not smiths, apothecaries).
++		// Their shop chests get both leveled lists in their base list: each restock rolls one or two random lures.
++		auto* dh = RE::TESDataHandler::GetSingleton();
++		g_lvOne = dh->LookupForm<RE::TESBoundObject>(0x8C3, "FLIP - Hunting Permits.esp");
++		g_lvMaybe = dh->LookupForm<RE::TESBoundObject>(0x8C4, "FLIP - Hunting Permits.esp");
++		auto* kHide = RE::TESForm::LookupByID(0x914EA);   // VendorItemAnimalHide
++		auto* kPart = RE::TESForm::LookupByID(0x914EB);   // VendorItemAnimalPart
++		auto* kOre = RE::TESForm::LookupByID(0x914EC);    // VendorItemOreIngot
++		auto* kIngr = RE::TESForm::LookupByID(0x8CDEB);   // VendorItemIngredient
++		for (auto* f : dh->GetFormArray<RE::TESFaction>()) {
++			if (!f || !f->IsVendor() || !f->vendorData.merchantContainer) continue;
++			auto* l = f->vendorData.vendorSellBuyList;
++			const auto Has = [&](RE::TESForm* a_k) { return a_k && l && l->HasForm(a_k); };
++			const bool hunt = l && !f->vendorData.vendorValues.notBuySell && (Has(kHide) || Has(kPart)) && !Has(kOre) && !Has(kIngr);
++			if (hunt || f->GetFormID() == 0x9F259 || f->GetFormID() == 0x96F82) g_shops.insert(f);  // ServicesWhiterunDrunkenHuntsman, ServicesWhiterunAnoriath
++		}
++		std::string who;
++		int people = 0;
++		std::unordered_set<std::string> named;
++		for (auto* npc : dh->GetFormArray<RE::TESNPC>()) {
+ 			if (!npc) continue;
+ 			bool job = false;
+ 			for (const auto& fr : npc->factions) job = job || (fr.faction && (fr.faction == g_fletcher || fr.faction == g_hunter));
+-			if (!job) continue;
+-			for (const auto& fr : npc->factions)
+-				if (fr.faction && fr.faction->IsVendor() && fr.faction->vendorData.merchantContainer)
+-					if (auto* c = fr.faction->vendorData.merchantContainer->GetBaseObject(); c && c->Is(RE::FormType::Container)) chests.insert(c->As<RE::TESObjectCONT>());
++			for (const auto& fr : npc->factions) {
++				if (!fr.faction || !fr.faction->IsVendor() || !fr.faction->vendorData.merchantContainer) continue;
++				if (job) g_shops.insert(fr.faction);
++				if (g_shops.contains(fr.faction) && npc->GetName() && *npc->GetName()) {
++					if (named.insert(npc->GetName()).second && ++people <= 40) who += std::string(who.empty() ? "" : ", ") + npc->GetName();
++					break;
++				}
++			}
+ 		}
++		std::unordered_set<RE::TESObjectCONT*> chests;
++		for (auto* f : g_shops)
++			if (auto* c = f->vendorData.merchantContainer->GetBaseObject(); c && c->Is(RE::FormType::Container)) chests.insert(c->As<RE::TESObjectCONT>());
+ 		const auto Has = [](RE::TESContainer* a_c, RE::TESBoundObject* a_o) {  // CI's CommonLib has no GetObjectCount
+ 			for (std::uint32_t i = 0; i < a_c->numContainerObjects; ++i)
+ 				if (a_c->containerObjects[i] && a_c->containerObjects[i]->obj == a_o) return true;
+@@ -1225,9 +1256,10 @@ namespace FlipLure {
+ 		};
+ 		int added = 0;
+ 		for (auto* c : chests)
+-			for (const auto& k : g_kinds)
+-				if (k.item && !Has(c, k.item) && c->AddObjectToContainer(k.item, 1, nullptr)) ++added;
+-		logger::info("FlipLure: lures in the base list of {} shop chests ({} entries added)", chests.size(), added);
++			for (auto* lv : { g_lvOne, g_lvMaybe })
++				if (lv && !Has(c, lv) && c->AddObjectToContainer(lv, 1, nullptr)) ++added;
++		logger::info("FlipLure: {} hunting shops ({} chests, {} lists added{}); people: {}{}", g_shops.size(), chests.size(), added,
++			g_lvOne && g_lvMaybe ? "" : " - LURE LISTS MISSING in Hunting Permits", who, people > 40 ? " ..." : "");
+ 		std::thread([] {
+ 			for (;;) {
+ 				std::this_thread::sleep_for(std::chrono::seconds(1));

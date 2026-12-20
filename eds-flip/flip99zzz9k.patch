@@ -1,0 +1,60 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index 2a8e588..4ab96c2 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -4329,8 +4329,8 @@ namespace FlipSharp {
+ // crafting menu - Interface/FLIP_ServiceMenu.swf is craftingmenu.swf v23 (Norden UI / SkyUI + our Spirits / Maintenance
+ // code) with a service mode on top (svc/make_svc_swf.py), run here in our own menu as the alchemy layout (the Menu
+ // clip's frame 5, then Initialize, as the game does). Sections Repair | Reforge on the top bar (T, or a click), the rows
+-// come from us (_root.FLIP_RepStr / FLIP_RfgStr, the Maintenance format), the line under the tabs shows your gold and
+-// the last result (_root.FLIP_Info). A row: click / E (mod events FLIP_Repair / FLIP_Reforge) or F (here, on
++// come from us (_root.FLIP_RepStr / FLIP_RfgStr, the Maintenance format), your gold sits in the bottom bar by the coin
++// (_root.FLIP_Gold), the line under the tabs shows the last result (_root.FLIP_Info). A row: click / E (mod events FLIP_Repair / FLIP_Reforge) or F (here, on
+ // _root.FLIP_Sel) pays and does it at once; a row you can't afford is greyed out. Esc / Tab leave.
+ //  - Price by material (the repair kit tiers, FlipRepair::TierOf): Native.ini [Service] Prices (wood 100, hide / leather
+ //    150, iron 200, steel 350, silver 500, falmer 700, scaled 800, nordic 1200, dwarven 800, elven 900, orcish 1000, glass
+@@ -4425,8 +4425,6 @@ namespace FlipService {
+ 			if (!v) return;
+ 			const int gold = Gold();
+ 			const std::string rep = Rows(g_rep, true, gold), rfg = Rows(g_rfg, false, gold);
+-			std::string info = std::format("Your gold: {}", Commas(gold));
+-			if (!g_last.empty()) info += "\n" + g_last;
+ 			GV s;
+ 			v->CreateString(&s, "service");
+ 			v->SetVariable("_root.FLIP_RepKind", s);
+@@ -4434,7 +4432,12 @@ namespace FlipService {
+ 			v->SetVariable("_root.FLIP_RepStr", s);
+ 			v->CreateString(&s, rfg.c_str());
+ 			v->SetVariable("_root.FLIP_RfgStr", s);
+-			v->CreateString(&s, info.c_str());
++			// Dec 20 b (user): gold goes in the bottom bar by the coin (the swf, _root.FLIP_Gold); the line under the tabs only
++			// shows the last result
++			v->CreateString(&s, Commas(gold).c_str());
++			v->SetVariable("_root.FLIP_Gold", s);
++			if (g_last.empty()) s = GV();
++			else v->CreateString(&s, g_last.c_str());
+ 			v->SetVariable("_root.FLIP_Info", s);
+ 			GV fn;
+ 			if (v->GetVariable(&fn, "_root.FLIP_Refresh") && !fn.IsUndefined()) v->Invoke("_root.FLIP_Refresh", nullptr, nullptr, 0);
+@@ -4445,7 +4448,7 @@ namespace FlipService {
+ 			auto* v = g_mv.get();
+ 			if (!v || s_n++ >= 4) return;
+ 			std::string out;
+-			for (const char* p : { "_root.Menu.InventoryLists.itemList.entryList.length", "_root.Menu.InventoryLists.itemList._visible", "_root.Menu.InventoryLists.itemList._alpha", "_root.Menu.InventoryLists.itemList._x", "_root.Menu.InventoryLists.itemList._y", "_root.Menu.InventoryLists.itemList._height", "_root.Menu.InventoryLists.itemList.listEnumeration", "_root.Menu.InventoryLists.itemList.layout", "_root.Menu.InventoryLists._currentState", "_root.Menu.InventoryLists.itemList.entryList.0.text", "_root.FLIP_Sec", "_root.Menu._currentframe", "Stage.visibleRect.width" }) {
++			for (const char* p : { "_root.Menu.InventoryLists.itemList.entryList.length", "_root.Menu.InventoryLists.itemList._visible", "_root.Menu.InventoryLists.itemList._alpha", "_root.Menu.InventoryLists.itemList._x", "_root.Menu.InventoryLists.itemList._y", "_root.Menu.InventoryLists.itemList._height", "_root.Menu.InventoryLists.itemList.listEnumeration", "_root.Menu.InventoryLists.itemList.layout", "_root.Menu.InventoryLists._currentState", "_root.Menu.InventoryLists.itemList.entryList.0.text", "_root.FLIP_Sec", "_root.Menu._currentframe", "Stage.visibleRect.width", "Stage.visibleRect.x", "_root.Menu.BottomBarInfo.playerInfoCard._currentframe" }) {
+ 				GV x;
+ 				std::string val = "?";
+ 				if (v->GetVariable(&x, p)) {
+@@ -4515,8 +4518,10 @@ namespace FlipService {
+ 				g_frame = 0;
+ 				g_last.clear();
+ 				// Dec 20 (user screenshot: the menu small, in the middle, no rows): loaded as the game loads CraftingMenu (51198: mode 2 =
+-				// kExactFit) - the copied movie's stage is 2560x720 and kShowAll letterboxed it
+-				const bool ok = RE::BSScaleformManager::GetSingleton()->LoadMovie(this, uiMovie, kName, RE::GFxMovieView::ScaleModeType::kExactFit);
++				// kExactFit) - the copied movie's stage is 2560x720 and kShowAll letterboxed it.
++				// Dec 20 b (screenshot: full height but squeezed to half width): Widescreen Scale Removed hooks LoadMovie and loads
++				// CraftingMenu (and the other item menus) kNoBorder by file name; ours isn't on its list, so we ask for that ourselves
++				const bool ok = RE::BSScaleformManager::GetSingleton()->LoadMovie(this, uiMovie, kName, RE::GFxMovieView::ScaleModeType::kNoBorder);
+ 				g_open = ok && uiMovie;
+ 				g_mv = uiMovie;
+ 				if (uiMovie) uiMovie->SetBackgroundAlpha(0.0f);

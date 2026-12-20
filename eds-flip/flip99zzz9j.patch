@@ -1,0 +1,123 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index ba6c728..2a8e588 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -3754,6 +3754,7 @@ RE::FormID FlipInfoID(const char* a_plugin, RE::FormID a_local) {
+ 	if (f->IsLight()) return 0xFE000000 | (static_cast<RE::FormID>(f->GetSmallFileCompileIndex()) << 12) | (a_local & 0xFFF);
+ 	return (static_cast<RE::FormID>(f->GetCompileIndex()) << 24) | (a_local & 0xFFFFFF);
+ }
++void FlipTempleCure();  // below FlipDisease
+ 
+ namespace FlipHome {
+ 	namespace {
+@@ -4347,6 +4348,7 @@ namespace FlipService {
+ 		float g_share = 0.75f;
+ 		RE::TESBoundObject* g_gold = nullptr;
+ 		RE::FormID g_accept = 0;
++		RE::FormID g_cure[2]{};  // Dec 20: the temple priests' "Of course." to "Please cure my ailments." (FLIP - Hunting Permits.esp 0x899 / 0x89A)
+ 		std::atomic<int> g_pending{ 0 };
+ 		struct Row {
+ 			RE::TESBoundObject* obj;
+@@ -4436,6 +4438,26 @@ namespace FlipService {
+ 			v->SetVariable("_root.FLIP_Info", s);
+ 			GV fn;
+ 			if (v->GetVariable(&fn, "_root.FLIP_Refresh") && !fn.IsUndefined()) v->Invoke("_root.FLIP_Refresh", nullptr, nullptr, 0);
++			if (v->GetVariable(&fn, "_root.Menu.InventoryLists.InvalidateListData") && !fn.IsUndefined()) v->Invoke("_root.Menu.InventoryLists.InvalidateListData", nullptr, nullptr, 0);  // Dec 20: the real menus' path
++		}
++		void Probe() {  // Dec 20: what the list holds once the menu is up (log, the first few opens)
++			static int s_n = 0;
++			auto* v = g_mv.get();
++			if (!v || s_n++ >= 4) return;
++			std::string out;
++			for (const char* p : { "_root.Menu.InventoryLists.itemList.entryList.length", "_root.Menu.InventoryLists.itemList._visible", "_root.Menu.InventoryLists.itemList._alpha", "_root.Menu.InventoryLists.itemList._x", "_root.Menu.InventoryLists.itemList._y", "_root.Menu.InventoryLists.itemList._height", "_root.Menu.InventoryLists.itemList.listEnumeration", "_root.Menu.InventoryLists.itemList.layout", "_root.Menu.InventoryLists._currentState", "_root.Menu.InventoryLists.itemList.entryList.0.text", "_root.FLIP_Sec", "_root.Menu._currentframe", "Stage.visibleRect.width" }) {
++				GV x;
++				std::string val = "?";
++				if (v->GetVariable(&x, p)) {
++					if (x.IsNumber()) val = std::format("{:.2f}", x.GetNumber());
++					else if (x.IsBool()) val = x.GetBool() ? "true" : "false";
++					else if (x.IsString()) val = x.GetString();
++					else if (x.IsUndefined()) val = "undefined";
++					else val = "object";
++				}
++				out += std::format("{}{}={}", out.empty() ? "" : ", ", p, val);
++			}
++			logger::info("FlipService: list probe - {}", out);
+ 		}
+ 
+ 		void Act(bool a_repair, std::size_t a_i) {
+@@ -4492,7 +4514,9 @@ namespace FlipService {
+ 				inputContext = Context::kItemMenu;
+ 				g_frame = 0;
+ 				g_last.clear();
+-				const bool ok = RE::BSScaleformManager::GetSingleton()->LoadMovie(this, uiMovie, kName, RE::GFxMovieView::ScaleModeType::kShowAll);
++				// Dec 20 (user screenshot: the menu small, in the middle, no rows): loaded as the game loads CraftingMenu (51198: mode 2 =
++				// kExactFit) - the copied movie's stage is 2560x720 and kShowAll letterboxed it
++				const bool ok = RE::BSScaleformManager::GetSingleton()->LoadMovie(this, uiMovie, kName, RE::GFxMovieView::ScaleModeType::kExactFit);
+ 				g_open = ok && uiMovie;
+ 				g_mv = uiMovie;
+ 				if (uiMovie) uiMovie->SetBackgroundAlpha(0.0f);
+@@ -4526,6 +4550,7 @@ namespace FlipService {
+ 					logger::info("FlipService: menu clip {}", has ? "set up as the alchemy layout" : "NOT found");
+ 				}
+ 				if (g_frame == 2 || g_frame == 20) Push();   // once the movie's script is up, and once more
++				if (g_frame == 40) Probe();
+ 			}
+ 		};
+ 
+@@ -4556,6 +4581,13 @@ namespace FlipService {
+ 			static Sinks* Get() { static Sinks x; return &x; }
+ 			RE::BSEventNotifyControl ProcessEvent(const RE::TESTopicInfoEvent* e, RE::BSTEventSource<RE::TESTopicInfoEvent>*) override {
+ 				if (e && g_accept && e->topicInfoFormID == g_accept) Schedule();
++				if (e && e->topicInfoFormID && (e->topicInfoFormID == g_cure[0] || e->topicInfoFormID == g_cure[1])) {
++					static std::atomic<std::int64_t> s_last{ 0 };  // the line's begin and end both come here: once
++					const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
++					auto prev = s_last.load();
++					if (now - prev > std::chrono::steady_clock::duration(std::chrono::seconds(3)).count() && s_last.compare_exchange_strong(prev, now))
++						SKSE::GetTaskInterface()->AddTask([] { FlipTempleCure(); });
++				}
+ 				return RE::BSEventNotifyControl::kContinue;
+ 			}
+ 			RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent* e, RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override {
+@@ -4602,6 +4634,8 @@ namespace FlipService {
+ 	}
+ 
+ 	void Init() {
++		g_cure[0] = FlipInfoID("FLIP - Hunting Permits.esp", 0x899), g_cure[1] = FlipInfoID("FLIP - Hunting Permits.esp", 0x89A);
++		RE::ScriptEventSourceHolder::GetSingleton()->AddEventSink<RE::TESTopicInfoEvent>(Sinks::Get());  // Dec 20: the temple cure listens here too
+ 		g_on = IniOn("Service");
+ 		if (!g_on) return;
+ 		CSimpleIniA ini;
+@@ -4622,7 +4656,6 @@ namespace FlipService {
+ 		g_gold = RE::TESForm::LookupByID<RE::TESBoundObject>(0xF);
+ 		g_accept = FlipInfoID("FLIP - Hunting Permits.esp", 0x8C2);  // Dec 20: was LookupForm (not reliable for an INFO)
+ 		RE::UI::GetSingleton()->Register(kName, Menu::Create);
+-		RE::ScriptEventSourceHolder::GetSingleton()->AddEventSink<RE::TESTopicInfoEvent>(Sinks::Get());
+ 		RE::UI::GetSingleton()->AddEventSink<RE::MenuOpenCloseEvent>(Sinks::Get());
+ 		RE::BSInputDeviceManager::GetSingleton()->AddEventSink(static_cast<RE::BSTEventSink<RE::InputEvent*>*>(Sinks::Get()));
+ 		SKSE::GetModCallbackEventSource()->AddEventSink(static_cast<RE::BSTEventSink<SKSE::ModCallbackEvent>*>(Sinks::Get()));
+@@ -5921,6 +5954,25 @@ namespace FlipDisease {
+ 	void Revert() { g_build.clear(); g_hours = -1.0; g_had.clear(); g_ready = false; }
+ }
+ 
++// Dec 20 (user: the priest's cure "runs after like 5 to 10 seconds" and "this same dialogue can heal us all the way"): done here
++// the moment the priest's line plays (FLIP_Temple.Cure, a dialogue fragment, waited in the busy script queue): the cure
++// spell, every disease-type spell on you, every disease build-up, and full health. FLIP_Temple.Cure is empty now.
++void FlipTempleCure() {
++	auto* pc = PC();
++	if (!pc) return;
++	if (auto* sp = RE::TESDataHandler::GetSingleton()->LookupForm<RE::SpellItem>(0x89B, "FLIP - Hunting Permits.esp"))
++		if (auto* mc = pc->GetMagicCaster(RE::MagicSystem::CastingSource::kInstant)) mc->CastSpellImmediate(sp, false, pc, 1.0f, false, 0.0f, pc);
++	std::vector<RE::SpellItem*> gone;
++	for (auto* s : pc->GetActorRuntimeData().addedSpells)
++		if (FlipDisease::IsDisease(s)) gone.push_back(s);
++	for (auto* s : gone) pc->RemoveSpell(s);
++	const auto built = FlipDisease::g_build.size();
++	FlipDisease::g_build.clear();
++	const float dmg = -pc->GetActorValueModifier(RE::ACTOR_VALUE_MODIFIER::kDamage, RE::ActorValue::kHealth);
++	if (dmg > 0.0f) pc->AsActorValueOwner()->RestoreActorValue(RE::ACTOR_VALUE_MODIFIER::kDamage, RE::ActorValue::kHealth, dmg);
++	logger::info("FlipTemple: cured at once - {} disease(s), {} build-up(s), {:.0f} health back", gone.size(), built, (std::max)(dmg, 0.0f));
++}
++
+ // Dec 13 (Tab page 2, FlipStatsHud.cpp): the build-ups for the HUD's disease card - name, points now (faded to this hour),
+ // threshold, fade a game hour
+ std::vector<std::tuple<std::string, float, float, float>> FlipDiseaseBuild() {

@@ -1,0 +1,53 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index 4ab96c2..6ec0aa4 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -4405,17 +4405,44 @@ namespace FlipService {
+ 			g_rfg.insert(g_rfg.begin(), worn.begin(), worn.end());                                                // what you wear first
+ 		}
+ 
++		// Dec 20 c (user: "like a shop" - name, type and the cost in its own column, no value / weight): the TYPE column
++		const char* TypeOf(RE::TESBoundObject* a_obj) {
++			using S = RE::BGSBipedObjectForm::BipedObjectSlot;
++			if (auto* w = a_obj->As<RE::TESObjectWEAP>()) {
++				switch (w->GetWeaponType()) {
++				case RE::WEAPON_TYPE::kHandToHandMelee: return "Fist";
++				case RE::WEAPON_TYPE::kOneHandSword: return "Sword";
++				case RE::WEAPON_TYPE::kOneHandDagger: return "Dagger";
++				case RE::WEAPON_TYPE::kOneHandAxe: return "War Axe";
++				case RE::WEAPON_TYPE::kOneHandMace: return "Mace";
++				case RE::WEAPON_TYPE::kTwoHandSword: return "Greatsword";
++				case RE::WEAPON_TYPE::kTwoHandAxe: return w->HasKeywordString("WeapTypeWarhammer") ? "Warhammer" : "Battleaxe";
++				case RE::WEAPON_TYPE::kBow: return "Bow";
++				case RE::WEAPON_TYPE::kStaff: return "Staff";
++				case RE::WEAPON_TYPE::kCrossbow: return "Crossbow";
++				default: return "Weapon";
++				}
++			}
++			auto* a = a_obj->As<RE::TESObjectARMO>();
++			if (!a) return "";
++			if (a->IsShield()) return "Shield";
++			if (a->HasPartOf(S::kBody)) return "Body";
++			if (a->HasPartOf(S::kHead) || a->HasPartOf(S::kHair) || a->HasPartOf(S::kCirclet)) return "Head";
++			if (a->HasPartOf(S::kHands) || a->HasPartOf(S::kForearms)) return "Hands";
++			if (a->HasPartOf(S::kFeet) || a->HasPartOf(S::kCalves)) return "Feet";
++			if (a->HasPartOf(S::kAmulet)) return "Necklace";
++			if (a->HasPartOf(S::kRing)) return "Ring";
++			return "Accessory";
++		}
++		// a row: id|name|count|1 = affordable|bottom-bar button|formType (icon)|type|cost (the swf's TYPE / COST columns)
+ 		std::string Rows(const std::vector<Row>& a_rows, bool a_repair, int a_gold) {
+ 			std::string out;
+ 			for (std::size_t i = 0; i < a_rows.size(); ++i) {
+ 				const auto& r = a_rows[i];
+ 				const bool ok = a_gold >= r.price;
+-				std::string text = r.name;
+-				if (a_repair) text += r.h < 0.0f ? " (broken)" : std::format(" ({}%)", static_cast<int>(std::round(std::clamp((r.h - 0.9f) / 0.1f, 0.0f, 1.0f) * 100.0f)));
+-				text += std::format("  -  {} gold", Commas(r.price));
+ 				const std::string button = ok ? std::format("{} ({} gold)", a_repair ? "Repair" : "Reforge", Commas(r.price)) : std::format("Need {} gold", Commas(r.price));
+ 				if (!out.empty()) out += ';';
+-				out += std::format("{}|{}|1|{}|{}|{}", i, text, ok ? 1 : 0, button, r.obj->IsWeapon() ? 41 : 26);
++				out += std::format("{}|{}|1|{}|{}|{}|{}|{}", i, r.name, ok ? 1 : 0, button, r.obj->IsWeapon() ? 41 : 26, TypeOf(r.obj), r.price);
+ 			}
+ 			return out;
+ 		}

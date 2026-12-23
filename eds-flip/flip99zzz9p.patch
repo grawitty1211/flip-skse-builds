@@ -1,0 +1,121 @@
+diff --git a/src/FlipFauna.cpp b/src/FlipFauna.cpp
+index 6c4daa8..6b80209 100644
+--- a/src/FlipFauna.cpp
++++ b/src/FlipFauna.cpp
+@@ -1234,70 +1234,10 @@ namespace FlipLure {
+ 			return;
+ 		}
+ 		RE::ScriptEventSourceHolder::GetSingleton()->AddEventSink<RE::TESEquipEvent>(Sinks::Get());
+-		RE::UI::GetSingleton()->AddEventSink<RE::MenuOpenCloseEvent>(Sinks::Get());
+-		// Dec 20: the shops - fletchers' / wandering hunters' vendor factions, Elrindir's (Drunken Huntsman) and Anoriath's, and any
+-		// vendor that deals in animal hides / parts but not ore or ingredients (hunters, hide sellers; not smiths, apothecaries).
+-		// Their shop chests get both leveled lists in their base list: each restock rolls one or two random lures.
+-		auto* dh = RE::TESDataHandler::GetSingleton();
+-		const auto Lv = [&](RE::FormID a_id) -> RE::TESBoundObject* {  // Dec 23: they were "missing" - say what the lookup finds
+-			auto* f = dh->LookupForm(a_id, "FLIP - Hunting Permits.esp");
+-			logger::info("FlipLure: Hunting Permits {:03X} -> {}", a_id, f ? std::format("{:08X} type {}", f->GetFormID(), static_cast<int>(f->GetFormType())) : std::string("nothing"));
+-			return f ? f->As<RE::TESLevItem>() : nullptr;
+-		};
+-		g_lvOne = Lv(0x8C3);
+-		g_lvMaybe = Lv(0x8C4);
+-		Lv(0x8A4);   // FLIP_SkullTusk, an older list of the same plugin, for comparison
++		// Dec 23 b (user: no stocking at load or at a talk - "there in the shop stock itself"): the hunting shops' chests carry
++		// both lists in FLIP - Vitals.esp (data), and the pheromones the raw-food / food vendor keywords their buy lists cover
+ 		g_fury = RE::TESForm::LookupByID<RE::SpellItem>(0x4DEEB);
+-		auto* kHide = RE::TESForm::LookupByID(0x914EA);   // VendorItemAnimalHide
+-		auto* kPart = RE::TESForm::LookupByID(0x914EB);   // VendorItemAnimalPart
+-		auto* kOre = RE::TESForm::LookupByID(0x914EC);    // VendorItemOreIngot
+-		auto* kIngr = RE::TESForm::LookupByID(0x8CDEB);   // VendorItemIngredient
+-		for (auto* f : dh->GetFormArray<RE::TESFaction>()) {
+-			if (!f || !f->IsVendor() || !f->vendorData.merchantContainer) continue;
+-			auto* l = f->vendorData.vendorSellBuyList;
+-			const auto Has = [&](RE::TESForm* a_k) { return a_k && l && l->HasForm(a_k); };
+-			const bool hunt = l && !f->vendorData.vendorValues.notBuySell && (Has(kHide) || Has(kPart)) && !Has(kOre) && !Has(kIngr);
+-			if (hunt || f->GetFormID() == 0x9F259 || f->GetFormID() == 0x96F82) g_shops.insert(f);  // ServicesWhiterunDrunkenHuntsman, ServicesWhiterunAnoriath
+-		}
+-		std::string who;
+-		int people = 0;
+-		std::unordered_set<std::string> named;
+-		for (auto* npc : dh->GetFormArray<RE::TESNPC>()) {
+-			if (!npc) continue;
+-			bool job = false;
+-			for (const auto& fr : npc->factions) job = job || (fr.faction && (fr.faction == g_fletcher || fr.faction == g_hunter));
+-			for (const auto& fr : npc->factions) {
+-				if (!fr.faction || !fr.faction->IsVendor() || !fr.faction->vendorData.merchantContainer) continue;
+-				if (job) g_shops.insert(fr.faction);
+-				if (g_shops.contains(fr.faction) && npc->GetName() && *npc->GetName()) {
+-					if (named.insert(npc->GetName()).second && ++people <= 40) who += std::string(who.empty() ? "" : ", ") + npc->GetName();
+-					break;
+-				}
+-			}
+-		}
+-		std::unordered_set<RE::TESObjectCONT*> chests;
+-		for (auto* f : g_shops)
+-			if (auto* c = f->vendorData.merchantContainer->GetBaseObject(); c && c->Is(RE::FormType::Container)) chests.insert(c->As<RE::TESObjectCONT>());
+-		const auto Has = [](RE::TESContainer* a_c, RE::TESBoundObject* a_o) {  // CI's CommonLib has no GetObjectCount
+-			for (std::uint32_t i = 0; i < a_c->numContainerObjects; ++i)
+-				if (a_c->containerObjects[i] && a_c->containerObjects[i]->obj == a_o) return true;
+-			return false;
+-		};
+-		int added = 0;
+-		static std::mt19937 rng{ std::random_device{}() };
+-		for (auto* c : chests) {
+-			if (g_lvOne && g_lvMaybe) {
+-				for (auto* lv : { g_lvOne, g_lvMaybe })
+-					if (!Has(c, lv) && c->AddObjectToContainer(lv, 1, nullptr)) ++added;
+-				continue;
+-			}
+-			// Dec 23: no lists -> one random lure (a second one half the time) straight into the base list, new picks each launch
+-			const int n = 1 + std::uniform_int_distribution<int>(0, 1)(rng);
+-			for (int i = 0; i < n; ++i)
+-				if (auto* it = g_kinds[std::uniform_int_distribution<std::size_t>(0, g_kinds.size() - 1)(rng)].item; it && c->AddObjectToContainer(it, 1, nullptr)) ++added;
+-		}
+-		logger::info("FlipLure: {} hunting shops ({} chests, {} {} added); fury {}; people: {}{}", g_shops.size(), chests.size(), added,
+-			g_lvOne && g_lvMaybe ? "lists" : "random lures (no lists)", g_fury != nullptr, who, people > 40 ? " ..." : "");
++		logger::info("FlipLure: fury {} (shops stock pheromones from the plugins, nothing added here)", g_fury != nullptr);
+ 		std::thread([] {
+ 			for (;;) {
+ 				std::this_thread::sleep_for(std::chrono::seconds(1));
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index 6ec0aa4..ca88210 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -4434,7 +4434,28 @@ namespace FlipService {
+ 			if (a->HasPartOf(S::kRing)) return "Ring";
+ 			return "Accessory";
+ 		}
+-		// a row: id|name|count|1 = affordable|bottom-bar button|formType (icon)|type|cost (the swf's TYPE / COST columns)
++		// Dec 23 b (user: the icons should be each item's own, as in the inventory): what SkyUI's crafting data / icon setters
++		// read, as SKSE gives it for inventory entries - weaponType|partMask|weightClass|formId|keyword editor ids (a,b,c)
++		std::string IconData(RE::TESBoundObject* a_obj) {
++			int wt = -1, wc = -1;
++			std::uint32_t mask = 0;
++			if (auto* w = a_obj->As<RE::TESObjectWEAP>()) wt = static_cast<int>(w->GetWeaponType());
++			if (auto* a = a_obj->As<RE::TESObjectARMO>()) {
++				mask = static_cast<std::uint32_t>(a->GetSlotMask());
++				wc = a->IsHeavyArmor() ? 1 : a->IsLightArmor() ? 0 : 2;
++			}
++			std::string kws;
++			if (auto* kf = a_obj->As<RE::BGSKeywordForm>())
++				for (std::uint32_t i = 0; i < kf->GetNumKeywords(); ++i) {
++					auto k = kf->GetKeywordAt(i);
++					const char* ed = k && *k ? (*k)->GetFormEditorID() : nullptr;
++					if (!ed || !*ed) continue;
++					if (!kws.empty()) kws += ',';
++					kws += ed;
++				}
++			return std::format("{}|{}|{}|{}|{}", wt, mask, wc, a_obj->GetFormID(), kws);
++		}
++		// a row: id|name|count|1 = affordable|bottom-bar button|formType (icon)|type|cost (the swf's TYPE / COST columns)|icon data
+ 		std::string Rows(const std::vector<Row>& a_rows, bool a_repair, int a_gold) {
+ 			std::string out;
+ 			for (std::size_t i = 0; i < a_rows.size(); ++i) {
+@@ -4442,7 +4463,7 @@ namespace FlipService {
+ 				const bool ok = a_gold >= r.price;
+ 				const std::string button = ok ? std::format("{} ({} gold)", a_repair ? "Repair" : "Reforge", Commas(r.price)) : std::format("Need {} gold", Commas(r.price));
+ 				if (!out.empty()) out += ';';
+-				out += std::format("{}|{}|1|{}|{}|{}|{}|{}", i, r.name, ok ? 1 : 0, button, r.obj->IsWeapon() ? 41 : 26, TypeOf(r.obj), r.price);
++				out += std::format("{}|{}|1|{}|{}|{}|{}|{}|{}", i, r.name, ok ? 1 : 0, button, r.obj->IsWeapon() ? 41 : 26, TypeOf(r.obj), r.price, IconData(r.obj));
+ 			}
+ 			return out;
+ 		}

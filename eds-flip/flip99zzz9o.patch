@@ -1,0 +1,190 @@
+diff --git a/src/FlipFauna.cpp b/src/FlipFauna.cpp
+index 6decbc7..6c4daa8 100644
+--- a/src/FlipFauna.cpp
++++ b/src/FlipFauna.cpp
+@@ -972,6 +972,9 @@ namespace FlipMeat {
+ // Dec 20 (user): a lure has Uses (3) blows, like a waterskin's sips - the third one uses it up; a blow lasts Seconds (600 =
+ // 10 minutes) and every ScanSeconds (2) any animal of its kind within Radius (well past where they start to run) comes.
+ // Hunting-goods shops (FlipLure::Init) stock one or two random lures per restock.
++// Dec 23 (user): the lures are now pheromones - single-use potions (Uses = 1 in Native.ini). Drunk, for Seconds every animal
++// of that kind within Radius is FRENZIED (vanilla Fury 0x4DEEB cast on itself with magnitude 100 - no level cap, its own
++// confidence boost so prey doesn't flee - again every 25 s while the 30 s effect runs): it attacks whatever is near.
+ namespace FlipLure {
+ 	namespace {
+ 		struct Kind {
+@@ -990,6 +993,8 @@ namespace FlipLure {
+ 		RE::TESBoundObject* g_lvOne = nullptr;
+ 		RE::TESBoundObject* g_lvMaybe = nullptr;
+ 		std::unordered_set<RE::FormID> g_seeded;  // shop chests given lures at a talk this session
++		RE::SpellItem* g_fury = nullptr;                      // Dec 23: vanilla Fury
++		std::unordered_map<std::uint32_t, float> g_fren;     // frenzied animal (handle) -> g_left when last cast
+ 		float g_radius = 6000.f, g_secs = 60.f, g_cool = 1.f, g_every = 3.f;
+ 		std::int32_t g_uses = 3;
+ 		int g_active = -1;    // the kind being lured right now
+@@ -1018,12 +1023,6 @@ namespace FlipLure {
+ 				vm->DispatchStaticCall("ActorUtil", "RemoveAllPackageOverride", RE::MakeFunctionArguments(std::move(p)), cb);
+ 		}
+ 
+-		bool Charmed(RE::Actor* a_a) {
+-			for (auto& h : g_charmed)
+-				if (h.get().get() == a_a) return true;
+-			return false;
+-		}
+-
+ 		void Scan() {
+ 			auto* pc = RE::PlayerCharacter::GetSingleton();
+ 			auto* pl = RE::ProcessLists::GetSingleton();
+@@ -1036,29 +1035,31 @@ namespace FlipLure {
+ 					auto a = h.get();
+ 					if (!a || a->IsDead() || a->IsDisabled() || a->IsPlayerTeammate() || a->IsCommandedActor()) continue;
+ 					auto* r = a->GetRace();
+-					if (!r || !k.races.contains(r->GetFormID()) || a->GetPosition().GetDistance(me) > g_radius || Charmed(a.get())) continue;
++					if (!r || !k.races.contains(r->GetFormID()) || a->GetPosition().GetDistance(me) > g_radius) continue;
+ 					auto* b = a->GetActorBase();
+ 					std::string nm = b && b->GetName() ? b->GetName() : "";
+ 					for (auto& c : nm) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+ 					if (nm.find("reindeer") != std::string::npos) continue;
+-					Overrides(a.get());
+-					a->StopCombat();
+-					g_charmed.push_back(a->GetHandle());
+-					g_eval.push_back(a->GetHandle());
+-					++n;
++					// Dec 23: frenzy (Fury on itself, no blame: no crime, magnitude 100 = any level), again before its 30 s run out
++					const auto key = a->GetHandle().native_handle();
++					const auto f = g_fren.find(key);
++					if (f != g_fren.end() && f->second - g_left < 25.f) continue;
++					auto* mc = g_fury ? a->GetMagicCaster(RE::MagicSystem::CastingSource::kInstant) : nullptr;
++					if (!mc) continue;
++					mc->CastSpellImmediate(g_fury, false, a.get(), 1.0f, false, 100.0f, nullptr);
++					if (f == g_fren.end()) ++n;
++					g_fren[key] = g_left;
+ 				}
+ 			};
+ 			look(pl->highActorHandles);
+ 			look(pl->middleHighActorHandles);
+-			if (n) logger::info("FlipLure: {} more animals lured ({} in all)", n, g_charmed.size());
++			if (n) logger::info("FlipLure: {} more animals frenzied ({} in all)", n, g_fren.size());
+ 		}
+ 
+ 		void End() {
+ 			if (g_active < 0) return;
+-			Overrides(nullptr);
+-			g_eval.insert(g_eval.end(), g_charmed.begin(), g_charmed.end());
+-			logger::info("FlipLure: {} lure over, {} animals let go", g_kinds[g_active].item->GetName(), g_charmed.size());
+-			g_charmed.clear();
++			logger::info("FlipLure: {} over, {} animals were frenzied (their last fury runs out on its own)", g_kinds[g_active].item->GetName(), g_fren.size());
++			g_fren.clear();
+ 			g_active = -1;
+ 		}
+ 
+@@ -1078,12 +1079,11 @@ namespace FlipLure {
+ 			if (k.uses <= 0) k.uses = g_uses;
+ 			if (--k.uses > 0) pc->AddObjectToContainer(k.item, nullptr, 1, nullptr);
+ 			End();  // a new lure takes over from one still running
+-			const bool anim = pc->NotifyAnimationGraph("IdleBlowHornStormcloak");
+ 			g_active = static_cast<int>(a_i);
+ 			g_left = g_secs;
+ 			g_scan = g_every;
+ 			Scan();
+-			logger::info("FlipLure: {} blown (horn animation {}), {} animals within {:.0f}, {} blow(s) left on it", k.item->GetName(), anim, g_charmed.size(), g_radius, k.uses);
++			logger::info("FlipLure: {} drunk, {} animals within {:.0f} frenzied, {} use(s) left on it", k.item->GetName(), g_fren.size(), g_radius, k.uses);
+ 		}
+ 
+ 		void Tick() {
+@@ -1092,8 +1092,6 @@ namespace FlipLure {
+ 			g_eval.clear();
+ 			if (g_active < 0) return;
+ 			if (auto* ui = RE::UI::GetSingleton(); ui && ui->GameIsPaused()) return;
+-			for (auto& h : g_charmed)
+-				if (auto a = h.get(); a && a->IsInCombat()) a->StopCombat();  // hit or scared: they stay
+ 			g_left -= 1.f;
+ 			if (g_left <= 0.f) { End(); return; }
+ 			if ((g_scan -= 1.f) <= 0.f) {
+@@ -1115,18 +1113,26 @@ namespace FlipLure {
+ 			auto* a = ref ? ref->As<RE::Actor>() : nullptr;
+ 			auto* shop = a ? ShopOf(a) : nullptr;
+ 			auto* box = shop ? shop->vendorData.merchantContainer : nullptr;
++			static int s_logs = 0;
++			if (a && !shop && s_logs++ < 30) {   // Dec 23: who isn't a hunting shop (and the vendor faction it has)
++				auto* vf = a->GetVendorFaction();
++				logger::info("FlipLure: talk to {} - not a hunting shop (vendor faction {:08X})", a->GetName(), vf ? vf->GetFormID() : 0);
++			}
+ 			if (!box || g_seeded.contains(box->GetFormID())) return;
+ 			g_seeded.insert(box->GetFormID());   // once a session: what you buy stays bought (the restock brings new ones)
+ 			auto theirs = box->GetInventoryCounts();
+ 			for (const auto& k : g_kinds)
+-				if (const auto t = theirs.find(k.item); k.item && t != theirs.end() && t->second > 0) return;
++				if (const auto t = theirs.find(k.item); k.item && t != theirs.end() && t->second > 0) {
++					logger::info("FlipLure: {}'s shop chest {:08X} already has {} x{}", a->GetName(), box->GetFormID(), k.item->GetName(), t->second);
++					return;
++				}
+ 			static std::mt19937 rng{ std::random_device{}() };
+ 			const int n = 1 + (std::uniform_int_distribution<int>(0, 1)(rng));
+ 			for (int i = 0; i < n; ++i) {
+ 				auto& k = g_kinds[std::uniform_int_distribution<std::size_t>(0, g_kinds.size() - 1)(rng)];
+ 				if (k.item) box->AddObjectToContainer(k.item, nullptr, 1, nullptr);
+ 			}
+-			logger::info("FlipLure: {} lure(s) put up for sale at {}", n, a->GetName());
++			logger::info("FlipLure: {} lure(s) put up for sale at {} (shop chest {:08X})", n, a->GetName(), box->GetFormID());
+ 		}
+ 
+ 		struct Sinks : RE::BSTEventSink<RE::TESEquipEvent>, RE::BSTEventSink<RE::MenuOpenCloseEvent> {
+@@ -1175,12 +1181,14 @@ namespace FlipLure {
+ 		for (auto& k : g_kinds) k.last = -1000.f, k.uses = 0;
+ 		g_active = -1;
+ 		g_charmed.clear();
++		g_fren.clear();
+ 		g_eval.clear();
+ 	}
+ 	void OnGameLoaded() {  // a save made mid-lure keeps PapyrusUtil's overrides: take them off
+ 		if (!g_pkg) return;
+ 		g_active = -1;
+ 		g_charmed.clear();
++		g_fren.clear();
+ 		g_eval.clear();
+ 		Overrides(nullptr);
+ 	}
+@@ -1231,8 +1239,15 @@ namespace FlipLure {
+ 		// vendor that deals in animal hides / parts but not ore or ingredients (hunters, hide sellers; not smiths, apothecaries).
+ 		// Their shop chests get both leveled lists in their base list: each restock rolls one or two random lures.
+ 		auto* dh = RE::TESDataHandler::GetSingleton();
+-		g_lvOne = dh->LookupForm<RE::TESBoundObject>(0x8C3, "FLIP - Hunting Permits.esp");
+-		g_lvMaybe = dh->LookupForm<RE::TESBoundObject>(0x8C4, "FLIP - Hunting Permits.esp");
++		const auto Lv = [&](RE::FormID a_id) -> RE::TESBoundObject* {  // Dec 23: they were "missing" - say what the lookup finds
++			auto* f = dh->LookupForm(a_id, "FLIP - Hunting Permits.esp");
++			logger::info("FlipLure: Hunting Permits {:03X} -> {}", a_id, f ? std::format("{:08X} type {}", f->GetFormID(), static_cast<int>(f->GetFormType())) : std::string("nothing"));
++			return f ? f->As<RE::TESLevItem>() : nullptr;
++		};
++		g_lvOne = Lv(0x8C3);
++		g_lvMaybe = Lv(0x8C4);
++		Lv(0x8A4);   // FLIP_SkullTusk, an older list of the same plugin, for comparison
++		g_fury = RE::TESForm::LookupByID<RE::SpellItem>(0x4DEEB);
+ 		auto* kHide = RE::TESForm::LookupByID(0x914EA);   // VendorItemAnimalHide
+ 		auto* kPart = RE::TESForm::LookupByID(0x914EB);   // VendorItemAnimalPart
+ 		auto* kOre = RE::TESForm::LookupByID(0x914EC);    // VendorItemOreIngot
+@@ -1269,11 +1284,20 @@ namespace FlipLure {
+ 			return false;
+ 		};
+ 		int added = 0;
+-		for (auto* c : chests)
+-			for (auto* lv : { g_lvOne, g_lvMaybe })
+-				if (lv && !Has(c, lv) && c->AddObjectToContainer(lv, 1, nullptr)) ++added;
+-		logger::info("FlipLure: {} hunting shops ({} chests, {} lists added{}); people: {}{}", g_shops.size(), chests.size(), added,
+-			g_lvOne && g_lvMaybe ? "" : " - LURE LISTS MISSING in Hunting Permits", who, people > 40 ? " ..." : "");
++		static std::mt19937 rng{ std::random_device{}() };
++		for (auto* c : chests) {
++			if (g_lvOne && g_lvMaybe) {
++				for (auto* lv : { g_lvOne, g_lvMaybe })
++					if (!Has(c, lv) && c->AddObjectToContainer(lv, 1, nullptr)) ++added;
++				continue;
++			}
++			// Dec 23: no lists -> one random lure (a second one half the time) straight into the base list, new picks each launch
++			const int n = 1 + std::uniform_int_distribution<int>(0, 1)(rng);
++			for (int i = 0; i < n; ++i)
++				if (auto* it = g_kinds[std::uniform_int_distribution<std::size_t>(0, g_kinds.size() - 1)(rng)].item; it && c->AddObjectToContainer(it, 1, nullptr)) ++added;
++		}
++		logger::info("FlipLure: {} hunting shops ({} chests, {} {} added); fury {}; people: {}{}", g_shops.size(), chests.size(), added,
++			g_lvOne && g_lvMaybe ? "lists" : "random lures (no lists)", g_fury != nullptr, who, people > 40 ? " ..." : "");
+ 		std::thread([] {
+ 			for (;;) {
+ 				std::this_thread::sleep_for(std::chrono::seconds(1));

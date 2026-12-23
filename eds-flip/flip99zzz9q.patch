@@ -1,0 +1,91 @@
+diff --git a/src/FlipNative.cpp b/src/FlipNative.cpp
+index ca88210..4abc81a 100644
+--- a/src/FlipNative.cpp
++++ b/src/FlipNative.cpp
+@@ -4358,6 +4358,7 @@ namespace FlipService {
+ 			std::string name;
+ 		};
+ 		std::vector<Row> g_rep, g_rfg;
++		int g_gen = 0;        // Dec 23 c: bumped by every Build() (the item preview reloads)
+ 		std::string g_last;   // the last result, under the gold
+ 		int g_frame = 0;
+ 		RE::GPtr<RE::GFxMovieView> g_mv;
+@@ -4382,6 +4383,7 @@ namespace FlipService {
+ 		}
+ 
+ 		void Build() {
++			++g_gen;
+ 			g_rep.clear();
+ 			g_rfg.clear();
+ 			auto* changes = PC() ? PC()->GetInventoryChanges() : nullptr;
+@@ -4551,11 +4553,53 @@ namespace FlipService {
+ 			if (auto* q = RE::UIMessageQueue::GetSingleton()) q->AddMessage(kName, RE::UI_MESSAGE_TYPE::kHide, nullptr);
+ 		}
+ 
++		// Dec 23 c (user: "show that item's model on the right side like our inventory does"): the game's item preview, used as
++		// the crafting menus use it (AE ids): Inventory3DManager (403559) Begin3D(1) (51754) once the menu is up,
++		// LoadInventoryItem(object, extra list) (51758) for the highlighted row, UnloadInventoryItem (51759) when none, End3D
++		// (51755) at close. The menu carries kInventoryItemMenu (as CraftingMenu's 0x6488), so the UI draws the model.
++		namespace Item3D {
++			void* Mgr() { return *reinterpret_cast<void**>(REL::ID(403559).address()); }
++			bool g_on = false;
++			std::string g_key;   // section|row|generation shown now
++			void Begin() {
++				if (auto* m = Mgr(); m && !g_on) {
++					reinterpret_cast<void (*)(void*, std::uint32_t)>(REL::ID(51754).address())(m, 1);
++					g_on = true;
++					logger::info("FlipService: item preview started");
++				}
++				g_key.clear();
++			}
++			void Hide() {
++				if (auto* m = Mgr(); m && g_on) reinterpret_cast<void (*)(void*)>(REL::ID(51759).address())(m);
++			}
++			void Show(RE::TESBoundObject* a_obj, RE::ExtraDataList* a_xl) {
++				if (auto* m = Mgr(); m && g_on && a_obj) reinterpret_cast<void (*)(void*, RE::TESBoundObject*, RE::ExtraDataList*)>(REL::ID(51758).address())(m, a_obj, a_xl);
++			}
++			void End() {
++				if (auto* m = Mgr(); m && g_on) reinterpret_cast<void (*)(void*)>(REL::ID(51755).address())(m);
++				g_on = false;
++				g_key.clear();
++			}
++			void Update(RE::GFxMovieView* a_v) {   // every frame: the row the swf has highlighted (_root.FLIP_Sel / FLIP_Sec)
++				if (!g_on || !a_v) return;
++				GV sel, sec;
++				const bool rf = a_v->GetVariable(&sec, "_root.FLIP_Sec") && sec.IsNumber() && std::abs(sec.GetNumber() - kRF) < 0.01;
++				const long i = a_v->GetVariable(&sel, "_root.FLIP_Sel") && sel.IsString() ? std::strtol(sel.GetString(), nullptr, 10) : -1;
++				const auto& rows = rf ? g_rfg : g_rep;
++				const std::string key = i >= 0 && static_cast<std::size_t>(i) < rows.size() ? std::format("{}|{}|{}", rf ? 1 : 0, i, g_gen) : std::string("-");
++				if (key == g_key) return;
++				g_key = key;
++				if (key == "-") Hide();
++				else Show(rows[static_cast<std::size_t>(i)].obj, rows[static_cast<std::size_t>(i)].xl);
++			}
++		}
++
+ 		class Menu : public RE::IMenu
+ 		{
+ 		public:
+ 			Menu() {
+ 				menuFlags.set(RE::UI_MENU_FLAGS::kPausesGame);
++				menuFlags.set(RE::UI_MENU_FLAGS::kInventoryItemMenu);   // Dec 23 c: the item preview is drawn for this menu
+ 				menuFlags.set(RE::UI_MENU_FLAGS::kUsesCursor);
+ 				menuFlags.set(RE::UI_MENU_FLAGS::kUsesMenuContext);
+ 				menuFlags.set(RE::UI_MENU_FLAGS::kDisablePauseMenu);
+@@ -4578,6 +4622,7 @@ namespace FlipService {
+ 				logger::info("FlipService: open ({}), {} to repair, {} to reforge", g_open ? "ok" : "Interface/FLIP_ServiceMenu.swf missing", g_rep.size(), g_rfg.size());
+ 			}
+ 			~Menu() override {
++				Item3D::End();
+ 				g_open = false;
+ 				g_mv.reset();
+ 				g_rep.clear();
+@@ -4604,6 +4649,8 @@ namespace FlipService {
+ 				}
+ 				if (g_frame == 2 || g_frame == 20) Push();   // once the movie's script is up, and once more
+ 				if (g_frame == 40) Probe();
++				if (g_frame == 3) Item3D::Begin();
++				if (g_frame > 3) Item3D::Update(v);
+ 			}
+ 		};
+ 

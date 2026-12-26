@@ -1,0 +1,184 @@
+diff --git a/src/FlipUpkeep.cpp b/src/FlipUpkeep.cpp
+index f0040b6..c316dec 100644
+--- a/src/FlipUpkeep.cpp
++++ b/src/FlipUpkeep.cpp
+@@ -6,6 +6,7 @@
+ #include <format>
+ #include <unordered_map>
+ #include <unordered_set>
++#include <vector>
+ 
+ // =====================================================================================================================
+ // FLIP Dec 10 (user): followers are expensive. Each follower makes food, drinks, raw meat and potions bought in shops cost
+@@ -26,18 +27,18 @@
+ //    stay full. How: on eating, note Survival Mode's hunger (0x81A) and DVS's thirst (0x800); 5 s later give back
+ //    N/(1+N) of what they dropped.
+ // Native.ini [Upkeep] Enabled, Days (2), Cap (8, the most followers counted), ShareFood (1).
++// Dec 26 (user): with 2 followers, letting one go cut the price at once. Now the count is kept per follower SLOT, not per
++// person: slot k (k-th follower at the same time) stays counted until Days after you last had k followers, each slot on
++// its own timer. So 2 -> 1 keeps x3 for 2 days, then x2; letting the 2nd go meanwhile starts slot 1's own 2 days.
++// Swapping one follower for another doesn't add a slot. Lovers: a second set of slots for non-lovers prices the room.
+ // =====================================================================================================================
+ namespace FlipUpkeep {
+ 	namespace {
+-		struct Seen
+-		{
+-			float day;
+-			bool  lover;
+-		};
+ 		bool                                    g_on = false;
+ 		float                                   g_days = 2.f;
+ 		int                                     g_cap = 8;
+-		std::unordered_map<RE::FormID, Seen>    g_seen;    // follower (reference id) -> the last day they followed you
++		float                                   g_until[8]{};      // slot k-1 counts until this game day (all followers)
++		float                                   g_untilRoom[8]{};  // same, followers who aren't lovers (inn room)
+ 		std::unordered_set<RE::FormID>          g_mates;   // NPCs (base id) you had sex with
+ 		float                                   g_roomBase = -1.f, g_roomSet = -1.f;
+ 		RE::TESGlobal*                          g_room = nullptr;
+@@ -90,6 +91,17 @@ namespace FlipUpkeep {
+ 			return !(g_undeadKw && race->HasKeyword(g_undeadKw));
+ 		}
+ 
++		// refresh slots 1..a_here to now + a_days, then count slots still running
++		int Slots(float (&a_u)[8], int a_here, float a_now, float a_days) {
++			int n = 0;
++			for (int i = 0; i < 8; ++i) {
++				if (i < a_here) a_u[i] = a_now + a_days;
++				else if (a_u[i] > a_now + a_days + 0.05f) a_u[i] = 0.f;   // time went back
++				if (a_u[i] > a_now) ++n;
++			}
++			return n;
++		}
++
+ 		void Scan(int& a_n, int& a_l) {
+ 			auto* pc = PC();
+ 			auto* pl = RE::ProcessLists::GetSingleton();
+@@ -98,7 +110,7 @@ namespace FlipUpkeep {
+ 			const float now = cal->GetDaysPassed();
+ 			const bool  inSex = g_sexMate && pc->IsInFaction(g_sexMate);
+ 			const auto  at = pc->GetPosition();
+-			int         here = 0;   // followers with you right now
++			int         here = 0, lovers = 0;   // followers with you right now
+ 			for (auto& h : pl->highActorHandles) {
+ 				auto  ptr = h.get();
+ 				auto* a = ptr.get();
+@@ -107,22 +119,13 @@ namespace FlipUpkeep {
+ 					if (auto* b = a->GetActorBase(); b && g_mates.insert(b->GetFormID()).second)
+ 						logger::info("FlipUpkeep: {} counts as a lover now (OStim)", a->GetName());
+ 				if (!a->IsPlayerTeammate() || !Person(a)) continue;
+-				g_seen[a->GetFormID()] = { now, Lover(a) };
++				if (Lover(a)) ++lovers;
+ 				++here;
+ 			}
+-			a_n = a_l = 0;
+ 			g_nowN = (std::min)(here, g_cap);
+-			for (auto it = g_seen.begin(); it != g_seen.end();) {
+-				if (now - it->second.day > g_days || it->second.day > now + 0.05f) {
+-					it = g_seen.erase(it);
+-					continue;
+-				}
+-				++a_n;
+-				if (it->second.lover) ++a_l;
+-				++it;
+-			}
+-			a_n = (std::min)(a_n, g_cap);
+-			a_l = (std::min)(a_l, a_n);
++			a_n = (std::min)(Slots(g_until, g_nowN, now, g_days), g_cap);
++			const int rooms = (std::min)(Slots(g_untilRoom, (std::min)(here - lovers, g_cap), now, g_days), a_n);
++			a_l = a_n - rooms;
+ 		}
+ 
+ 		void Apply(int a_n, int a_l, bool a_quiet) {
+@@ -213,28 +216,37 @@ namespace FlipUpkeep {
+ 	}
+ 
+ 	void Save(SKSE::SerializationInterface* a_intfc) {
+-		if (!g_on || !a_intfc->OpenRecord('UPKP', 1)) return;
++		if (!g_on || !a_intfc->OpenRecord('UPKP', 2)) return;
+ 		a_intfc->WriteRecordData(g_roomBase);
+ 		a_intfc->WriteRecordData(g_roomSet);
+-		a_intfc->WriteRecordData(static_cast<std::uint32_t>(g_seen.size()));
+-		for (auto& [id, s] : g_seen) {
+-			a_intfc->WriteRecordData(id);
+-			a_intfc->WriteRecordData(s.day);
+-			a_intfc->WriteRecordData(static_cast<std::uint8_t>(s.lover ? 1 : 0));
+-		}
++		a_intfc->WriteRecordData(g_until);
++		a_intfc->WriteRecordData(g_untilRoom);
+ 		a_intfc->WriteRecordData(static_cast<std::uint32_t>(g_mates.size()));
+ 		for (auto id : g_mates) a_intfc->WriteRecordData(id);
+ 	}
+ 
+-	void Load(SKSE::SerializationInterface* a_intfc, std::uint32_t) {
++	void Load(SKSE::SerializationInterface* a_intfc, std::uint32_t a_version) {
+ 		std::uint32_t n = 0;
+-		if (!a_intfc->ReadRecordData(g_roomBase) || !a_intfc->ReadRecordData(g_roomSet) || !a_intfc->ReadRecordData(n) || n > 10000) return;
+-		for (std::uint32_t i = 0; i < n; ++i) {
+-			RE::FormID   id = 0, nid = 0;
+-			float        day = 0.f;
+-			std::uint8_t lover = 0;
+-			if (!a_intfc->ReadRecordData(id) || !a_intfc->ReadRecordData(day) || !a_intfc->ReadRecordData(lover)) return;
+-			if (a_intfc->ResolveFormID(id, nid)) g_seen[nid] = { day, lover != 0 };
++		if (!a_intfc->ReadRecordData(g_roomBase) || !a_intfc->ReadRecordData(g_roomSet)) return;
++		if (a_version >= 2) {
++			if (!a_intfc->ReadRecordData(g_until) || !a_intfc->ReadRecordData(g_untilRoom)) return;
++		} else {   // v1: one entry per follower (id, last day seen, lover) -> slots, latest first
++			if (!a_intfc->ReadRecordData(n) || n > 10000) return;
++			std::vector<float> all, room;
++			for (std::uint32_t i = 0; i < n; ++i) {
++				RE::FormID   id = 0;
++				float        day = 0.f;
++				std::uint8_t lover = 0;
++				if (!a_intfc->ReadRecordData(id) || !a_intfc->ReadRecordData(day) || !a_intfc->ReadRecordData(lover)) return;
++				all.push_back(day + g_days);
++				if (!lover) room.push_back(day + g_days);
++			}
++			std::sort(all.rbegin(), all.rend());
++			std::sort(room.rbegin(), room.rend());
++			for (std::size_t i = 0; i < 8; ++i) {
++				g_until[i] = i < all.size() ? all[i] : 0.f;
++				g_untilRoom[i] = i < room.size() ? room[i] : 0.f;
++			}
+ 		}
+ 		if (!a_intfc->ReadRecordData(n) || n > 100000) return;
+ 		for (std::uint32_t i = 0; i < n; ++i) {
+@@ -245,7 +257,8 @@ namespace FlipUpkeep {
+ 	}
+ 
+ 	void Revert() {
+-		g_seen.clear();
++		std::fill(std::begin(g_until), std::end(g_until), 0.f);
++		std::fill(std::begin(g_untilRoom), std::end(g_untilRoom), 0.f);
+ 		g_mates.clear();
+ 		g_roomBase = g_roomSet = -1.f;
+ 		g_lastFood = g_lastRoom = -1;
+diff --git a/src/FlipUpkeep.h b/src/FlipUpkeep.h
+index 03d3f6a..47c4faf 100644
+--- a/src/FlipUpkeep.h
++++ b/src/FlipUpkeep.h
+@@ -3,10 +3,11 @@
+ // FLIP Dec 10 (user): followers cost upkeep. Every follower you have (or had in the last 2 days) makes food, drinks and
+ // potions in shops cost +1x more, and the inn room +1x - except lovers (spouses, ORomance partners, anyone you slept with
+ // in OStim), who share your room. Native.ini [Upkeep] Enabled / Days / Cap.
++// Dec 26: kept per follower slot (2 followers -> 1 keeps x3 for Days, each slot on its own timer).
+ namespace FlipUpkeep {
+ 	void Init();
+ 	void Tick();
+ 	void Save(SKSE::SerializationInterface* a_intfc);
+-	void Load(SKSE::SerializationInterface* a_intfc, std::uint32_t a_length);
++	void Load(SKSE::SerializationInterface* a_intfc, std::uint32_t a_version);
+ 	void Revert();
+ }
+diff --git a/src/Prefix.cpp b/src/Prefix.cpp
+index edb3ebe..3ae8fd5 100644
+--- a/src/Prefix.cpp
++++ b/src/Prefix.cpp
+@@ -1373,7 +1373,7 @@ namespace Prefix {
+ 				else if (type == 'HOMD') FlipHome::Load(a_intfc, length);
+ 				else if (type == 'FSHB') FlipFish::Load(a_intfc, length);
+ 				else if (type == 'DMND') FlipDemand::Load(a_intfc, length);
+-				else if (type == 'UPKP') FlipUpkeep::Load(a_intfc, length);
++				else if (type == 'UPKP') FlipUpkeep::Load(a_intfc, version);
+ 				else if (type == 'PNPC') {
+ 					std::uint32_t n = 0;
+ 					if (!a_intfc->ReadRecordData(n) || n > 200000) continue;
